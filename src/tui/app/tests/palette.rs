@@ -280,7 +280,7 @@ fn palette_save_surfaces_full_error_chain() {
 fn format_error_chain_joins_sources_without_duplicating_transparent_wrappers() {
     let url_error = DeviceUrl::parse("http://192.168.1.201:99999").unwrap_err();
     let wrapped: config::ConfigError = url_error.into();
-    let formatted = format_error_chain(&wrapped);
+    let formatted = crate::terminal_text::format_error_chain(&wrapped);
 
     assert!(formatted.contains("invalid device URL"), "{formatted}");
     assert!(formatted.contains("invalid port number"), "{formatted}");
@@ -429,4 +429,49 @@ fn palette_close_backspace_and_ctrl_w_handle_trailing_whitespace_and_utf8() {
 
     app.palette_delete_word();
     assert_eq!(app.palette_input, "");
+}
+
+#[test]
+fn palette_messages_sanitize_escape_sequences_at_the_model_boundary() {
+    let success =
+        PaletteMessage::success("saved \x1b]52;c;SGVsbG8=\x07\x1b[32mok\u{009b}0m\r\n\x7f");
+    assert_eq!(success.text, "saved ok  ");
+    assert!(!success.text.chars().any(char::is_control));
+
+    let error = PaletteMessage::error("bad \u{009d}0;title\u{009c}\x1b[31mboom\x00");
+    assert_eq!(error.text, "bad boom ");
+    assert!(!error.text.chars().any(char::is_control));
+
+    let temp_dir = tempfile::tempdir().unwrap();
+    let escape_path = temp_dir
+        .path()
+        .join("cfg\x1b]52;c;SGVsbG8=\x07\x1b[31m.json");
+    let mut app = app_with_refresh(refresh(30));
+    app.config_path = Some(escape_path);
+    assert_eq!(submit_palette(&mut app, "save"), PaletteOutcome::Continue);
+    let saved_msg = app.palette_message.as_ref().expect("save message");
+    assert_eq!(saved_msg.kind, PaletteMessageKind::Success);
+    assert!(
+        !saved_msg.text.chars().any(char::is_control),
+        "{:?}",
+        saved_msg.text
+    );
+    assert!(!saved_msg.text.contains("SGVsbG8="), "{:?}", saved_msg.text);
+
+    assert_eq!(
+        submit_palette(
+            &mut app,
+            "theme http://admin:hunter2@host\x1b]52;c;SGVsbG8=\x07"
+        ),
+        PaletteOutcome::Continue
+    );
+    let theme_msg = app.palette_message.as_ref().expect("theme error");
+    assert_eq!(theme_msg.kind, PaletteMessageKind::Error);
+    assert!(!theme_msg.text.contains("hunter2"), "{:?}", theme_msg.text);
+    assert!(!theme_msg.text.contains("SGVsbG8="), "{:?}", theme_msg.text);
+    assert!(
+        !theme_msg.text.chars().any(char::is_control),
+        "{:?}",
+        theme_msg.text
+    );
 }

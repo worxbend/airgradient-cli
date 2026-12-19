@@ -9,6 +9,7 @@ SUPPORTED_TARGETS=(
 )
 TARGET="$DEFAULT_TARGET"
 OUTPUT_DIR="dist"
+OUTPUT_DIR_EXPLICIT=false
 BIN_NAME="airgradient-cli"
 SKIP_BUILD=false
 BINARY_OVERRIDE=""
@@ -27,6 +28,16 @@ fail() {
   exit 1
 }
 
+resolve_path_from() {
+  local base="$1"
+  local path="$2"
+  if [[ "$path" == /* ]]; then
+    printf '%s\n' "$path"
+  else
+    printf '%s/%s\n' "${base%/}" "$path"
+  fi
+}
+
 while (($# > 0)); do
   case "$1" in
     --target)
@@ -37,6 +48,7 @@ while (($# > 0)); do
     --output-dir)
       (($# >= 2)) || fail "unsupported invocation: --output-dir requires a value"
       OUTPUT_DIR="$2"
+      OUTPUT_DIR_EXPLICIT=true
       shift 2
       ;;
     --skip-build)
@@ -77,21 +89,35 @@ if [[ "$SKIP_BUILD" == true && -z "$BINARY_OVERRIDE" ]]; then
   fail "unsupported invocation: --skip-build requires --binary <path>"
 fi
 
+CALLER_PWD="${PWD:-$(pwd)}"
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd -- "$SCRIPT_DIR/.." && pwd)"
+
+if [[ "$OUTPUT_DIR_EXPLICIT" == true ]]; then
+  OUTPUT_DIR_PATH="$(resolve_path_from "$CALLER_PWD" "$OUTPUT_DIR")"
+else
+  OUTPUT_DIR_PATH="$REPO_ROOT/$OUTPUT_DIR"
+fi
+
+if [[ -n "$BINARY_OVERRIDE" ]]; then
+  BINARY_OVERRIDE_PATH="$(resolve_path_from "$CALLER_PWD" "$BINARY_OVERRIDE")"
+else
+  BINARY_OVERRIDE_PATH=""
+fi
+
 cd "$REPO_ROOT"
 
 [[ -f "LICENSE" ]] || fail "missing checked-in LICENSE at $REPO_ROOT/LICENSE"
 [[ -f "Cargo.toml" ]] || fail "missing Cargo.toml at $REPO_ROOT/Cargo.toml"
 
-find_dir="$OUTPUT_DIR"
+find_dir="$OUTPUT_DIR_PATH"
 if [[ "$find_dir" != /* ]]; then
   find_dir="./$find_dir"
 fi
-if [[ -e "$find_dir" && ! -d "$find_dir" ]]; then
+if [[ ( -e "$find_dir" || -L "$find_dir" ) && ! -d "$find_dir" ]]; then
   fail "output path exists but is not a directory: $OUTPUT_DIR"
 fi
-if [[ -d "$find_dir" && -n "$(find "$find_dir" -mindepth 1 -print -quit)" ]]; then
+if [[ -d "$find_dir" && -n "$(find -H "$find_dir" -mindepth 1 -print -quit)" ]]; then
   fail "output directory must be absent or empty before release dry run: $OUTPUT_DIR"
 fi
 
@@ -120,9 +146,9 @@ else
 fi
 
 if [[ "$SKIP_BUILD" == true ]]; then
-  BINARY_PATH="$BINARY_OVERRIDE"
-  [[ -f "$BINARY_PATH" ]] || fail "missing binary for --skip-build: $BINARY_PATH"
-  [[ -x "$BINARY_PATH" ]] || fail "binary for --skip-build is not executable: $BINARY_PATH"
+  BINARY_PATH="$BINARY_OVERRIDE_PATH"
+  [[ -f "$BINARY_PATH" ]] || fail "missing binary for --skip-build: $BINARY_OVERRIDE"
+  [[ -x "$BINARY_PATH" ]] || fail "binary for --skip-build is not executable: $BINARY_OVERRIDE"
 else
   cargo build --locked --release --target "$TARGET"
   BINARY_PATH="target/$TARGET/release/$BIN_NAME"
@@ -130,7 +156,7 @@ else
 fi
 
 ARTIFACT_NAME="$BIN_NAME-v$VERSION-$TARGET.tar.gz"
-OUTPUT_DIR_ABS="$(mkdir -p -- "$OUTPUT_DIR" && cd -- "$OUTPUT_DIR" && pwd)"
+OUTPUT_DIR_ABS="$(mkdir -p -- "$OUTPUT_DIR_PATH" && cd -- "$OUTPUT_DIR_PATH" && pwd)"
 ARTIFACT_PATH="$OUTPUT_DIR_ABS/$ARTIFACT_NAME"
 CHECKSUMS_PATH="$OUTPUT_DIR_ABS/SHA256SUMS"
 STAGING_DIR="$(mktemp -d)"

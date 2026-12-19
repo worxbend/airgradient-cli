@@ -270,3 +270,39 @@ fn template_supports_from_str_try_from_referenced_metrics_and_clonable_errors() 
     let unclosed = WaybarTemplate::try_from("{aqi").expect_err("TryFrom rejects unclosed");
     assert_eq!(unclosed.clone(), WaybarFormatError::UnclosedPlaceholder);
 }
+
+#[test]
+fn template_literals_with_del_and_c1_controls_are_escaped_losslessly() {
+    let prefix = "\u{009d}52;c;SGVsbG8=\u{009c}\u{009b}31m\u{007f}\u{0080}";
+    let template = format!("{prefix}{{aqi}}");
+
+    let live_raw =
+        render_live_formatted(&full_snapshot(), OutputMetadata::default(), Some(&template))
+            .expect("template should parse");
+    assert!(
+        !live_raw
+            .chars()
+            .any(|ch| matches!(ch, '\u{007f}'..='\u{009f}')),
+        "raw DEL/C1 bytes leaked into templated live Waybar JSON: {live_raw:?}"
+    );
+    assert!(live_raw.contains("\\u009d") && live_raw.contains("\\u007f"));
+    let live = parse(&live_raw);
+    assert_eq!(live["text"], format!("{prefix}42"));
+
+    let stale_raw = render_stale_formatted(
+        &full_snapshot(),
+        OutputMetadata::default(),
+        "down",
+        "1m ago",
+        Some(&template),
+    )
+    .expect("template should parse");
+    assert!(
+        !stale_raw
+            .chars()
+            .any(|ch| matches!(ch, '\u{007f}'..='\u{009f}')),
+        "raw DEL/C1 bytes leaked into templated stale Waybar JSON: {stale_raw:?}"
+    );
+    let stale = parse(&stale_raw);
+    assert_eq!(stale["text"], format!("{prefix}42 · stale"));
+}

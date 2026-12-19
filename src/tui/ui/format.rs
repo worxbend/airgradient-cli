@@ -8,7 +8,7 @@ use std::time::{Duration, SystemTime};
 
 use ratatui::text::Span;
 
-use crate::tui::app::TuiApp;
+use crate::tui::app::{AcquisitionState, TuiApp};
 
 /// The configured device URL without its trailing slash, or a prompt to set
 /// one. Shared by the status bar and the showcase server-URL line.
@@ -19,83 +19,78 @@ pub(super) fn configured_url_text(app: &TuiApp) -> String {
         .unwrap_or_else(|| "no device URL configured".to_string())
 }
 
-/// One-line explanation of what the AQI reading currently represents. The
-/// branch order matters: the most specific state (no config at all, then
-/// retry-with-no-data) has to win over the general "refreshing" case.
+/// One-line explanation of what the AQI reading currently represents.
 pub(super) fn aqi_message(app: &TuiApp) -> &'static str {
-    if app.configured_url.is_none() {
-        "Set a device URL with config set-url or pass a URL override."
-    } else if app.is_fetching && app.current_error.is_some() && app.current_snapshot.is_none() {
-        "Retrying after a fetch failure; waiting for first successful reading."
-    } else if app.is_fetching && app.current_error.is_some() {
-        "Retrying after a fetch failure; showing the latest successful reading."
-    } else if app.is_fetching && app.current_snapshot.is_none() {
-        "Fetching the first air quality reading."
-    } else if app.is_fetching {
-        "Refreshing; showing the latest successful reading."
-    } else if app.current_error.is_some() && app.current_snapshot.is_none() {
-        "Fetch failed; no successful reading yet."
-    } else if app.current_error.is_some() {
-        "Fetch failed; showing the last successful reading."
-    } else if app.current_snapshot.is_none() {
-        "Waiting for the first successful reading."
-    } else {
-        "Latest air quality reading."
+    match app.acquisition_state() {
+        AcquisitionState::Unconfigured => {
+            "Set a device URL with config set-url or pass a URL override."
+        }
+        AcquisitionState::WaitingForFirstFetch => "Waiting for the first successful reading.",
+        AcquisitionState::FetchingInitial => "Fetching the first air quality reading.",
+        AcquisitionState::RetryingInitial => {
+            "Retrying after a fetch failure; waiting for first successful reading."
+        }
+        AcquisitionState::FailedNoData => "Fetch failed; no successful reading yet.",
+        AcquisitionState::Loaded => "Latest air quality reading.",
+        AcquisitionState::Refreshing => "Refreshing; showing the latest successful reading.",
+        AcquisitionState::RetryingStale => {
+            "Retrying after a fetch failure; showing the latest successful reading."
+        }
+        AcquisitionState::FailedStale => "Fetch failed; showing the last successful reading.",
     }
 }
 
 /// One-line acquisition summary shown in the wide-terminal footer title.
 pub(super) fn footer_status(app: &TuiApp) -> &'static str {
-    if app.current_error.is_some() && app.current_snapshot.is_none() {
-        "No successful measurements yet."
-    } else if app.current_error.is_some() {
-        "Last successful measurements retained."
-    } else if app.is_fetching {
-        "Fetching measurements…"
-    } else if app.current_snapshot.is_some() {
-        "Latest measurements loaded."
-    } else {
-        "Waiting for measurements."
+    match app.acquisition_state() {
+        AcquisitionState::Unconfigured | AcquisitionState::WaitingForFirstFetch => {
+            "Waiting for measurements."
+        }
+        AcquisitionState::FetchingInitial | AcquisitionState::Refreshing => {
+            "Fetching measurements…"
+        }
+        AcquisitionState::RetryingInitial | AcquisitionState::FailedNoData => {
+            "No successful measurements yet."
+        }
+        AcquisitionState::RetryingStale | AcquisitionState::FailedStale => {
+            "Last successful measurements retained."
+        }
+        AcquisitionState::Loaded => "Latest measurements loaded.",
     }
 }
 
 pub(super) fn fetch_status(app: &TuiApp, now: SystemTime) -> Span<'static> {
     let theme = app.theme;
-    if app.configured_url.is_none() {
-        return Span::styled("missing config", theme.error_style());
-    }
-
-    if app.is_fetching {
-        if app.current_error.is_some() {
-            return Span::styled(
-                failure_status_with_last_age("retrying", app.last_success_at, now),
-                theme.error_style(),
-            );
+    match app.acquisition_state() {
+        AcquisitionState::Unconfigured => Span::styled("missing config", theme.error_style()),
+        AcquisitionState::WaitingForFirstFetch => {
+            Span::styled("waiting for first fetch", theme.muted_style())
         }
-
-        if app.current_snapshot.is_some() {
-            return Span::styled("refreshing", theme.muted_style());
-        }
-
-        return Span::styled("fetching", theme.muted_style());
-    }
-
-    if app.current_error.is_some() {
-        return Span::styled(
+        AcquisitionState::FetchingInitial => Span::styled("fetching", theme.muted_style()),
+        AcquisitionState::Refreshing => Span::styled("refreshing", theme.muted_style()),
+        AcquisitionState::RetryingInitial => Span::styled("retrying", theme.error_style()),
+        AcquisitionState::RetryingStale => Span::styled(
+            failure_status_with_last_age("retrying", app.last_success_at, now),
+            theme.error_style(),
+        ),
+        AcquisitionState::FailedNoData => Span::styled("fetch failed", theme.error_style()),
+        AcquisitionState::FailedStale => Span::styled(
             failure_status_with_last_age("fetch failed", app.last_success_at, now),
             theme.error_style(),
-        );
-    }
-
-    if let Some(last_success_at) = app.last_success_at {
-        let mut text = format!("updated {}", format_system_time_delta(last_success_at, now));
-        if let Some(fetch_duration) = app.last_fetch_duration {
-            text.push_str(&format!(" in {}", format_duration(fetch_duration)));
+        ),
+        AcquisitionState::Loaded => {
+            let mut text = match app.last_success_at {
+                Some(last_success_at) => {
+                    format!("updated {}", format_system_time_delta(last_success_at, now))
+                }
+                None => "updated".to_string(),
+            };
+            if let Some(fetch_duration) = app.last_fetch_duration {
+                text.push_str(&format!(" in {}", format_duration(fetch_duration)));
+            }
+            Span::styled(text, theme.muted_style())
         }
-        return Span::styled(text, theme.muted_style());
     }
-
-    Span::styled("waiting for first fetch", theme.muted_style())
 }
 
 /// How long ago `time` was, in human units. A `time` in the future (clock
@@ -264,6 +259,14 @@ mod tests {
             fetch_status(&app, now).content,
             "updated 1m 30s ago in 125ms"
         );
+
+        // Loaded snapshot without a timestamp stays aligned with Loaded rather
+        // than drifting back to "waiting for first fetch".
+        app.last_success_at = None;
+        app.last_fetch_duration = None;
+        assert_eq!(fetch_status(&app, now).content, "updated");
+        assert_eq!(aqi_message(&app), "Latest air quality reading.");
+        assert_eq!(footer_status(&app), "Latest measurements loaded.");
     }
 
     #[test]

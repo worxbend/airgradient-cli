@@ -428,6 +428,45 @@ fn previous_and_record_separates_query_from_append_and_honors_read_only_opt_out(
     append_reading(dir.path(), &third);
 }
 
+#[test]
+fn previous_and_record_skips_empty_snapshots_and_latest_reading_skips_trailing_empty_lines() {
+    let dir = tempdir().expect("tempdir");
+    let path = dir.path().join("history.jsonl");
+    let valid = SensorSnapshot {
+        co2: Some(612.0),
+        ..SensorSnapshot::default()
+    };
+    let all_empty = SensorSnapshot::default();
+    let all_invalid = SensorSnapshot {
+        aqi: Some(-1.0),
+        co2: Some(50_000.0),
+        ..SensorSnapshot::default()
+    };
+
+    assert_eq!(
+        previous_and_record(Some(&path), Some(&path), &valid, &OneShotFormat::Json),
+        None
+    );
+    for empty in [&all_empty, &all_invalid] {
+        assert_eq!(
+            previous_and_record(Some(&path), Some(&path), empty, &OneShotFormat::Json),
+            Some(valid.clone())
+        );
+    }
+    assert_eq!(history::load(&path).expect("history loads").len(), 1);
+
+    // Pre-existing empty line at the tail must not shadow the last good entry.
+    history::append(
+        &path,
+        &history::Reading::new(UNIX_EPOCH + Duration::from_secs(200), all_empty),
+    )
+    .expect("empty entry appends");
+    assert_eq!(
+        latest_reading_at(&path).map(|reading| reading.snapshot),
+        Some(valid)
+    );
+}
+
 #[tokio::test]
 async fn shows_cached_reading_allows_device_request_errors() {
     use wiremock::{

@@ -4,8 +4,8 @@
 //! preview. That is why closing must restore `theme_preview_origin`: without
 //! it, cancelling would silently leave the previewed theme applied.
 
-use super::{ListCursor, PaletteMessage, TuiApp, View, format_error_chain};
-use crate::{config, tui::theme};
+use super::{ListCursor, PaletteMessage, TuiApp, View};
+use crate::{config, terminal_text::format_error_chain, tui::theme};
 
 impl TuiApp {
     pub fn open_theme_settings(&mut self) {

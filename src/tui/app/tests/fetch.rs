@@ -259,3 +259,66 @@ fn config_editor_clear_url_resets_stale_snapshot_error_and_alerts() {
     assert_eq!(app.current_error, None);
     assert_eq!(app.current_alert(), None);
 }
+
+#[test]
+fn finish_fetch_failure_sanitizes_terminal_escape_sequences() {
+    let mut app = app_with_url();
+    app.finish_fetch_failure(
+        "device \x1b]52;c;SGVsbG8=\x07\x1b[31merror\u{009b}0m\r\n\u{007f}line2",
+        Duration::from_millis(40),
+    );
+
+    let error = app
+        .current_error
+        .as_deref()
+        .expect("fetch error should be recorded");
+    assert_eq!(error, "device error  line2");
+    assert!(!error.chars().any(char::is_control), "{error:?}");
+    assert!(!error.contains("SGVsbG8="), "{error:?}");
+}
+
+#[test]
+fn acquisition_state_maps_every_lifecycle_combination() {
+    let mut unconfigured = TuiApp::new(None, refresh(30));
+    assert_eq!(
+        unconfigured.acquisition_state(),
+        AcquisitionState::Unconfigured
+    );
+    unconfigured.is_fetching = true;
+    unconfigured.current_error = Some("stale".to_string());
+    assert_eq!(
+        unconfigured.acquisition_state(),
+        AcquisitionState::Unconfigured
+    );
+
+    let mut app = app_with_url();
+    assert_eq!(
+        app.acquisition_state(),
+        AcquisitionState::WaitingForFirstFetch
+    );
+
+    app.begin_fetch();
+    assert_eq!(app.acquisition_state(), AcquisitionState::FetchingInitial);
+
+    app.finish_fetch_failure("timeout", Duration::from_millis(50));
+    assert_eq!(app.acquisition_state(), AcquisitionState::FailedNoData);
+
+    app.begin_fetch();
+    assert_eq!(app.acquisition_state(), AcquisitionState::RetryingInitial);
+
+    app.finish_fetch_success(
+        snapshot(42.0, 612.0),
+        Duration::from_millis(80),
+        SystemTime::UNIX_EPOCH,
+    );
+    assert_eq!(app.acquisition_state(), AcquisitionState::Loaded);
+
+    app.begin_fetch();
+    assert_eq!(app.acquisition_state(), AcquisitionState::Refreshing);
+
+    app.finish_fetch_failure("offline", Duration::from_millis(90));
+    assert_eq!(app.acquisition_state(), AcquisitionState::FailedStale);
+
+    app.begin_fetch();
+    assert_eq!(app.acquisition_state(), AcquisitionState::RetryingStale);
+}

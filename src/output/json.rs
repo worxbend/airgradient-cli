@@ -4,11 +4,14 @@
 //! defined by explicit structs rather than assembled ad hoc: a field that
 //! disappears or gets renamed here breaks somebody's script.
 
+use std::borrow::Cow;
+
 use serde::Serialize;
 use serde_json::Value;
 
 use crate::output::OutputMetadata;
 use crate::sensors::{Metric, SensorSnapshot, metrics};
+use crate::terminal_text::escape_json_control_chars;
 
 #[derive(Debug, Serialize)]
 struct JsonOutput<'a> {
@@ -65,7 +68,11 @@ pub fn render_pretty(
     metadata: OutputMetadata<'_>,
 ) -> serde_json::Result<String> {
     let output = build_output(snapshot, previous, metadata);
-    serde_json::to_string_pretty(&output)
+    let raw = serde_json::to_string_pretty(&output)?;
+    Ok(match escape_json_control_chars(&raw) {
+        Cow::Borrowed(_) => raw,
+        Cow::Owned(escaped) => escaped,
+    })
 }
 
 impl From<&Metric> for JsonMetric {
@@ -235,5 +242,43 @@ mod tests {
         assert_eq!(value["snapshot"]["nox"], json!(0.0));
         assert_eq!(value["snapshot"]["temperature_c"], Value::Null);
         assert_eq!(value["snapshot"]["humidity"], json!(45.5));
+    }
+
+    #[test]
+    fn render_pretty_escapes_del_and_c1_control_bytes_losslessly() {
+        let device_url = "http://192.168.1.201/\u{009d}52;c;SGVsbG8=\u{009c}\u{009b}31m\u{007f}";
+        let last_update = "2026-06-21T12:00:00Z\u{0080}\u{0085}\u{009f}";
+        let metadata = OutputMetadata {
+            device_url: Some(device_url),
+            last_update: Some(last_update),
+            fetch_duration: Some(std::time::Duration::from_millis(12)),
+        };
+        let snapshot = SensorSnapshot {
+            aqi: Some(42.0),
+            ..SensorSnapshot::default()
+        };
+
+        let pretty = render_pretty(&snapshot, None, metadata).expect("pretty JSON should render");
+        assert!(
+            !pretty
+                .chars()
+                .any(|ch| matches!(ch, '\u{007f}'..='\u{009f}')),
+            "raw DEL/C1 control byte leaked into pretty JSON: {pretty:?}"
+        );
+        for escape in [
+            "\\u007f", "\\u0080", "\\u0085", "\\u009b", "\\u009c", "\\u009d", "\\u009f",
+        ] {
+            assert!(
+                pretty.contains(escape),
+                "missing escape {escape} in {pretty}"
+            );
+        }
+
+        let parsed: Value =
+            serde_json::from_str(&pretty).expect("escaped pretty JSON must remain valid");
+        let expected = render_value(&snapshot, None, metadata);
+        assert_eq!(parsed, expected);
+        assert_eq!(parsed["device_url"], device_url);
+        assert_eq!(parsed["last_update"], last_update);
     }
 }

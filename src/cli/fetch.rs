@@ -22,8 +22,7 @@ use crate::{
         waybar::{self, StaleContext, WaybarTemplate},
     },
     sensors,
-    terminal_text::sanitize_terminal_text,
-    tui::app::format_error_chain,
+    terminal_text::format_error_chain,
 };
 
 use super::{
@@ -180,8 +179,7 @@ fn render_fetched(format: &OneShotFormat, fetched: &FetchedReading) -> Result<()
     }
     .is_enabled();
     let rendered = format_fetched(format, fetched, text_color_enabled)?;
-    print!("{rendered}");
-    Ok(())
+    super::write_stdout(&rendered)
 }
 
 fn waybar_failure(
@@ -205,7 +203,9 @@ fn waybar_failure(
             now: SystemTime::now(),
         }),
     );
-    println!("{json}");
+    if let Err(write_error) = super::write_stdout_line(&json) {
+        super::print_error(&write_error, verbose);
+    }
 }
 
 pub(super) fn render_waybar_failure(
@@ -214,8 +214,7 @@ pub(super) fn render_waybar_failure(
     template: Option<&WaybarTemplate>,
     cached: Option<CachedReading<'_>>,
 ) -> String {
-    let error_chain = format_error_chain(error);
-    let error_text = sanitize_terminal_text(&error_chain);
+    let error_text = format_error_chain(error);
     let Some(cached) = cached.filter(|_| shows_cached_reading(error)) else {
         return waybar::render_offline(&error_text);
     };
@@ -267,17 +266,23 @@ pub(super) fn previous_and_record(
         OneShotFormat::Waybar { .. } => None,
     };
 
-    if let Some(path) = record_path {
+    // Skip all-empty snapshots (e.g. a rebooting/warming-up monitor returning
+    // `{}` or only sentinel values) so they cannot poison trends or Waybar
+    // stale fallback while live output still renders `--`/`null`.
+    if let Some(path) = record_path
+        && snapshot.has_any_reading()
+    {
         append_reading(path, snapshot);
     }
 
     previous
 }
 
-/// Loads the most recent recorded reading at `path`, logging I/O failures as
-/// warnings so `-v`/`-vv` surfaces storage issues without failing the fetch.
+/// Loads the most recent non-empty recorded reading at `path`, logging I/O
+/// failures as warnings so `-v`/`-vv` surfaces storage issues without failing
+/// the fetch.
 pub(super) fn latest_reading_at(path: &Path) -> Option<history::Reading> {
-    history::load_recent(path, 1)
+    history::load_latest_non_empty(path)
         .inspect_err(|error| {
             tracing::warn!(
                 path = %path.display(),
@@ -286,7 +291,6 @@ pub(super) fn latest_reading_at(path: &Path) -> Option<history::Reading> {
             );
         })
         .ok()?
-        .pop()
 }
 
 /// Appends one reading to `path`, logging I/O failures as warnings so a broken

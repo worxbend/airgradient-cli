@@ -13,12 +13,13 @@ mod template;
 #[cfg(test)]
 mod tests;
 
-use std::time::SystemTime;
+use std::{borrow::Cow, time::SystemTime};
 
 use serde::Serialize;
 
 use crate::output::OutputMetadata;
 use crate::sensors::{Metric, MetricId, Metrics, SensorSnapshot, Status, metrics};
+use crate::terminal_text::escape_json_control_chars;
 
 pub use template::{WaybarFormatError, WaybarTemplate};
 
@@ -258,7 +259,11 @@ pub fn format_reading_age(reading_at: SystemTime, now: SystemTime) -> String {
 }
 
 fn encode(output: &WaybarOutput) -> String {
-    serde_json::to_string(output).expect("waybar output is serializable")
+    let raw = serde_json::to_string(output).expect("waybar output is serializable");
+    match escape_json_control_chars(&raw) {
+        Cow::Borrowed(_) => raw,
+        Cow::Owned(escaped) => escaped,
+    }
 }
 
 fn bar_text(rows: &Metrics) -> String {

@@ -8,14 +8,15 @@ use super::*;
 fn unknown_trend_displays_as_the_missing_value_placeholder() {
     // The text, JSON, and TUI renderers all go through this, so a drift
     // here would show three different placeholders for the same state.
-    assert_eq!(Trend::Unknown.symbol(), "");
     assert_eq!(Trend::Unknown.display_symbol(), MISSING_VALUE);
 }
 
 #[test]
-fn known_trends_display_as_their_own_symbol() {
+fn known_trends_display_as_their_expected_symbols() {
+    assert_eq!(Trend::Stable.display_symbol(), "-");
+    assert_eq!(Trend::Up.display_symbol(), "up");
+    assert_eq!(Trend::Down.display_symbol(), "down");
     for trend in [Trend::Stable, Trend::Up, Trend::Down] {
-        assert_eq!(trend.display_symbol(), trend.symbol());
         assert_ne!(trend.display_symbol(), MISSING_VALUE);
     }
 }
@@ -354,4 +355,39 @@ fn format_reading_guards_non_finite_and_normalizes_negative_zero() {
     assert_eq!(temp.format_reading(-0.06), "-0.1");
     assert_eq!(temp.format_reading(-40.0), "-40.0");
     assert_eq!(built[MetricId::Aqi].format_reading(-0.4), "0");
+}
+
+#[test]
+fn reading_text_formats_present_and_missing_values_with_or_without_units() {
+    let populated = metrics(
+        &SensorSnapshot {
+            aqi: Some(42.0),
+            co2: Some(612.0),
+            temperature_c: Some(21.8),
+            ..SensorSnapshot::default()
+        },
+        None,
+    );
+    assert_eq!(populated[MetricId::Aqi].reading_text(), "42");
+    assert_eq!(populated[MetricId::Co2].reading_text(), "612 ppm");
+    assert_eq!(populated[MetricId::TemperatureC].reading_text(), "21.8 C");
+
+    let empty = metrics(&SensorSnapshot::default(), None);
+    assert_eq!(empty[MetricId::Aqi].reading_text(), "--");
+    assert_eq!(empty[MetricId::Co2].reading_text(), "-- ppm");
+    assert_eq!(empty[MetricId::TemperatureC].reading_text(), "-- C");
+}
+
+#[test]
+fn trend_deadband_matches_stable_epsilon_boundary() {
+    assert_eq!(trend(Some(10.0 + 0.049), Some(10.0)), Trend::Stable);
+    assert_eq!(trend(Some(10.0 - 0.049), Some(10.0)), Trend::Stable);
+    assert_eq!(
+        trend(Some(10.0 + TREND_STABLE_EPSILON), Some(10.0)),
+        Trend::Up
+    );
+    assert_eq!(
+        trend(Some(10.0 - TREND_STABLE_EPSILON), Some(10.0)),
+        Trend::Down
+    );
 }

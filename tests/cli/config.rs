@@ -298,3 +298,77 @@ fn config_set_theme_accepts_unknown_id_without_validation() {
     let json: Value = serde_json::from_str(&contents).expect("config should be JSON");
     assert_eq!(json["theme"], "not-a-real-theme");
 }
+
+#[test]
+fn config_set_refresh_repairs_malformed_refresh_without_false_default_warning() {
+    let dir = tempdir().expect("tempdir should be created");
+    let config_path = dir.path().join("config.json");
+    fs::write(
+        &config_path,
+        serde_json::json!({ "refresh_interval_secs": 99999 }).to_string(),
+    )
+    .expect("config should be written");
+
+    cli()
+        .args([
+            "--config",
+            path_str(&config_path),
+            "config",
+            "set-refresh",
+            "45",
+        ])
+        .assert()
+        .success()
+        .stderr("");
+
+    let contents = fs::read_to_string(&config_path).expect("config should be rewritten");
+    let json: Value = serde_json::from_str(&contents).expect("config should be JSON");
+    assert_eq!(json["refresh_interval_secs"], 45);
+}
+
+#[test]
+fn config_set_refresh_warns_only_about_other_repaired_fields() {
+    let dir = tempdir().expect("tempdir should be created");
+    let config_path = dir.path().join("config.json");
+    fs::write(
+        &config_path,
+        serde_json::json!({ "refresh_interval_secs": 99999, "theme": 42 }).to_string(),
+    )
+    .expect("config should be written");
+
+    cli()
+        .args([
+            "--config",
+            path_str(&config_path),
+            "config",
+            "set-refresh",
+            "45",
+        ])
+        .assert()
+        .success()
+        .stderr(
+            predicate::str::contains("theme")
+                .and(predicate::str::contains("refresh_interval_secs").not()),
+        );
+
+    let contents = fs::read_to_string(&config_path).expect("config should be rewritten");
+    let json: Value = serde_json::from_str(&contents).expect("config should be JSON");
+    assert_eq!(json["refresh_interval_secs"], 45);
+    assert_eq!(json["theme"], "default");
+}
+
+#[test]
+fn config_set_theme_supports_bare_relative_config_filename() {
+    let dir = tempdir().expect("tempdir should be created");
+
+    cli()
+        .current_dir(dir.path())
+        .args(["--config", "config.json", "config", "set-theme", "nord"])
+        .assert()
+        .success()
+        .stderr("");
+
+    let contents = fs::read_to_string(dir.path().join("config.json")).expect("config written");
+    let json: Value = serde_json::from_str(&contents).expect("config should be JSON");
+    assert_eq!(json["theme"], "nord");
+}

@@ -2,6 +2,7 @@
 //! documentation, and shared stderr error formatting.
 
 mod fetch;
+mod stdout;
 
 use std::{ffi::OsStr, path::PathBuf, time::Duration};
 

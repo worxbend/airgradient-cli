@@ -1,17 +1,15 @@
 //! Reading and writing the config file.
 //!
-//! Every write goes through [`write_config`], which merges into the existing
-//! JSON object instead of overwriting it — the desktop app stores fields this
-//! CLI does not model, and a plain serialize-and-replace would silently drop
-//! them. The file is replaced atomically ([`write_atomically`]) so an
-//! interrupted write cannot leave the shared file truncated.
+//! Every write goes through [`merge_and_write_config`], which merges into the
+//! existing JSON object instead of overwriting it — the desktop app stores
+//! fields this CLI does not model, and a plain serialize-and-replace would
+//! silently drop them. The file is replaced atomically ([`write_atomically`])
+//! so an interrupted write cannot leave the shared file truncated.
+//!
+//! Safe file opening and [`ConfigVersion`] fingerprinting live in
+//! [`super::version`]; tolerant per-field repair lives in [`super::lossy`].
 
-use std::{
-    fs,
-    io::{self, Read},
-    path::Path,
-    time::SystemTime,
-};
+use std::{fs, path::Path};
 
 use serde_json::{Map, Value};
 
@@ -19,26 +17,22 @@ use crate::{atomic_file, device_url::DeviceUrl};
 
 use super::{
     Config, ConfigError, DisplayConfig, RefreshInterval,
-    lossy::{config_from_object_lossy, display_config_from_object},
+    lossy::{OverwrittenFields, config_from_object_lossy, display_config_from_object},
+    version::{
+        ConfigVersion, current_config_version, decode_utf8, read_config_bytes_with_version,
+        read_config_string,
+    },
 };
-
-/// Upper bound on `config.json` reads.
-///
-/// A real desktop config is a few hundred bytes; capping reads prevents an
-/// oversized file or special device (such as `--config /dev/zero`) from
-/// causing an unbounded allocation and OOM abort.
-pub(super) const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
 
 /// Reads the config strictly: any malformed field is an error.
 ///
 /// Use [`read_display_config`] instead when the caller should show a broken
 /// config rather than refuse to run.
 pub fn read_config(path: &Path) -> Result<Config, ConfigError> {
-    let Some(mut file) = open_config_file(path)? else {
+    let Some(contents) = read_config_string(path)? else {
         return Ok(Config::default());
     };
 
-    let contents = read_open_file_to_string(&mut file, path)?;
     serde_json::from_str::<Config>(&contents).map_err(|source| ConfigError::Parse {
         path: path.to_path_buf(),
         source,
@@ -52,11 +46,10 @@ pub fn read_config(path: &Path) -> Result<Config, ConfigError> {
 /// File read errors, invalid JSON, non-object top-level JSON, and non-string
 /// `server_url` values still fail so genuine config corruption is not hidden.
 pub fn read_server_url(path: &Path) -> Result<Option<String>, ConfigError> {
-    let Some(mut file) = open_config_file(path)? else {
+    let Some(contents) = read_config_string(path)? else {
         return Ok(None);
     };
 
-    let contents = read_open_file_to_string(&mut file, path)?;
     let mut object = parse_config_object(&contents, path)?;
     let Some(value) = object.remove("server_url") else {
         return Ok(None);
@@ -97,44 +90,34 @@ pub fn write_config(path: &Path, config: &Config) -> Result<(), ConfigError> {
     merge_and_write_config(path, object, config)
 }
 
-/// Opens the config file directly so a missing file maps to `Ok(None)` while
-/// permission or directory errors surface as [`ConfigError::Read`] instead of
-/// being hidden behind a `Path::exists` check.
-fn open_config_file(path: &Path) -> Result<Option<fs::File>, ConfigError> {
-    match fs::File::open(path) {
-        Ok(file) => Ok(Some(file)),
-        Err(source) if source.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(source) => Err(ConfigError::Read {
+/// Writes `config`, unless the file has changed since `expected` was taken.
+///
+/// The guard every read-modify-write against this file needs, expressed once.
+/// See [`update_config`] for what it does and does not cover: a writer landing
+/// inside the microseconds between the check and the rename still wins, but a
+/// change made at any point during the caller's read-modify-write — including
+/// a user sitting in the config editor — is caught and reported instead of
+/// silently overwriting somebody else's edit.
+pub fn write_config_if_unchanged(
+    path: &Path,
+    config: &Config,
+    expected: &ConfigVersion,
+) -> Result<(), ConfigError> {
+    let (current, bytes) = read_config_bytes_with_version(path)?;
+    if current != *expected {
+        return Err(ConfigError::ConcurrentModification {
             path: path.to_path_buf(),
-            source,
-        }),
-    }
-}
-
-fn read_open_file_to_string(file: &mut fs::File, path: &Path) -> Result<String, ConfigError> {
-    let mut bytes = Vec::new();
-    file.by_ref()
-        .take(MAX_CONFIG_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|source| ConfigError::Read {
-            path: path.to_path_buf(),
-            source,
-        })?;
-
-    if bytes.len() as u64 > MAX_CONFIG_BYTES {
-        return Err(ConfigError::Read {
-            path: path.to_path_buf(),
-            source: io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("config file exceeds maximum size of {MAX_CONFIG_BYTES} bytes"),
-            ),
         });
     }
 
-    String::from_utf8(bytes).map_err(|source| ConfigError::Read {
-        path: path.to_path_buf(),
-        source: io::Error::new(io::ErrorKind::InvalidData, source),
-    })
+    let object = match bytes {
+        Some(bytes) => {
+            let contents = decode_utf8(bytes, path)?;
+            parse_config_object(&contents, path)?
+        }
+        None => Map::new(),
+    };
+    merge_and_write_config(path, object, config)
 }
 
 fn parse_config_object(contents: &str, path: &Path) -> Result<Map<String, Value>, ConfigError> {
@@ -152,23 +135,18 @@ fn parse_config_object(contents: &str, path: &Path) -> Result<Map<String, Value>
 }
 
 /// Reads the file's version fingerprint and top-level JSON object from a
-/// single open file descriptor, or returns `(ConfigVersion(None), empty)` when
-/// the file does not exist yet.
+/// single open file descriptor, or returns a missing/dangling-symlink version
+/// with an empty object when the file does not exist yet.
 fn read_config_object_with_version(
     path: &Path,
 ) -> Result<(ConfigVersion, Map<String, Value>), ConfigError> {
-    let Some(mut file) = open_config_file(path)? else {
-        return Ok((ConfigVersion(None), Map::new()));
+    let (version, bytes) = read_config_bytes_with_version(path)?;
+    let Some(bytes) = bytes else {
+        return Ok((version, Map::new()));
     };
 
-    let metadata = file.metadata().map_err(|source| ConfigError::Read {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    let version = ConfigVersion(Some(FileFingerprint::from_metadata(&metadata)));
-    let contents = read_open_file_to_string(&mut file, path)?;
+    let contents = decode_utf8(bytes, path)?;
     let object = parse_config_object(&contents, path)?;
-
     Ok((version, object))
 }
 
@@ -209,9 +187,16 @@ fn merge_and_write_config(
 
 /// Persists an already-validated [`DeviceUrl`] without re-parsing it.
 pub fn set_device_url(path: &Path, url: &DeviceUrl) -> Result<ConfigUpdate, ConfigError> {
-    update_config(path, |config| {
-        config.server_url = Some(url.as_str().to_owned());
-    })
+    update_config(
+        path,
+        OverwrittenFields {
+            server_url: true,
+            ..OverwrittenFields::default()
+        },
+        |config| {
+            config.server_url = Some(url.as_str().to_owned());
+        },
+    )
 }
 
 /// Normalizes `url` through the device boundary before storing it, so the
@@ -226,7 +211,14 @@ pub fn set_refresh(
     path: &Path,
     refresh_interval: RefreshInterval,
 ) -> Result<ConfigUpdate, ConfigError> {
-    update_config(path, |config| config.refresh_interval = refresh_interval)
+    update_config(
+        path,
+        OverwrittenFields {
+            refresh_interval: true,
+            ..OverwrittenFields::default()
+        },
+        |config| config.refresh_interval = refresh_interval,
+    )
 }
 
 pub fn set_refresh_interval(path: &Path, seconds: u64) -> Result<ConfigUpdate, ConfigError> {
@@ -238,7 +230,14 @@ pub fn set_refresh_interval(path: &Path, seconds: u64) -> Result<ConfigUpdate, C
 /// purpose: an unknown id falls back to the default theme at startup, so a
 /// theme added by a newer build is stored, not rejected.
 pub fn set_theme(path: &Path, id: &str) -> Result<ConfigUpdate, ConfigError> {
-    update_config(path, |config| config.theme = id.to_owned())
+    update_config(
+        path,
+        OverwrittenFields {
+            theme: true,
+            ..OverwrittenFields::default()
+        },
+        |config| config.theme = id.to_owned(),
+    )
 }
 
 /// Stores the settings a running TUI session can change, in one write, using
@@ -260,13 +259,21 @@ pub fn set_session_settings(
     refresh_interval: RefreshInterval,
     theme: &str,
 ) -> Result<ConfigUpdate, ConfigError> {
-    update_config(path, |config| {
-        if let Some(url) = url {
-            config.server_url = Some(url.as_str().to_owned());
-        }
-        config.refresh_interval = refresh_interval;
-        config.theme = theme.to_owned();
-    })
+    update_config(
+        path,
+        OverwrittenFields {
+            server_url: url.is_some(),
+            refresh_interval: true,
+            theme: true,
+        },
+        |config| {
+            if let Some(url) = url {
+                config.server_url = Some(url.as_str().to_owned());
+            }
+            config.refresh_interval = refresh_interval;
+            config.theme = theme.to_owned();
+        },
+    )
 }
 
 /// Stores session settings in one write, validating and normalizing `url`
@@ -301,20 +308,21 @@ pub fn set_session(
 /// So the file is checked before the write and the write is refused if it
 /// moved. This is not a true compare-and-set — `rename` cannot be made
 /// conditional portably — and a writer that lands inside the microseconds
-/// between [`fingerprint`] and the rename still wins. What it does do is
-/// shrink the window from "the whole read-modify-write, including a user
+/// between [`current_config_version`] and the rename still wins. What it does
+/// do is shrink the window from "the whole read-modify-write, including a user
 /// typing a URL into the config editor" to that gap, and turn what is left
 /// from silent data loss into an error the user can act on by re-running the
 /// command.
 pub(super) fn update_config(
     path: &Path,
+    overwritten: OverwrittenFields,
     apply: impl FnOnce(&mut Config),
 ) -> Result<ConfigUpdate, ConfigError> {
     let (before, object) = read_config_object_with_version(path)?;
-    let (mut config, warnings) = config_from_object_lossy(&object);
+    let (mut config, warnings) = config_from_object_lossy(&object, overwritten);
     apply(&mut config);
 
-    if config_version(path) != before {
+    if current_config_version(path)? != before {
         return Err(ConfigError::ConcurrentModification {
             path: path.to_path_buf(),
         });
@@ -337,105 +345,4 @@ pub struct ConfigUpdate {
     /// What else was repaired on the way, in the same words `config show`
     /// uses. Empty when the file was already well-formed.
     pub warnings: Vec<String>,
-}
-
-/// Metadata identity for detecting concurrent edits, including same-length
-/// atomic renames within coarse filesystem `mtime` ticks on Unix.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct FileFingerprint {
-    len: u64,
-    modified: Option<SystemTime>,
-    #[cfg(unix)]
-    dev: u64,
-    #[cfg(unix)]
-    ino: u64,
-    #[cfg(unix)]
-    ctime: i64,
-    #[cfg(unix)]
-    ctime_nsec: i64,
-}
-
-impl FileFingerprint {
-    fn from_metadata(metadata: &fs::Metadata) -> Self {
-        #[cfg(unix)]
-        use std::os::unix::fs::MetadataExt;
-
-        Self {
-            len: metadata.len(),
-            modified: metadata.modified().ok(),
-            #[cfg(unix)]
-            dev: metadata.dev(),
-            #[cfg(unix)]
-            ino: metadata.ino(),
-            #[cfg(unix)]
-            ctime: metadata.ctime(),
-            #[cfg(unix)]
-            ctime_nsec: metadata.ctime_nsec(),
-        }
-    }
-}
-
-/// What the file looked like when it was read, for detecting that somebody
-/// else has written it since.
-///
-/// Opaque on purpose: callers carry one from their read to their write and
-/// compare it only by handing it back, so there is nothing to interpret and
-/// no way to construct a version that did not come from a real observation.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ConfigVersion(Option<FileFingerprint>);
-
-/// Fingerprints the file as it is now. Take this *before* reading, so the
-/// window being guarded includes the read itself.
-pub fn config_version(path: &Path) -> ConfigVersion {
-    ConfigVersion(fingerprint(path))
-}
-
-/// Writes `config`, unless the file has changed since `expected` was taken.
-///
-/// The guard every read-modify-write against this file needs, expressed once.
-/// See [`update_config`] for what it does and does not cover: a writer landing
-/// inside the microseconds between the check and the rename still wins, but a
-/// change made at any point during the caller's read-modify-write — including
-/// a user sitting in the config editor — is caught and reported instead of
-/// silently overwriting somebody else's edit.
-pub fn write_config_if_unchanged(
-    path: &Path,
-    config: &Config,
-    expected: &ConfigVersion,
-) -> Result<(), ConfigError> {
-    let Some(mut file) = open_config_file(path)? else {
-        if *expected != ConfigVersion(None) {
-            return Err(ConfigError::ConcurrentModification {
-                path: path.to_path_buf(),
-            });
-        }
-        return merge_and_write_config(path, Map::new(), config);
-    };
-
-    let metadata = file.metadata().map_err(|source| ConfigError::Read {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    let current = ConfigVersion(Some(FileFingerprint::from_metadata(&metadata)));
-    if current != *expected {
-        return Err(ConfigError::ConcurrentModification {
-            path: path.to_path_buf(),
-        });
-    }
-
-    let contents = read_open_file_to_string(&mut file, path)?;
-    let object = parse_config_object(&contents, path)?;
-    merge_and_write_config(path, object, config)
-}
-
-/// What the file looked like, for detecting that somebody else wrote it.
-///
-/// On Unix this pairs size and `mtime` with `(dev, ino, ctime, ctime_nsec)` so
-/// an atomic replacement with identical length inside the same `mtime` tick is
-/// still detected. A missing or unreadable file fingerprints as `None`, so a
-/// file appearing between the two calls is caught too.
-fn fingerprint(path: &Path) -> Option<FileFingerprint> {
-    let metadata = fs::metadata(path).ok()?;
-
-    Some(FileFingerprint::from_metadata(&metadata))
 }

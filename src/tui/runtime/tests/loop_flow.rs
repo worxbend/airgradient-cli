@@ -149,6 +149,7 @@ async fn runtime_refresh_schedule_can_shorten_without_mutating_app_interval() {
 
     terminal.enter().expect("terminal should enter");
     let mut fake_clock = FakeClock::new(clock);
+    let mut shutdown = ShutdownSignal::never();
     let result = run_loop(
         &mut terminal,
         &mut app,
@@ -158,6 +159,7 @@ async fn runtime_refresh_schedule_can_shorten_without_mutating_app_interval() {
             initial_refresh_schedule_interval: refresh_schedule_interval,
             priming_event: None,
             history_writer: None,
+            shutdown: &mut shutdown,
         },
     )
     .await;
@@ -392,4 +394,102 @@ async fn current_thread_runtime_progresses_fetch_while_terminal_poll_blocks() {
         fetch_completed.load(Ordering::SeqCst),
         "background fetch task should progress while terminal polling is blocking"
     );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn all_empty_200_payload_updates_live_state_without_recording_to_history_writer() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let history_path = temp_dir.path().join("history.jsonl");
+    let writer = HistoryWriter::spawn(history_path.clone());
+
+    let warming_up = json!({
+        "wifi": -57,
+        "boot": 1,
+        "rco2": -1,
+        "pm02": null
+    });
+    let mut terminal = HarnessTerminal::with_events([RuntimeEvent::Refresh, RuntimeEvent::Quit]);
+    let mut fetcher = HarnessFetcher::new([Ok(successful_payload()), Ok(warming_up)]);
+    let mut app = app(Some(configured_url()));
+
+    let mut shutdown = ShutdownSignal::never();
+    run_with_adapters_with_refresh_interval(
+        &mut terminal,
+        &mut app,
+        &mut fetcher,
+        AdapterRunOptions {
+            refresh_schedule_interval: Duration::from_secs(30),
+            show_splash: false,
+            history_writer: Some(&writer),
+            shutdown: &mut shutdown,
+        },
+    )
+    .await
+    .expect("runtime should quit cleanly");
+
+    writer.shutdown().await;
+
+    assert_eq!(
+        app.current_snapshot,
+        Some(crate::sensors::SensorSnapshot::default())
+    );
+    let stored = crate::history::load(&history_path).expect("history should load");
+    assert_eq!(
+        stored.len(),
+        1,
+        "empty warming-up payload must not be persisted"
+    );
+    assert_eq!(stored[0].snapshot.aqi, Some(42.0));
+}
+
+async fn run_coalesced_follow_up_case(
+    events: impl IntoIterator<Item = RuntimeEvent>,
+    polls: &[(bool, u64)],
+) -> usize {
+    let clock = test_clock_start();
+    let mut terminal = HarnessTerminal::with_events(events).with_clock(clock.clone());
+    for &(ready, secs) in polls {
+        terminal.polls.push_back(Ok(ready));
+        terminal.poll_advances.push_back(Duration::from_secs(secs));
+    }
+    let mut fetcher = HarnessFetcher::pending_then([
+        None,
+        None,
+        None,
+        None,
+        Some(Ok(successful_payload())),
+        Some(Ok(later_successful_payload())),
+    ]);
+    let mut app = app(Some(configured_url()));
+    app.refresh_interval = refresh(5);
+
+    run_with_harness_clock(&mut terminal, &mut app, &mut fetcher, clock)
+        .await
+        .expect("loop should exit cleanly");
+
+    fetcher.calls.len()
+}
+
+#[tokio::test]
+async fn slow_device_coalesced_follow_up_restarts_refresh_schedule() {
+    // t=6s triggers due refresh while fetch 1 is still in flight (sets follow-up,
+    // schedule -> 11s); t=10s fetch 1 finishes & starts coalesced fetch 2
+    // (must restart schedule -> 15s); t=12s must NOT fire a 3rd fetch.
+    let calls =
+        run_coalesced_follow_up_case([RuntimeEvent::Quit], &[(false, 6), (false, 4), (false, 2)])
+            .await;
+    assert_eq!(calls, 2);
+}
+
+#[tokio::test]
+async fn manual_refresh_while_busy_coalesced_follow_up_restarts_refresh_schedule() {
+    // t=2s manual `r` coalesces follow-up (schedule -> 7s); t=5s fetch 1 finishes
+    // & starts follow-up fetch 2 (must restart schedule -> 10s); t=8s must NOT
+    // fire an early 3rd fetch.
+    let calls = run_coalesced_follow_up_case(
+        [RuntimeEvent::Refresh, RuntimeEvent::Quit],
+        &[(true, 2), (false, 3), (false, 3)],
+    )
+    .await;
+    assert_eq!(calls, 2);
 }

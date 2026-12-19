@@ -4,17 +4,20 @@
 //! best-effort: a config file that cannot be written must not undo a change
 //! the user can already see on screen.
 
+use std::borrow::Cow;
+
 use crate::{
     config,
-    device_url::DeviceUrl,
+    device_url::{DeviceUrl, redact_userinfo},
     refresh_interval::RefreshInterval,
+    terminal_text::{format_error_chain, sanitize_terminal_text},
     tui::{
         command::{self, PaletteCommand},
         theme::Theme,
     },
 };
 
-use super::{PaletteOutcome, TuiApp, View, format_error_chain};
+use super::{PaletteOutcome, TuiApp, View};
 
 /// Whether a palette message reports something that worked or something that
 /// did not.
@@ -40,16 +43,23 @@ pub struct PaletteMessage {
 impl PaletteMessage {
     pub fn success(text: impl Into<String>) -> Self {
         Self {
-            text: text.into(),
+            text: sanitize_owned(text.into()),
             kind: PaletteMessageKind::Success,
         }
     }
 
     pub fn error(text: impl Into<String>) -> Self {
         Self {
-            text: text.into(),
+            text: sanitize_owned(text.into()),
             kind: PaletteMessageKind::Error,
         }
+    }
+}
+
+fn sanitize_owned(text: String) -> String {
+    match sanitize_terminal_text(&text) {
+        Cow::Borrowed(_) => text,
+        Cow::Owned(sanitized) => sanitized,
     }
 }
 
@@ -159,7 +169,7 @@ impl TuiApp {
                     self.persist_theme(resolved.id),
                 )
             }
-            None => PaletteMessage::error(format!("unknown theme: {id}")),
+            None => PaletteMessage::error(format!("unknown theme: {}", redact_userinfo(id))),
         }
     }
 

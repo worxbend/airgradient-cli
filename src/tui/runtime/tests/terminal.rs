@@ -153,3 +153,84 @@ fn map_crossterm_event_ignores_key_release_and_focus_events() {
         RuntimeEvent::Ignored
     );
 }
+
+#[test]
+fn map_crossterm_event_accepts_key_repeat_while_ignoring_key_release() {
+    let key = |code, kind| {
+        Event::Key(KeyEvent {
+            code,
+            modifiers: KeyModifiers::NONE,
+            kind,
+            state: KeyEventState::NONE,
+        })
+    };
+
+    assert_eq!(
+        map_crossterm_event(
+            key(KeyCode::Backspace, KeyEventKind::Repeat),
+            InputMode::TextEntry
+        ),
+        RuntimeEvent::PaletteBackspace
+    );
+    assert_eq!(
+        map_crossterm_event(
+            key(KeyCode::Char('a'), KeyEventKind::Repeat),
+            InputMode::TextEntry
+        ),
+        RuntimeEvent::PaletteChar('a')
+    );
+    assert_eq!(
+        map_crossterm_event(
+            key(KeyCode::Char('j'), KeyEventKind::Repeat),
+            InputMode::ModalNav
+        ),
+        RuntimeEvent::NavDown
+    );
+    assert_eq!(
+        map_crossterm_event(key(KeyCode::Up, KeyEventKind::Repeat), InputMode::ModalNav),
+        RuntimeEvent::NavUp
+    );
+    assert_eq!(
+        map_crossterm_event(
+            key(KeyCode::Backspace, KeyEventKind::Release),
+            InputMode::TextEntry
+        ),
+        RuntimeEvent::Ignored
+    );
+    assert_eq!(
+        map_crossterm_event(
+            key(KeyCode::Char('j'), KeyEventKind::Release),
+            InputMode::ModalNav
+        ),
+        RuntimeEvent::Ignored
+    );
+}
+
+#[test]
+fn terminal_state_bitmask_roundtrips_every_combination_and_atomic_take_clears() {
+    use std::sync::atomic::{AtomicU8, Ordering};
+
+    assert_eq!(TerminalState::NONE.to_bits(), 0);
+    assert_eq!(TerminalState::from_bits(0), TerminalState::NONE);
+
+    for bits in 0u8..16 {
+        let state = TerminalState::from_bits(bits);
+        assert_eq!(state.to_bits(), bits, "roundtrip failed for bits {bits:#b}");
+    }
+
+    let slot = AtomicU8::new(0);
+    let active = TerminalState {
+        raw_mode: true,
+        alternate_screen: true,
+        mouse_capture: true,
+        cursor_restore_needed: true,
+    };
+    sync_terminal_state_to(&slot, active);
+    assert_eq!(slot.load(Ordering::Acquire), active.to_bits());
+
+    // First take returns the active flags and atomically zeroes the slot so
+    // any subsequent panic-hook or Drop pass observes a clean state.
+    assert_eq!(take_terminal_state_from(&slot), active);
+    assert_eq!(slot.load(Ordering::Acquire), 0);
+    assert_eq!(take_terminal_state_from(&slot), TerminalState::NONE);
+}

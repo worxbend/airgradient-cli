@@ -290,3 +290,52 @@ fn out_of_domain_aqi_omits_percentage_renders_missing_and_classifies_unknown() {
     );
     assert_eq!(max_valid["class"], "very_unhealthy");
 }
+
+#[test]
+fn waybar_encoder_escapes_del_and_c1_control_bytes_losslessly() {
+    let payload = "http://monitor.local/\u{009d}52;c;SGVsbG8=\u{009c}\u{009b}31m\u{007f}\u{0080}";
+    let age = "2m\u{0085}ago\u{007f}";
+    let error = "down \u{009b}2J\u{007f}";
+    let assert_escaped = |raw: &str| {
+        assert!(
+            !raw.chars().any(|ch| matches!(ch, '\u{007f}'..='\u{009f}')),
+            "raw DEL/C1 control byte leaked into Waybar JSON: {raw:?}"
+        );
+    };
+
+    let live_raw = render_live(
+        &full_snapshot(),
+        OutputMetadata {
+            device_url: Some(payload),
+            ..OutputMetadata::default()
+        },
+    );
+    assert_escaped(&live_raw);
+    let live = parse(&live_raw);
+    assert!(
+        live["tooltip"]
+            .as_str()
+            .expect("tooltip")
+            .starts_with(payload),
+        "live tooltip should round-trip losslessly"
+    );
+
+    let stale_raw = render_stale(
+        &full_snapshot(),
+        OutputMetadata {
+            device_url: Some(payload),
+            ..OutputMetadata::default()
+        },
+        error,
+        age,
+    );
+    assert_escaped(&stale_raw);
+    let stale = parse(&stale_raw);
+    let stale_tooltip = stale["tooltip"].as_str().expect("stale tooltip");
+    assert!(stale_tooltip.starts_with(&format!("{error}\n{age}\n{payload}\n")));
+
+    let offline_raw = render_offline(error);
+    assert_escaped(&offline_raw);
+    let offline = parse(&offline_raw);
+    assert_eq!(offline["tooltip"], error);
+}

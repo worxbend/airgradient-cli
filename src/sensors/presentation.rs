@@ -57,22 +57,15 @@ pub enum Trend {
 }
 
 impl Trend {
-    const fn symbol(self) -> &'static str {
-        match self {
-            Self::Unknown => "",
-            Self::Stable => "-",
-            Self::Up => "up",
-            Self::Down => "down",
-        }
-    }
-
     /// The trend as shown to a user. An unknown trend has no symbol of its
     /// own — there is nothing to compare against yet — so it reads as the
     /// missing-value placeholder rather than as an empty cell.
     pub const fn display_symbol(self) -> &'static str {
         match self {
             Self::Unknown => MISSING_VALUE,
-            other => other.symbol(),
+            Self::Stable => "-",
+            Self::Up => "up",
+            Self::Down => "down",
         }
     }
 }
@@ -106,9 +99,10 @@ impl Metric {
         self.formatted_value.as_deref().unwrap_or(MISSING_VALUE)
     }
 
-    /// This reading with its unit — "612 ppm", "21.8 °C", or "--" — phrased
-    /// once here so the alert banner, the cards and the text output cannot
-    /// word the same reading three different ways.
+    /// This reading with its unit — e.g., `"612 ppm"`, `"21.8 C"`, `"--"`
+    /// (unitless AQI when missing), or `"-- ppm"` (missing with a unit) —
+    /// phrased once here so Waybar output, alert toasts, and the chart summary
+    /// cannot word the same reading differently.
     ///
     /// A metric with no unit (the AQI) is just its value, with no trailing
     /// space to trim.
@@ -135,6 +129,7 @@ impl Metric {
 /// compile time so lookups through [`Metrics::get`] are infallible and a key
 /// rename cannot leave a stale string behind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(usize)]
 pub enum MetricId {
     Aqi,
     Co2,
@@ -150,7 +145,7 @@ pub enum MetricId {
 
 impl MetricId {
     /// Every metric identifier in display order — AQI first.
-    pub const ALL: [Self; Metrics::LEN] = [
+    pub const ALL: [Self; 10] = [
         Self::Aqi,
         Self::Co2,
         Self::Pm25,
@@ -184,20 +179,31 @@ impl MetricId {
     }
 
     const fn index(self) -> usize {
-        match self {
-            Self::Aqi => 0,
-            Self::Co2 => 1,
-            Self::Pm25 => 2,
-            Self::Pm1 => 3,
-            Self::Pm10 => 4,
-            Self::Pm03Count => 5,
-            Self::Tvoc => 6,
-            Self::Nox => 7,
-            Self::TemperatureC => 8,
-            Self::Humidity => 9,
-        }
+        self as usize
     }
 }
+
+// Compile-time guard tying `MetricId` discriminants, `MetricId::ALL`, and
+// `SPECS` together so reordering any one list fails compilation instead of
+// serving one sensor's value and scale under another metric's identity.
+const _: () = {
+    assert!(
+        SPECS[0].id.index() == MetricId::Aqi.index(),
+        "AQI must remain the first metric row"
+    );
+    let mut index = 0;
+    while index < MetricId::ALL.len() {
+        assert!(
+            MetricId::ALL[index].index() == index,
+            "MetricId::ALL must match MetricId discriminant order"
+        );
+        assert!(
+            SPECS[index].id.index() == index,
+            "SPECS order must match MetricId::ALL"
+        );
+        index += 1;
+    }
+};
 
 /// The metric rows for one reading, with every known metric reachable by
 /// [`MetricId`] without a fallible lookup.
@@ -354,6 +360,14 @@ fn format_value(value: f64, decimals: usize) -> String {
     formatted
 }
 
+/// Deadband below which two consecutive readings are reported as
+/// [`Trend::Stable`].
+///
+/// Half of the smallest displayed precision step (`0.1` for 1-decimal metrics
+/// such as PM2.5, temperature, and humidity), so sub-display jitter that still
+/// formats identically does not flicker the trend indicator.
+const TREND_STABLE_EPSILON: f64 = 0.05;
+
 fn trend(value: Option<f64>, previous: Option<f64>) -> Trend {
     let (Some(value), Some(previous)) = (value, previous) else {
         return Trend::Unknown;
@@ -363,7 +377,7 @@ fn trend(value: Option<f64>, previous: Option<f64>) -> Trend {
     if !delta.is_finite() {
         return Trend::Unknown;
     }
-    if delta.abs() < 0.05 {
+    if delta.abs() < TREND_STABLE_EPSILON {
         Trend::Stable
     } else if delta > 0.0 {
         Trend::Up

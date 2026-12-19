@@ -89,8 +89,12 @@ pub(super) fn render_band_gauge(frame: &mut Frame<'_>, area: Rect, theme: Theme,
 /// solid up to the reading and hollow past it.
 fn render_bar(frame: &mut Frame<'_>, area: Rect, theme: Theme, metric: &Metric) {
     let width = area.width;
-    let reading = metric.value.unwrap_or(0.0).clamp(0.0, metric.scale.max());
-    let filled_cells = ((reading / metric.scale.max()) * f64::from(width)).round() as u16;
+    let max = metric.scale.max();
+    let filled_cells = metric
+        .value
+        .filter(|value| value.is_finite() && max.is_finite() && max > 0.0)
+        .map(|value| ((value.clamp(0.0, max) / max) * f64::from(width)).round() as u16)
+        .unwrap_or(0);
     let (filled_glyph, unfilled_glyph) = if theme.nerd_icons {
         (FILLED, UNFILLED)
     } else {
@@ -99,23 +103,21 @@ fn render_bar(frame: &mut Frame<'_>, area: Rect, theme: Theme, metric: &Metric) 
 
     let cells: Vec<Span> = (0..width)
         .map(|cell| {
-            // The value this cell stands for, so its colour comes from the same
-            // classifier the reading itself went through.
-            let at = (f64::from(cell) + 0.5) / f64::from(width) * metric.scale.max();
-            let band = metric.scale.classify(Some(at));
             let filled = cell < filled_cells;
+            let (glyph, style) = if filled {
+                // The value this cell stands for, so its colour comes from the
+                // same classifier the reading itself went through.
+                let at = (f64::from(cell) + 0.5) / f64::from(width) * max;
+                let band = metric.scale.classify(Some(at));
+                (filled_glyph, Style::default().fg(theme.status_color(band)))
+            } else {
+                // One neutral colour, deliberately not this cell's band:
+                // colouring the empty run would read as a reading that is
+                // already there. The ticks below carry the headroom.
+                (unfilled_glyph, Style::default().fg(theme.track()))
+            };
 
-            Span::styled(
-                if filled { filled_glyph } else { unfilled_glyph },
-                if filled {
-                    Style::default().fg(theme.status_color(band))
-                } else {
-                    // One neutral colour, deliberately not this cell's band:
-                    // colouring the empty run would read as a reading that is
-                    // already there. The ticks below carry the headroom.
-                    theme.border_style().fg(theme.track())
-                },
-            )
+            Span::styled(glyph, style)
         })
         .collect();
 
@@ -365,5 +367,81 @@ mod tests {
     #[test]
     fn a_zero_width_gauge_has_no_ticks_rather_than_panicking() {
         assert!(tick_positions(&co2_metric(700.0), 0).is_empty());
+    }
+
+    #[test]
+    fn missing_and_non_finite_readings_draw_empty_muted_track() {
+        let theme = Theme::default_theme();
+        let base = co2_metric(1600.0);
+
+        for reading in [
+            None,
+            Some(f64::NAN),
+            Some(f64::INFINITY),
+            Some(f64::NEG_INFINITY),
+        ] {
+            let mut metric = base.clone();
+            metric.value = reading;
+            let cells = render_bar_cells(&metric, 20);
+            assert!(
+                cells
+                    .iter()
+                    .all(|(symbol, fg)| symbol == UNFILLED && *fg == theme.track()),
+                "reading {reading:?} must draw zero filled cells: {cells:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn band_gauge_degrades_across_width_and_height_boundaries() {
+        let metric = co2_metric(1200.0);
+        let theme = Theme::default_theme();
+        let render_rows = |width: u16, height: u16| -> Vec<String> {
+            let mut terminal =
+                Terminal::new(TestBackend::new(width.max(1), height.max(1))).expect("terminal");
+            terminal
+                .draw(|frame| {
+                    let area = Rect::new(0, 0, width, height);
+                    render_band_gauge(frame, area, theme, &metric);
+                })
+                .expect("gauge render");
+            let buf = terminal.backend().buffer();
+            (0..height.max(1))
+                .map(|y| {
+                    (0..width.max(1))
+                        .map(|x| buf[(x, y)].symbol())
+                        .collect::<String>()
+                })
+                .collect()
+        };
+
+        // height == 0 and width < 4 draw nothing without panicking.
+        assert!(render_rows(40, 0)[0].trim().is_empty());
+        assert!(
+            render_rows(3, FULL_HEIGHT)
+                .iter()
+                .all(|r| r.trim().is_empty())
+        );
+
+        // width in 4..MIN_TICK_WIDTH draws bar only, even when height == 3.
+        for width in [4, MIN_TICK_WIDTH - 1] {
+            let rows = render_rows(width, FULL_HEIGHT);
+            assert!(rows[0].contains(FILLED) && rows[0].contains(UNFILLED));
+            assert!(rows[1].trim().is_empty(), "width {width}: {:?}", rows[1]);
+            assert!(rows[2].trim().is_empty(), "width {width}: {:?}", rows[2]);
+        }
+
+        // At MIN_TICK_WIDTH, height 1 = bar, 2 = bar + ticks, 3 = bar + ticks + scale.
+        let one = render_rows(MIN_TICK_WIDTH, SINGLE_ROW);
+        assert!(one[0].contains(FILLED));
+
+        let two = render_rows(MIN_TICK_WIDTH, 2);
+        assert!(two[0].contains(FILLED));
+        assert!(two[1].contains(TICK));
+
+        let three = render_rows(MIN_TICK_WIDTH, FULL_HEIGHT);
+        assert!(three[0].contains(FILLED));
+        assert!(three[1].contains(TICK));
+        assert!(three[2].contains('0') && three[2].contains("2k"));
     }
 }

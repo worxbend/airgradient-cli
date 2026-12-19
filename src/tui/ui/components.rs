@@ -26,7 +26,7 @@ pub(super) fn block(theme: Theme) -> Block<'static> {
         .borders(Borders::ALL)
         .border_set(symbols::border::ROUNDED)
         .border_style(theme.border_style())
-        .style(theme.panel_style())
+        .style(theme.surface_style())
 }
 
 pub(super) fn panel(theme: Theme, title: &str, state: VisualState) -> Block<'static> {
@@ -104,13 +104,28 @@ pub(super) fn tab(theme: Theme, label: &str, active: bool) -> Span<'static> {
 
 /// A bounded progress meter, with an eighth-cell tip only in the Unicode theme.
 pub(super) fn meter(theme: Theme, ratio: f64, width: u16, state: VisualState) -> Line<'static> {
-    let ratio = if ratio.is_finite() {
-        ratio.clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
+    meter_with_color(theme, Some(ratio), width, theme.state_color(state))
+}
+
+/// Severity-coloured progress meter backed by [`Theme::status_color`].
+///
+/// A missing or non-finite `ratio` draws an all-track empty bar so an absent
+/// reading never appears as a filled zero measurement.
+pub(super) fn status_meter(
+    theme: Theme,
+    ratio: Option<f64>,
+    width: u16,
+    status: Status,
+) -> Line<'static> {
+    meter_with_color(theme, ratio, width, theme.status_color(status))
+}
+
+fn meter_with_color(theme: Theme, ratio: Option<f64>, width: u16, color: Color) -> Line<'static> {
+    let ratio = ratio
+        .filter(|value| value.is_finite())
+        .map(|value| value.clamp(0.0, 1.0))
+        .unwrap_or(0.0);
     let filled = ratio * f64::from(width);
-    let color = theme.state_color(state);
     let spans = (0..width)
         .map(|column| {
             let remaining = (filled - f64::from(column)).clamp(0.0, 1.0);
@@ -261,6 +276,35 @@ mod tests {
     }
 
     #[test]
+    fn status_meter_uses_status_color_and_renders_empty_track_for_missing_or_non_finite() {
+        let theme = Theme::default_theme();
+        for status in Status::ALL {
+            let line = status_meter(theme, Some(0.5), 10, status);
+            assert_eq!(line.width(), 10);
+            assert_eq!(line.spans[0].content, "━");
+            assert_eq!(line.spans[0].style.fg, Some(theme.status_color(status)));
+            assert_eq!(line.spans[9].content, "─");
+            assert_eq!(line.spans[9].style.fg, Some(theme.track()));
+        }
+
+        for missing in [
+            None,
+            Some(f64::NAN),
+            Some(f64::INFINITY),
+            Some(f64::NEG_INFINITY),
+        ] {
+            let line = status_meter(theme, missing, 8, Status::Unhealthy);
+            assert_eq!(line.width(), 8);
+            assert!(
+                line.spans
+                    .iter()
+                    .all(|span| span.content == "─" && span.style.fg == Some(theme.track())),
+                "missing/non-finite {missing:?} should draw all-track bar: {line:?}"
+            );
+        }
+    }
+
+    #[test]
     fn meter_keeps_glyph_and_color_coupled_at_partial_boundaries() {
         let mono = Theme::by_id("mono");
         let active_mono = mono.state_color(VisualState::Active);
@@ -339,7 +383,7 @@ mod tests {
             .draw(|frame| {
                 // Pre-populate stale ASCII glyphs across the entire area.
                 frame.render_widget(
-                    Paragraph::new("ABCDEFGHIJ").style(theme.panel_style()),
+                    Paragraph::new("ABCDEFGHIJ").style(theme.surface_style()),
                     area,
                 );
                 // 4 wide CJK chars (8 cols) + 1-col cursor = 9 cols (1 short of width 10).

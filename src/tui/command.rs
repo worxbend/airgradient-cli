@@ -4,7 +4,11 @@
 //! CLI's needs — setting the device URL, refresh interval, and theme, opening
 //! the full config editor or theme picker, saving, and quitting.
 
-use crate::refresh_interval::RefreshInterval;
+use crate::{
+    device_url::redact_userinfo,
+    refresh_interval::{ParseRefreshIntervalError, RefreshInterval},
+    terminal_text::sanitize_terminal_text,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PaletteCommand {
@@ -106,7 +110,16 @@ pub fn parse(input: &str) -> Result<PaletteCommand, String> {
             }
             rest.parse::<RefreshInterval>()
                 .map(|interval| PaletteCommand::SetRefresh(interval.as_secs()))
-                .map_err(|error| error.to_string())
+                .map_err(|error| match error {
+                    ParseRefreshIntervalError::InvalidInteger { source, .. } => {
+                        ParseRefreshIntervalError::InvalidInteger {
+                            input: sanitize_echoed_token(rest),
+                            source,
+                        }
+                        .to_string()
+                    }
+                    ParseRefreshIntervalError::OutOfRange(out_of_range) => out_of_range.to_string(),
+                })
         }
         "theme" => {
             if rest.is_empty() {
@@ -119,7 +132,7 @@ pub fn parse(input: &str) -> Result<PaletteCommand, String> {
         "themes" => expect_no_args(&lower_verb, rest, PaletteCommand::OpenThemes),
         "save" => expect_no_args(&lower_verb, rest, PaletteCommand::Save),
         "quit" | "q" => expect_no_args(&lower_verb, rest, PaletteCommand::Quit),
-        other => Err(format!("unknown command: {other}")),
+        other => Err(format!("unknown command: {}", sanitize_echoed_token(other))),
     }
 }
 
@@ -131,8 +144,15 @@ fn expect_no_args(
     if rest.is_empty() {
         Ok(command)
     } else {
-        Err(format!("{verb} takes no arguments (got {rest:?})"))
+        let safe_rest = sanitize_echoed_token(rest);
+        Err(format!("{verb} takes no arguments (got {safe_rest:?})"))
     }
+}
+
+/// Redacts embedded URL credentials before stripping terminal escapes so an
+/// unterminated escape inside a password cannot swallow the `@` delimiter.
+fn sanitize_echoed_token(token: &str) -> String {
+    sanitize_terminal_text(&redact_userinfo(token)).into_owned()
 }
 
 #[cfg(test)]
@@ -293,5 +313,44 @@ mod tests {
         assert_eq!(matching_usages("themes"), vec!["themes"]);
         assert_eq!(matching_usages("q"), vec!["quit"]);
         assert!(matching_usages("unknown").is_empty());
+    }
+
+    #[test]
+    fn parse_errors_redact_embedded_credentials_and_strip_terminal_escapes() {
+        let unknown_url =
+            parse("http://admin:hunter2@192.168.1.201").expect_err("bare URL verb must fail");
+        assert!(!unknown_url.contains("hunter2"), "{unknown_url}");
+        assert!(!unknown_url.contains("admin"), "{unknown_url}");
+        assert!(
+            unknown_url.contains("http://***@192.168.1.201"),
+            "{unknown_url}"
+        );
+
+        let save_url = parse("save http://admin:hunter2@192.168.1.201")
+            .expect_err("zero-arg command with URL must fail");
+        assert!(!save_url.contains("hunter2"), "{save_url}");
+        assert!(!save_url.contains("admin"), "{save_url}");
+        assert!(save_url.contains("http://***@192.168.1.201"), "{save_url}");
+
+        let refresh_url = parse("refresh http://admin:hunter2@192.168.1.201")
+            .expect_err("credentialed URL as refresh must fail");
+        assert!(!refresh_url.contains("hunter2"), "{refresh_url}");
+        assert!(!refresh_url.contains("admin"), "{refresh_url}");
+        assert!(
+            refresh_url.contains("http://***@192.168.1.201"),
+            "{refresh_url}"
+        );
+
+        for payload in [
+            "\x1b]52;c;SGVsbG8=\x07\x1b[31mbogus\u{009b}1m",
+            "save \x1b]52;c;SGVsbG8=\x07\x1b[31mextra\r\n",
+            "refresh \x1b]52;c;SGVsbG8=\x07\u{009b}31mbad\x7f",
+            "http://admin:hunter2\x1b]52;c;unterminated@192.168.1.201",
+        ] {
+            let error = parse(payload).expect_err(&format!("{payload:?} must fail"));
+            assert!(!error.chars().any(char::is_control), "{error:?}");
+            assert!(!error.contains("SGVsbG8="), "{error:?}");
+            assert!(!error.contains("hunter2"), "{error:?}");
+        }
     }
 }

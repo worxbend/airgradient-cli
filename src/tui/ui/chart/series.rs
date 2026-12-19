@@ -11,7 +11,7 @@ use ratatui::text::Span;
 
 use crate::{
     history::Reading,
-    sensors::{Metric, Status},
+    sensors::{Metric, MetricId, Status},
     tui::{app::TuiApp, theme::Theme, ui::format::format_duration},
 };
 
@@ -57,8 +57,8 @@ pub(super) fn split_into_bands(
 /// report are dropped rather than plotted as zero — the line then joins across
 /// the gap, which is honest about there being no measurement rather than
 /// inventing a plunge to the floor.
-pub(super) fn plot_points(app: &TuiApp, metric: &Metric, now: SystemTime) -> Vec<(f64, f64)> {
-    let values = app.metric_history(metric.key);
+pub(super) fn plot_points(app: &TuiApp, metric_id: MetricId, now: SystemTime) -> Vec<(f64, f64)> {
+    let values = app.metric_history_for(metric_id);
 
     app.reading_history()
         .zip(values)

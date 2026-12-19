@@ -30,12 +30,19 @@ fn accepts_http_and_https_schemes() {
 
 #[test]
 fn rejects_unsupported_schemes() {
-    let err = DeviceUrl::parse("ftp://192.168.1.201").expect_err("URL should be rejected");
+    for (input, expected) in [
+        ("ftp://192.168.1.201", "ftp"),
+        ("file:///etc/passwd", "file"),
+        ("file:/etc/passwd", "file"),
+        ("FILE:///etc/passwd", "file"),
+    ] {
+        let err = DeviceUrl::parse(input).expect_err("URL should be rejected");
 
-    assert!(matches!(
-        err,
-        DeviceUrlError::UnsupportedScheme { scheme } if scheme == "ftp"
-    ));
+        assert!(
+            matches!(err, DeviceUrlError::UnsupportedScheme { ref scheme } if scheme == expected),
+            "{input}: got {err:?}"
+        );
+    }
 }
 
 #[test]
@@ -109,9 +116,57 @@ fn redact_userinfo_stops_at_query_and_fragment_boundaries() {
         "http://:::/measures#section@1"
     );
     assert_eq!(
+        redact_userinfo("http://192.168.1.201:99999/measures?email=user@example.com"),
+        "http://192.168.1.201:99999/measures?email=user@example.com"
+    );
+    assert_eq!(
+        redact_userinfo("http://[::1]:8080/measures#section@1"),
+        "http://[::1]:8080/measures#section@1"
+    );
+    assert_eq!(
         redact_userinfo("http://admin:p/ass@:::/measures?email=user@example.com#section@1"),
         "http://***@:::/measures?email=user@example.com#section@1"
     );
+}
+
+#[test]
+fn redact_userinfo_masks_passwords_containing_slash_and_query_or_fragment_delimiters() {
+    assert_eq!(
+        redact_userinfo("http://admin:p/a?ss@192.168.1.201"),
+        "http://***@192.168.1.201"
+    );
+    assert_eq!(
+        redact_userinfo("http://admin:p/a#ss@192.168.1.201"),
+        "http://***@192.168.1.201"
+    );
+    assert_eq!(
+        redact_userinfo("http://admin:p/a?ss@192.168.1.201/measures?email=user@example.com"),
+        "http://***@192.168.1.201/measures?email=user@example.com"
+    );
+    assert_eq!(
+        redact_userinfo("http://admin:p/a#ss@192.168.1.201/measures#section@1"),
+        "http://***@192.168.1.201/measures#section@1"
+    );
+    assert_eq!(
+        redact_userinfo("http://admin:p?a/b@192.168.1.201"),
+        "http://***@192.168.1.201"
+    );
+    assert_eq!(
+        redact_userinfo("admin:p/a?ss@192.168.1.201"),
+        "***@192.168.1.201"
+    );
+
+    for (input, secret) in [
+        ("http://admin:p/a?ss@192.168.1.201", "p/a?ss"),
+        ("http://admin:p/a#ss@192.168.1.201", "p/a#ss"),
+        ("http://admin:p?a/b@192.168.1.201", "p?a/b"),
+        ("admin:p/a?ss@192.168.1.201", "p/a?ss"),
+    ] {
+        let err = DeviceUrl::parse(input).expect_err("credentialed URL must be rejected");
+        let message = err.to_string();
+        assert!(!message.contains(secret), "{input}: {message}");
+        assert!(message.contains("***@"), "{input}: {message}");
+    }
 }
 
 #[test]
@@ -167,6 +222,15 @@ fn rejects_leading_slash_and_empty_authority_inputs() {
         "http://\\192.168.1.201",
         "http:/192.168.1.201",
         "http:/admin:hunter2@192.168.1.201",
+        "https:8443",
+        "http:8080",
+        "HTTP:8080",
+        "HTTPS:airgradient.local",
+        "http:192.168.1.201",
+        "http:admin:hunter2@192.168.1.201",
+        "http:",
+        "HTTP:///192.168.1.201",
+        "HTTPS:///192.168.1.201",
     ] {
         let err = DeviceUrl::parse(input).expect_err("empty-authority input must be rejected");
         assert!(

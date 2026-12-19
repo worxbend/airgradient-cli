@@ -200,3 +200,37 @@ fn semantic_states_and_surfaces_are_complete_for_every_palette() {
         }
     }
 }
+
+#[test]
+fn is_background_rejects_opaque_white_in_mono_and_highlight_bg_accents() {
+    assert!(MONO.is_background(Color::Reset));
+    assert!(!MONO.is_background(Color::White));
+    assert!(!MONO.is_background(Color::Black));
+
+    for theme in ALL {
+        assert!(theme.is_background(theme.bg), "{} bg", theme.id);
+        assert!(theme.is_background(theme.surface()), "{} surface", theme.id);
+        assert!(
+            theme.is_background(theme.surface_hi()),
+            "{} surface_hi",
+            theme.id
+        );
+        for status in Status::ALL {
+            let bg = theme
+                .card_surface(status)
+                .bg
+                .expect("card_surface must set bg");
+            assert!(
+                theme.is_background(bg),
+                "{} card_surface({status:?})",
+                theme.id
+            );
+        }
+        assert!(
+            !theme.is_background(theme.highlight_bg),
+            "{} must not whitelist unused highlight_bg {:?}",
+            theme.id,
+            theme.highlight_bg
+        );
+    }
+}

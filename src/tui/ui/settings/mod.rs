@@ -6,6 +6,9 @@
 mod config;
 mod theme;
 
+#[cfg(test)]
+mod tests;
+
 pub(super) use config::render_config_editor;
 pub(super) use theme::render_theme_settings;
 

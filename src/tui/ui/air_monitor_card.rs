@@ -166,27 +166,13 @@ fn render_metric_gauge(frame: &mut Frame<'_>, area: Rect, theme: Theme, metric: 
         Paragraph::new(Span::styled(share, theme.muted_style())),
         label,
     );
-    let width = usize::from(bar.width);
-    let filled = ratio
-        .map(|ratio| (ratio * f64::from(bar.width)).round() as usize)
-        .unwrap_or(0)
-        .min(width);
-    let (filled_symbol, empty_symbol) = if theme.nerd_icons {
-        ("━", "─")
-    } else {
-        ("#", "-")
-    };
     frame.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::styled(
-                filled_symbol.repeat(filled),
-                theme.status_style(metric.status),
-            ),
-            Span::styled(
-                empty_symbol.repeat(width.saturating_sub(filled)),
-                theme.border_style().fg(theme.track()),
-            ),
-        ])),
+        Paragraph::new(components::status_meter(
+            theme,
+            ratio,
+            bar.width,
+            metric.status,
+        )),
         bar,
     );
 }

@@ -244,3 +244,113 @@ fn waybar_stale_format_applies_template_and_keeps_device_url_in_tooltip() {
     assert!(tooltip.contains(&format!("{}/", server.uri())), "{tooltip}");
     assert!(tooltip.contains("503"), "{tooltip}");
 }
+
+#[test]
+fn empty_200_ok_payload_does_not_poison_history_trends_or_waybar_stale_fallback() {
+    let data_home = tempdir().expect("temp dir");
+    let server = MockDevice::with_mounts(|server| async move {
+        Mock::given(method("GET"))
+            .and(path("/measures/current"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "rco2": 612,
+                "pm02": 7.4
+            })))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/measures/current"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "wifi": -57,
+                "boot": 1,
+                "rco2": -1,
+                "pm02": null
+            })))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/measures/current"))
+            .respond_with(ResponseTemplate::new(503))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/measures/current"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "rco2": 900,
+                "pm02": 7.4
+            })))
+            .mount(&server)
+            .await;
+        server
+    });
+
+    // 1. Seed one valid reading.
+    cli_recording_history(data_home.path())
+        .args(["--url", &server.uri(), "--waybar"])
+        .assert()
+        .success();
+
+    // 2. Warming-up 200 OK JSON renders live `--` values without poisoning history.
+    let empty_live = cli_recording_history(data_home.path())
+        .args(["--url", &server.uri(), "--waybar"])
+        .assert()
+        .success();
+    let empty_json: Value =
+        serde_json::from_slice(&empty_live.get_output().stdout).expect("valid waybar JSON");
+    assert!(
+        empty_json["text"]
+            .as_str()
+            .expect("text")
+            .contains("CO2 -- ppm"),
+        "{empty_json}"
+    );
+    assert_eq!(empty_json["class"], "unknown");
+
+    let history_path = data_home
+        .path()
+        .join("airgradient-cli")
+        .join("history.jsonl");
+    let recorded = fs::read_to_string(&history_path).expect("history should exist");
+    assert_eq!(
+        recorded.lines().filter(|line| !line.is_empty()).count(),
+        1,
+        "empty 200 OK payload must not append to history.jsonl"
+    );
+
+    // Also append a pre-existing empty line manually to verify read-side resilience.
+    let mut with_legacy_empty = recorded;
+    with_legacy_empty.push_str("{\"at_unix_secs\":1700000030,\"snapshot\":{}}\n");
+    fs::write(&history_path, with_legacy_empty).expect("legacy empty line should write");
+
+    // 3. Subsequent 503 still falls back to the last valid reading (CO2 612 ppm).
+    let stale = cli_recording_history(data_home.path())
+        .args(["--url", &server.uri(), "--waybar"])
+        .assert()
+        .success();
+    let stale_json: Value =
+        serde_json::from_slice(&stale.get_output().stdout).expect("valid stale JSON");
+    let stale_text = stale_json["text"].as_str().expect("stale text");
+    assert!(
+        stale_text.contains("CO2 612 ppm") && stale_text.contains("stale"),
+        "expected last valid stale reading, got {stale_text}"
+    );
+
+    // 4. Subsequent valid `--json` reading still computes trend against 612 ppm.
+    let next = cli_recording_history(data_home.path())
+        .args(["--url", &server.uri(), "--json"])
+        .assert()
+        .success();
+    let next_json: Value =
+        serde_json::from_slice(&next.get_output().stdout).expect("valid --json output");
+    let co2_trend = next_json["metrics"]
+        .as_array()
+        .expect("metrics")
+        .iter()
+        .find(|metric| metric["key"] == "co2")
+        .expect("co2 metric")["trend"]
+        .as_str()
+        .expect("trend string");
+    assert_eq!(co2_trend, "up");
+}

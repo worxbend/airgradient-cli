@@ -16,7 +16,7 @@ fn a_read_modify_write_refuses_to_overwrite_a_concurrent_change() {
     // which is the only way to land in that window deterministically.
     let concurrent =
         r#"{"server_url":"http://192.168.1.99/","desktop_only":"set by the other app"}"#;
-    let result = update_config(&path, |config| {
+    let result = update_config(&path, OverwrittenFields::default(), |config| {
         config.theme = "nord".to_string();
         fs::write(&path, concurrent).unwrap();
     });
@@ -49,7 +49,7 @@ fn same_length_atomic_overwrite_triggers_concurrent_modification() {
     // Atomic replacement with an identical byte count (`"nord"` -> `"mono"`)
     // often completes within the same filesystem mtime tick; Unix `(dev, ino)`
     // in `ConfigVersion` still catches the new inode.
-    let result = update_config(&path, |config| {
+    let result = update_config(&path, OverwrittenFields::default(), |config| {
         config.refresh_interval = RefreshInterval::from_secs(60).unwrap();
         set_theme(&path, "mono").unwrap();
     });
@@ -79,7 +79,7 @@ fn update_config_detects_missing_to_created_and_existing_to_deleted_races() {
     // Missing -> created during modify callback.
     let created_path = temp_dir.path().join("created.json");
     let concurrent = r#"{"server_url":"http://192.168.1.88/","desktop_only":true}"#;
-    let create_race = update_config(&created_path, |config| {
+    let create_race = update_config(&created_path, OverwrittenFields::default(), |config| {
         config.theme = "nord".to_owned();
         fs::write(&created_path, concurrent).unwrap();
     });
@@ -92,7 +92,7 @@ fn update_config_detects_missing_to_created_and_existing_to_deleted_races() {
     // Existing -> deleted during modify callback.
     let deleted_path = temp_dir.path().join("deleted.json");
     set_theme(&deleted_path, "nord").unwrap();
-    let delete_race = update_config(&deleted_path, |config| {
+    let delete_race = update_config(&deleted_path, OverwrittenFields::default(), |config| {
         config.theme = "mono".to_owned();
         fs::remove_file(&deleted_path).unwrap();
     });
@@ -219,7 +219,7 @@ fn non_object_top_level_json_returns_top_level_not_object_across_store_paths() {
         );
         assert!(
             matches!(
-                update_config(&path, |_| {}),
+                update_config(&path, OverwrittenFields::default(), |_| {}),
                 Err(ConfigError::TopLevelNotObject { .. })
             ),
             "update_config({payload})"
@@ -267,35 +267,60 @@ fn read_config_propagates_permission_denied_instead_of_defaults() {
 }
 
 #[test]
-fn config_reads_accept_exact_size_limit_and_reject_oversized_or_non_utf8_files() {
+fn same_length_in_place_overwrite_triggers_concurrent_modification() {
     let temp_dir = tempfile::tempdir().unwrap();
-    let max_bytes = usize::try_from(MAX_CONFIG_BYTES).expect("MAX_CONFIG_BYTES fits in usize");
+    let path = temp_dir.path().join("config.json");
+    let first = r#"{"server_url":"http://192.168.1.10/","theme":"nord"}"#;
+    let second = r#"{"server_url":"http://192.168.1.10/","theme":"mono"}"#;
+    let third = r#"{"server_url":"http://192.168.1.10/","theme":"dark"}"#;
+    assert_eq!(first.len(), second.len());
+    assert_eq!(second.len(), third.len());
 
-    let prefix = r#"{"theme":"nord","pad":""#;
-    let suffix = r#""}"#;
-    let exact_pad = max_bytes - prefix.len() - suffix.len();
+    fs::write(&path, first).unwrap();
 
-    let exact_path = temp_dir.path().join("exact.json");
-    let exact_payload = format!("{prefix}{}{suffix}", "a".repeat(exact_pad));
-    assert_eq!(exact_payload.len(), max_bytes);
-    fs::write(&exact_path, &exact_payload).unwrap();
-
-    assert_eq!(read_config(&exact_path).unwrap().theme, "nord");
-    assert_eq!(
-        read_display_config(&exact_path).unwrap().config.theme,
-        "nord"
+    // In-place `O_TRUNC` overwrite with the exact same byte length keeps
+    // `(dev, ino, len)` identical and typically completes within one coarse
+    // timestamp tick; the content digest still catches it.
+    let update_race = update_config(&path, OverwrittenFields::default(), |config| {
+        config.refresh_interval = RefreshInterval::from_secs(60).unwrap();
+        fs::write(&path, second).unwrap();
+    });
+    assert!(
+        matches!(update_race, Err(ConfigError::ConcurrentModification { .. })),
+        "{update_race:?}"
     );
+    assert_eq!(fs::read_to_string(&path).unwrap(), second);
 
-    let oversized_path = temp_dir.path().join("oversized.json");
-    let oversized_payload = format!("{prefix}{}{suffix}", "a".repeat(exact_pad + 1));
-    assert_eq!(oversized_payload.len(), max_bytes + 1);
-    fs::write(&oversized_path, &oversized_payload).unwrap();
+    let (expected, _) = read_display_config_with_version(&path).unwrap();
+    fs::write(&path, third).unwrap();
+    let unchanged_race = write_config_if_unchanged(&path, &Config::default(), &expected);
+    assert!(
+        matches!(
+            unchanged_race,
+            Err(ConfigError::ConcurrentModification { .. })
+        ),
+        "{unchanged_race:?}"
+    );
+    assert_eq!(fs::read_to_string(&path).unwrap(), third);
+}
+
+#[cfg(unix)]
+#[test]
+fn unix_fifo_is_rejected_without_blocking_and_regular_file_symlinks_remain_readable() {
+    use std::{ffi::CString, os::unix::fs::symlink};
+
+    let temp_dir = tempfile::tempdir().unwrap();
+    let fifo = temp_dir.path().join("config.fifo");
+    let c_path = CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+    let rc = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
+    assert_eq!(rc, 0, "mkfifo failed: {}", std::io::Error::last_os_error());
 
     for result in [
-        read_config(&oversized_path).map(|_| ()),
-        read_display_config(&oversized_path).map(|_| ()),
-        read_server_url(&oversized_path).map(|_| ()),
-        write_config(&oversized_path, &Config::default()),
+        read_config(&fifo).map(|_| ()),
+        read_display_config(&fifo).map(|_| ()),
+        read_server_url(&fifo).map(|_| ()),
+        write_config(&fifo, &Config::default()),
+        update_config(&fifo, OverwrittenFields::default(), |_| {}).map(|_| ()),
     ] {
         assert!(
             matches!(
@@ -307,90 +332,99 @@ fn config_reads_accept_exact_size_limit_and_reject_oversized_or_non_utf8_files()
         );
     }
 
-    let invalid_utf8 = temp_dir.path().join("invalid-utf8.json");
-    fs::write(&invalid_utf8, [0xff, 0xfe, 0xfd]).unwrap();
-    assert!(matches!(
-        read_config(&invalid_utf8),
-        Err(ConfigError::Read { ref source, .. })
-            if source.kind() == std::io::ErrorKind::InvalidData
-    ));
-
-    #[cfg(unix)]
-    {
-        let dev_zero = Path::new("/dev/zero");
-        if dev_zero.exists() {
-            assert!(matches!(
-                read_config(dev_zero),
-                Err(ConfigError::Read { ref source, .. })
-                    if source.kind() == std::io::ErrorKind::InvalidData
-            ));
-        }
-    }
-}
-
-#[test]
-fn read_server_url_tolerates_unrelated_field_drift_and_rejects_corrupt_config() {
-    let temp_dir = tempfile::tempdir().unwrap();
-
-    // Missing file and absent/null `server_url` return `Ok(None)`.
-    assert_eq!(
-        read_server_url(&temp_dir.path().join("missing.json")).unwrap(),
-        None
-    );
-
-    let drifted = temp_dir.path().join("drifted.json");
+    // Dotfile-manager symlinks to regular files must continue to work.
+    let target = temp_dir.path().join("dotfiles-config.json");
+    let link = temp_dir.path().join("config.json");
     fs::write(
-        &drifted,
-        r#"{
-            "server_url": "http://192.168.1.201/",
-            "theme": null,
-            "refresh_interval_secs": 1,
-            "notifications_enabled": "yes",
-            "start_minimized": []
-        }"#,
+        &target,
+        r#"{"server_url":"http://192.168.1.201/","theme":"nord"}"#,
     )
     .unwrap();
+    symlink(&target, &link).unwrap();
+
+    assert_eq!(read_config(&link).unwrap().theme, "nord");
     assert_eq!(
-        read_server_url(&drifted).unwrap().as_deref(),
+        read_server_url(&link).unwrap().as_deref(),
         Some("http://192.168.1.201/")
     );
-    // Strict `read_config` still rejects the drifted fields.
-    assert!(matches!(
-        read_config(&drifted),
-        Err(ConfigError::Parse { .. })
-    ));
+    let (_, display) = read_display_config_with_version(&link).unwrap();
+    assert_eq!(display.config.theme, "nord");
+}
 
-    let null_url = temp_dir.path().join("null-url.json");
-    fs::write(&null_url, r#"{"server_url": null, "theme": 42}"#).unwrap();
-    assert_eq!(read_server_url(&null_url).unwrap(), None);
+#[cfg(unix)]
+#[test]
+fn update_config_propagates_permission_denied_instead_of_concurrent_modification() {
+    use std::os::unix::fs::PermissionsExt;
 
-    let absent_url = temp_dir.path().join("absent-url.json");
-    fs::write(&absent_url, r#"{"refresh_interval_secs": "fast"}"#).unwrap();
-    assert_eq!(read_server_url(&absent_url).unwrap(), None);
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
 
-    let wrong_type = temp_dir.path().join("wrong-type.json");
-    fs::write(&wrong_type, r#"{"server_url": 42}"#).unwrap();
-    assert!(matches!(
-        read_server_url(&wrong_type),
-        Err(ConfigError::Parse { .. })
-    ));
+    let temp_dir = tempfile::tempdir().unwrap();
+    let dir = temp_dir.path().join("restricted");
+    fs::create_dir(&dir).unwrap();
+    let path = dir.join("config.json");
+    fs::write(&path, r#"{"theme":"nord"}"#).unwrap();
 
-    let invalid_json = temp_dir.path().join("invalid.json");
-    fs::write(&invalid_json, "{ not json").unwrap();
-    assert!(matches!(
-        read_server_url(&invalid_json),
-        Err(ConfigError::Parse { .. })
-    ));
+    let missing_version = config_version(&temp_dir.path().join("absent.json"));
+    let present_version = config_version(&path);
 
-    let non_object = temp_dir.path().join("array.json");
-    fs::write(&non_object, "[]").unwrap();
-    assert!(matches!(
-        read_server_url(&non_object),
-        Err(ConfigError::TopLevelNotObject { .. })
-    ));
+    let result = update_config(&path, OverwrittenFields::default(), |config| {
+        config.theme = "mono".to_owned();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+    });
+    let unreadable_version = config_version(&path);
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
 
-    assert!(matches!(
-        read_server_url(temp_dir.path()),
-        Err(ConfigError::Read { .. })
-    ));
+    assert!(
+        matches!(
+            result,
+            Err(ConfigError::Read { ref source, .. })
+                if source.kind() == std::io::ErrorKind::PermissionDenied
+        ),
+        "{result:?}"
+    );
+    assert_ne!(unreadable_version, missing_version);
+    assert_ne!(unreadable_version, present_version);
+}
+
+#[cfg(unix)]
+#[test]
+fn missing_to_dangling_symlink_triggers_concurrent_modification() {
+    use std::os::unix::fs::symlink;
+
+    let temp_dir = tempfile::tempdir().unwrap();
+    let missing_target = temp_dir.path().join("never-exists.json");
+
+    let update_path = temp_dir.path().join("update-link.json");
+    let update_race = update_config(&update_path, OverwrittenFields::default(), |config| {
+        config.theme = "nord".to_owned();
+        symlink(&missing_target, &update_path).unwrap();
+    });
+    assert!(
+        matches!(update_race, Err(ConfigError::ConcurrentModification { .. })),
+        "{update_race:?}"
+    );
+    assert!(
+        fs::symlink_metadata(&update_path)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+
+    let write_path = temp_dir.path().join("write-link.json");
+    let (before_missing, _) = read_display_config_with_version(&write_path).unwrap();
+    symlink(&missing_target, &write_path).unwrap();
+
+    let write_race = write_config_if_unchanged(&write_path, &Config::default(), &before_missing);
+    assert!(
+        matches!(write_race, Err(ConfigError::ConcurrentModification { .. })),
+        "{write_race:?}"
+    );
+    assert!(
+        fs::symlink_metadata(&write_path)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
 }

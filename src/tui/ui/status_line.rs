@@ -86,7 +86,7 @@ fn render_compact_status_line(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, n
     ]);
 
     frame.render_widget(
-        Paragraph::new(Line::from(line)).style(theme.panel_style()),
+        Paragraph::new(Line::from(line)).style(theme.surface_style()),
         text_area,
     );
     render_fetch_spinner(frame, spinner_area, app);
@@ -119,7 +119,7 @@ fn render_fetch_spinner(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         let glyph = ASCII_SPINNER[(app.animation_frame as usize) % ASCII_SPINNER.len()];
         frame.render_widget(
             Paragraph::new(Span::styled(glyph, app.theme.accent_style_for_spinner()))
-                .style(app.theme.panel_style()),
+                .style(app.theme.surface_style()),
             area,
         );
         return;

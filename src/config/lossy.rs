@@ -14,34 +14,60 @@ use super::{
     MIN_REFRESH_INTERVAL_SECS, RefreshInterval, default_notifications_enabled, default_theme,
 };
 
+/// Fields a read-modify-write is about to replace with explicit new values.
+///
+/// Malformed values in these fields still fall back during tolerant parsing,
+/// but their `"using <default>"` warnings are suppressed so repairing a broken
+/// field does not warn that it fell back to a default it is not persisting.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct OverwrittenFields {
+    pub(super) server_url: bool,
+    pub(super) refresh_interval: bool,
+    pub(super) theme: bool,
+}
+
 /// Parses for display: same fallbacks as [`config_from_object_lossy`], but
 /// the server URL is also normalized, and every repair is reported.
 pub(super) fn display_config_from_object(object: &Map<String, Value>) -> DisplayConfig {
     let mut warnings = Vec::new();
-    let mut config = parse_config(object, &mut warnings);
+    let mut config = parse_config(object, OverwrittenFields::default(), &mut warnings);
     config.server_url = normalize_parsed_url(config.server_url, &mut warnings);
 
     DisplayConfig { config, warnings }
 }
 
-/// Parses for a read-modify-write, reporting what it had to repair.
+/// Parses for a read-modify-write, reporting side-effect repairs.
 ///
 /// The URL is deliberately left as stored: rewriting the file must not
 /// silently rewrite a field the user did not ask to change. Every *other*
 /// malformed field is repaired to its default so that setting one field still
-/// works when another is broken -- and the repairs come back with the config
-/// so the caller can say what it changed rather than doing it in silence.
-pub(super) fn config_from_object_lossy(object: &Map<String, Value>) -> (Config, Vec<String>) {
+/// works when another is broken -- and side-effect repairs (fields not listed
+/// in `overwritten`) come back with the config so the caller can say what it
+/// changed rather than doing it in silence.
+pub(super) fn config_from_object_lossy(
+    object: &Map<String, Value>,
+    overwritten: OverwrittenFields,
+) -> (Config, Vec<String>) {
     let mut warnings = Vec::new();
-    let config = parse_config(object, &mut warnings);
+    let config = parse_config(object, overwritten, &mut warnings);
 
     (config, warnings)
 }
 
-fn parse_config(object: &Map<String, Value>, warnings: &mut Vec<String>) -> Config {
+fn parse_config(
+    object: &Map<String, Value>,
+    overwritten: OverwrittenFields,
+    warnings: &mut Vec<String>,
+) -> Config {
     Config {
-        server_url: parse_raw_server_url(object.get("server_url"), warnings),
-        refresh_interval: parse_refresh_interval(object.get("refresh_interval_secs"), warnings),
+        server_url: parse_raw_server_url(
+            object.get("server_url"),
+            (!overwritten.server_url).then_some(&mut *warnings),
+        ),
+        refresh_interval: parse_refresh_interval(
+            object.get("refresh_interval_secs"),
+            (!overwritten.refresh_interval).then_some(&mut *warnings),
+        ),
         notifications_enabled: parse_bool_field(
             object.get("notifications_enabled"),
             "notifications_enabled",
@@ -54,7 +80,10 @@ fn parse_config(object: &Map<String, Value>, warnings: &mut Vec<String>) -> Conf
             false,
             warnings,
         ),
-        theme: parse_theme(object.get("theme"), warnings),
+        theme: parse_theme(
+            object.get("theme"),
+            (!overwritten.theme).then_some(&mut *warnings),
+        ),
     }
 }
 
@@ -83,30 +112,37 @@ fn normalize_parsed_url(server_url: Option<String>, warnings: &mut Vec<String>) 
     }
 }
 
-fn parse_theme(value: Option<&Value>, warnings: &mut Vec<String>) -> String {
+fn parse_theme(value: Option<&Value>, warnings: Option<&mut Vec<String>>) -> String {
     match value {
         None | Some(Value::Null) => default_theme(),
         Some(Value::String(theme)) => theme.clone(),
         Some(value) => {
-            warnings.push(format!(
-                "invalid theme: expected string, got {}; using {}",
-                value_type(value),
-                default_theme()
-            ));
+            if let Some(warnings) = warnings {
+                warnings.push(format!(
+                    "invalid theme: expected string, got {}; using {}",
+                    value_type(value),
+                    default_theme()
+                ));
+            }
             default_theme()
         }
     }
 }
 
-fn parse_raw_server_url(value: Option<&Value>, warnings: &mut Vec<String>) -> Option<String> {
+fn parse_raw_server_url(
+    value: Option<&Value>,
+    warnings: Option<&mut Vec<String>>,
+) -> Option<String> {
     match value {
         None | Some(Value::Null) => None,
         Some(Value::String(url)) => Some(url.clone()),
         Some(value) => {
-            warnings.push(format!(
-                "invalid server_url: expected string or null, got {}; using null",
-                value_type(value)
-            ));
+            if let Some(warnings) = warnings {
+                warnings.push(format!(
+                    "invalid server_url: expected string or null, got {}; using null",
+                    value_type(value)
+                ));
+            }
             None
         }
     }
@@ -115,7 +151,10 @@ fn parse_raw_server_url(value: Option<&Value>, warnings: &mut Vec<String>) -> Op
 /// An out-of-range interval is treated exactly like a wrong type: the stored
 /// number is not clamped, because a silently clamped value would look like
 /// the config was accepted as written.
-fn parse_refresh_interval(value: Option<&Value>, warnings: &mut Vec<String>) -> RefreshInterval {
+fn parse_refresh_interval(
+    value: Option<&Value>,
+    warnings: Option<&mut Vec<String>>,
+) -> RefreshInterval {
     match value {
         None => RefreshInterval::DEFAULT,
         Some(Value::Number(number)) => {
@@ -126,16 +165,20 @@ fn parse_refresh_interval(value: Option<&Value>, warnings: &mut Vec<String>) -> 
                 return interval;
             }
 
-            warnings.push(format!(
-                "invalid refresh_interval_secs: expected integer from {MIN_REFRESH_INTERVAL_SECS} to {MAX_REFRESH_INTERVAL_SECS}, got {number}; using {DEFAULT_REFRESH_INTERVAL_SECS}"
-            ));
+            if let Some(warnings) = warnings {
+                warnings.push(format!(
+                    "invalid refresh_interval_secs: expected integer from {MIN_REFRESH_INTERVAL_SECS} to {MAX_REFRESH_INTERVAL_SECS}, got {number}; using {DEFAULT_REFRESH_INTERVAL_SECS}"
+                ));
+            }
             RefreshInterval::DEFAULT
         }
         Some(value) => {
-            warnings.push(format!(
-                "invalid refresh_interval_secs: expected integer from {MIN_REFRESH_INTERVAL_SECS} to {MAX_REFRESH_INTERVAL_SECS}, got {}; using {DEFAULT_REFRESH_INTERVAL_SECS}",
-                value_type(value)
-            ));
+            if let Some(warnings) = warnings {
+                warnings.push(format!(
+                    "invalid refresh_interval_secs: expected integer from {MIN_REFRESH_INTERVAL_SECS} to {MAX_REFRESH_INTERVAL_SECS}, got {}; using {DEFAULT_REFRESH_INTERVAL_SECS}",
+                    value_type(value)
+                ));
+            }
             RefreshInterval::DEFAULT
         }
     }

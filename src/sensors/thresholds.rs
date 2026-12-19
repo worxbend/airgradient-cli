@@ -11,10 +11,57 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::air_quality::{
-    AQI_BOUNDS, CO2_BOUNDS, HUMIDITY_BOUNDS, NOX_BOUNDS, PM_MASS_BOUNDS, PM03_COUNT_BOUNDS,
-    TEMPERATURE_BOUNDS, TVOC_BOUNDS,
-};
+/// Validated inclusive `[min, max]` physical range for a sensor reading.
+///
+/// Enforcing finiteness and `min <= max` at construction keeps domain bounds
+/// from travelling as unchecked `(f64, f64)` tuples across parsing,
+/// classification, and presentation.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct DomainBounds {
+    min: f64,
+    max: f64,
+}
+
+impl DomainBounds {
+    pub(super) const fn new(min: f64, max: f64) -> Self {
+        assert!(min.is_finite(), "domain bounds require a finite min");
+        assert!(max.is_finite(), "domain bounds require a finite max");
+        assert!(min <= max, "domain bounds require min <= max");
+        Self { min, max }
+    }
+
+    pub(super) const fn min(self) -> f64 {
+        self.min
+    }
+
+    pub(super) const fn max(self) -> f64 {
+        self.max
+    }
+
+    pub(super) fn contains(self, value: f64) -> bool {
+        value.is_finite() && (self.min..=self.max).contains(&value)
+    }
+
+    /// Rejects non-finite or out-of-range values and canonicalizes `-0.0` to
+    /// `0.0` so parsed, serialized, and presented readings follow one rule.
+    pub(super) fn sanitize(self, value: Option<f64>) -> Option<f64> {
+        value
+            .filter(|&reading| self.contains(reading))
+            .map(|reading| if reading == 0.0 { 0.0 } else { reading })
+    }
+}
+
+// Physical sensor domain limits reject impossible transport/glitch values
+// before they reach shared presentation. The caps sit above normal hazard
+// thresholds so genuinely extreme events remain visible instead of vanishing.
+pub(super) const AQI_BOUNDS: DomainBounds = DomainBounds::new(0.0, 500.0);
+pub(super) const CO2_BOUNDS: DomainBounds = DomainBounds::new(0.0, 40_000.0);
+pub(super) const TVOC_BOUNDS: DomainBounds = DomainBounds::new(0.0, 500.0);
+pub(super) const NOX_BOUNDS: DomainBounds = DomainBounds::new(0.0, 500.0);
+pub(super) const PM_MASS_BOUNDS: DomainBounds = DomainBounds::new(0.0, 1_000.0);
+pub(super) const PM03_COUNT_BOUNDS: DomainBounds = DomainBounds::new(0.0, 1_000_000.0);
+pub(super) const TEMPERATURE_BOUNDS: DomainBounds = DomainBounds::new(-40.0, 85.0);
+pub(super) const HUMIDITY_BOUNDS: DomainBounds = DomainBounds::new(0.0, 100.0);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -96,19 +143,14 @@ enum ScaleKind {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Scale {
     kind: ScaleKind,
-    min: f64,
+    bounds: DomainBounds,
     max: f64,
-    valid_max: f64,
 }
 
 impl Scale {
     /// A hazard scale: judged by its own breakpoints, with the gauge filling
     /// where the worst status begins.
-    const fn banded(breakpoints: &'static [(f64, Status)], bounds: (f64, f64)) -> Self {
-        assert!(
-            !breakpoints.is_empty(),
-            "banded scale requires at least one breakpoint"
-        );
+    const fn banded(breakpoints: &'static [(f64, Status)], bounds: DomainBounds) -> Self {
         Self::banded_to(worst_status_begins_at(breakpoints), breakpoints, bounds)
     }
 
@@ -117,26 +159,62 @@ impl Scale {
     const fn banded_to(
         max: f64,
         breakpoints: &'static [(f64, Status)],
-        bounds: (f64, f64),
+        bounds: DomainBounds,
     ) -> Self {
-        assert!(
-            !breakpoints.is_empty(),
-            "banded scale requires at least one breakpoint"
-        );
-        assert!(
-            bounds.0 <= bounds.1,
-            "scale domain bounds require min <= valid_max"
-        );
-        assert!(
-            max <= bounds.1,
-            "gauge ceiling must not exceed scale valid_max"
-        );
+        assert_gauge_max(max, bounds);
+        validate_breakpoints(breakpoints, max, bounds);
         Self {
             kind: ScaleKind::Banded(breakpoints),
-            min: bounds.0,
+            bounds,
             max,
-            valid_max: bounds.1,
         }
+    }
+
+    /// A comfort scale with nested `good` inside `moderate` bands around an
+    /// ideal middle and an `outside` status beyond `moderate`.
+    const fn comfort(
+        good: (f64, f64),
+        moderate: (f64, f64),
+        outside: Status,
+        max: f64,
+        bounds: DomainBounds,
+    ) -> Self {
+        assert_gauge_max(max, bounds);
+        assert!(
+            good.0.is_finite() && good.1.is_finite() && good.0 <= good.1,
+            "comfort good band must be finite and ordered"
+        );
+        assert!(
+            moderate.0.is_finite() && moderate.1.is_finite() && moderate.0 <= moderate.1,
+            "comfort moderate band must be finite and ordered"
+        );
+        assert!(
+            bounds.min() <= moderate.0
+                && moderate.0 <= good.0
+                && good.1 <= moderate.1
+                && moderate.1 <= bounds.max(),
+            "comfort bands must nest within domain bounds"
+        );
+        assert!(
+            outside.rank() >= Status::Moderate.rank(),
+            "comfort outside status must be at least Moderate"
+        );
+        Self {
+            kind: ScaleKind::Comfort {
+                good,
+                moderate,
+                outside,
+            },
+            bounds,
+            max,
+        }
+    }
+
+    /// Sanitizes `value` against this scale's physical domain bounds,
+    /// rejecting non-finite or out-of-range readings and canonicalizing `-0.0`
+    /// to `0.0`.
+    pub(super) fn sanitize(self, value: Option<f64>) -> Option<f64> {
+        self.bounds.sanitize(value)
     }
 
     /// Classifies `value` against this scale.
@@ -146,9 +224,7 @@ impl Scale {
     /// ceiling [`Self::max`] and [`Self::valid_max`] remain valid and classify
     /// as [`Status::VeryUnhealthy`].
     pub fn classify(self, value: Option<f64>) -> Status {
-        let Some(value) =
-            value.filter(|value| value.is_finite() && (self.min..=self.valid_max).contains(value))
-        else {
+        let Some(value) = self.sanitize(value) else {
             return Status::Unknown;
         };
 
@@ -183,7 +259,7 @@ impl Scale {
     /// temperature (the sensor's floor) and `0.0` for every non-negative
     /// measurement.
     pub const fn min(self) -> f64 {
-        self.min
+        self.bounds.min()
     }
 
     /// The value at which this metric's gauge reads full. For most metrics
@@ -199,7 +275,7 @@ impl Scale {
     /// the worst hazard or comfort band. For most hazard metrics this sits
     /// well above [`Self::max`], which is where the gauge bar reads full.
     pub const fn valid_max(self) -> f64 {
-        self.valid_max
+        self.bounds.max()
     }
 
     /// Where this metric changes band, and what it becomes, for a gauge that
@@ -212,44 +288,108 @@ impl Scale {
     }
 }
 
-/// The breakpoints each classifier compares against, named so the gauge maxima
-/// below can be derived from them instead of restating them.
+const fn assert_gauge_max(max: f64, bounds: DomainBounds) {
+    assert!(max.is_finite(), "gauge ceiling must be finite");
+    assert!(
+        bounds.min() <= max && max <= bounds.max(),
+        "gauge ceiling must lie within domain bounds"
+    );
+}
+
+const fn validate_breakpoints(breakpoints: &[(f64, Status)], max: f64, bounds: DomainBounds) {
+    assert!(
+        !breakpoints.is_empty(),
+        "banded scale requires at least one breakpoint"
+    );
+    let mut index = 0;
+    while index < breakpoints.len() {
+        let (threshold, status) = breakpoints[index];
+        assert!(threshold.is_finite(), "breakpoint threshold must be finite");
+        assert!(
+            bounds.min() <= threshold && threshold <= max,
+            "breakpoint threshold must lie within [min, max]"
+        );
+        assert!(
+            status.rank() > Status::Unknown.rank() && status.rank() < Status::VeryUnhealthy.rank(),
+            "breakpoint status must sit between Unknown and VeryUnhealthy"
+        );
+        if index > 0 {
+            let (prev_threshold, prev_status) = breakpoints[index - 1];
+            assert!(
+                prev_threshold < threshold,
+                "breakpoints must be strictly ascending"
+            );
+            assert!(
+                prev_status.rank() < status.rank(),
+                "breakpoint statuses must increase in severity"
+            );
+        }
+        index += 1;
+    }
+}
+
+/// US EPA AQI categories (40 CFR Part 58, Appendix G): Good (0-50), Moderate
+/// (51-100), Unhealthy for Sensitive Groups / Elevated (101-150), Unhealthy
+/// (151-200), and Very Unhealthy / Hazardous (>200).
 const AQI_BREAKPOINTS: [(f64, Status); 4] = [
     (50.0, Status::Good),
     (100.0, Status::Moderate),
     (150.0, Status::Elevated),
     (200.0, Status::Unhealthy),
 ];
+
+/// Indoor CO2 ventilation bands (ASHRAE 62.1 / DIN 1946-6 hygiene guidance):
+/// <=800 ppm well-ventilated, <=1000 acceptable, <=1500 elevated, <=2000 poor,
+/// >2000 very poor.
 const CO2_BREAKPOINTS: [(f64, Status); 4] = [
     (800.0, Status::Good),
     (1000.0, Status::Moderate),
     (1500.0, Status::Elevated),
     (2000.0, Status::Unhealthy),
 ];
+
+/// US EPA PM2.5 AQI breakpoints (revised May 6, 2024; 40 CFR Part 58,
+/// Appendix G), which lowered the Good ceiling from 12.0 to 9.0 ug/m3 and the
+/// Unhealthy ceiling to 125.4 ug/m3.
 const PM25_BREAKPOINTS: [(f64, Status); 4] = [
     (9.0, Status::Good),
     (35.4, Status::Moderate),
     (55.4, Status::Elevated),
     (125.4, Status::Unhealthy),
 ];
+
+/// US EPA PM10 AQI breakpoints (40 CFR Part 58, Appendix G): <=54 Good,
+/// <=154 Moderate, <=254 Elevated (USG), <=354 Unhealthy, >354 Very Unhealthy.
 const PM10_BREAKPOINTS: [(f64, Status); 4] = [
     (54.0, Status::Good),
     (154.0, Status::Moderate),
     (254.0, Status::Elevated),
     (354.0, Status::Unhealthy),
 ];
+
+/// Plantower PMS5003 0.3 um particle count (`pm003Count`, particles per 0.1 L)
+/// indoor cleanliness tiers; no regulatory EPA/WHO standard exists for raw
+/// 0.3 um counts.
 const PARTICLE_COUNT_BREAKPOINTS: [(f64, Status); 4] = [
     (500.0, Status::Good),
     (1000.0, Status::Moderate),
     (2000.0, Status::Elevated),
     (5000.0, Status::Unhealthy),
 ];
+
+/// Sensirion SGP41 VOC Index (0-500 Gas Index Algorithm): 100 is the rolling
+/// 24-hour ambient baseline, with 200/300/400 marking progressively stronger
+/// VOC events above baseline.
 const TVOC_BREAKPOINTS: [(f64, Status); 4] = [
     (100.0, Status::Good),
     (200.0, Status::Moderate),
     (300.0, Status::Elevated),
     (400.0, Status::Unhealthy),
 ];
+
+/// Sensirion SGP41 NOx Index (0-500 Gas Index Algorithm): unlike VOC (baseline
+/// 100), NOx uses 1 as its clean ambient baseline, so any reading >1 reflects
+/// detectable oxidizing gases (e.g., cooking or combustion).
 const NOX_BREAKPOINTS: [(f64, Status); 4] = [
     (1.0, Status::Good),
     (20.0, Status::Moderate),
@@ -302,26 +442,27 @@ pub const PM10: Scale = Scale::banded(&PM10_BREAKPOINTS, PM_MASS_BOUNDS);
 pub const PARTICLE_COUNT: Scale = Scale::banded(&PARTICLE_COUNT_BREAKPOINTS, PM03_COUNT_BOUNDS);
 pub const TVOC: Scale = Scale::banded(&TVOC_BREAKPOINTS, TVOC_BOUNDS);
 pub const NOX: Scale = Scale::banded(&NOX_BREAKPOINTS, NOX_BOUNDS);
-pub const TEMPERATURE: Scale = Scale {
-    kind: ScaleKind::Comfort {
-        good: (18.0, 26.0),
-        moderate: (16.0, 30.0),
-        outside: Status::Elevated,
-    },
-    min: TEMPERATURE_BOUNDS.0,
-    max: TEMPERATURE_SCALE_MAX,
-    valid_max: TEMPERATURE_BOUNDS.1,
-};
-pub const HUMIDITY: Scale = Scale {
-    kind: ScaleKind::Comfort {
-        good: (30.0, 60.0),
-        moderate: (20.0, 80.0),
-        outside: Status::Unhealthy,
-    },
-    min: HUMIDITY_BOUNDS.0,
-    max: HUMIDITY_BOUNDS.1,
-    valid_max: HUMIDITY_BOUNDS.1,
-};
+
+/// Indoor thermal comfort (WHO / ASHRAE 55 residential band: 18-26 C ideal,
+/// 16-30 C acceptable); physical domain -40..85 C matches the Sensirion SHT4x
+/// sensor operating range.
+pub const TEMPERATURE: Scale = Scale::comfort(
+    (18.0, 26.0),
+    (16.0, 30.0),
+    Status::Elevated,
+    TEMPERATURE_SCALE_MAX,
+    TEMPERATURE_BOUNDS,
+);
+
+/// Indoor relative humidity comfort (US EPA / ASHRAE 30-60% RH target to curb
+/// mold and dry-air irritation; 20-80% acceptable, Unhealthy outside).
+pub const HUMIDITY: Scale = Scale::comfort(
+    (30.0, 60.0),
+    (20.0, 80.0),
+    Status::Unhealthy,
+    HUMIDITY_BOUNDS.max(),
+    HUMIDITY_BOUNDS,
+);
 
 fn classify_banded(value: f64, breakpoints: &[(f64, Status)]) -> Status {
     for (max, status) in breakpoints {

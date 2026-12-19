@@ -11,8 +11,8 @@ use crate::{
     config,
     device_url::DeviceUrl,
     refresh_interval::RefreshInterval,
-    terminal_text::sanitize_terminal_text,
-    tui::{app::format_error_chain, runtime::RuntimeOptions, theme::Theme},
+    terminal_text::{format_error_chain, sanitize_terminal_text},
+    tui::{runtime::RuntimeOptions, theme::Theme},
 };
 
 /// Lower bound for the test-only scheduler override. Anything faster would
@@ -40,7 +40,6 @@ impl EffectiveConfig {
         // problem, and a single slot meant each one silently replaced the
         // last, so a bad `--url` hid a broken config file behind it.
         let mut problems: Vec<String> = Vec::new();
-        let mut configured_url = None;
 
         let config = match config::read_display_config(&options.config_path) {
             Ok(display) => {
@@ -53,26 +52,24 @@ impl EffectiveConfig {
             }
         };
 
-        let server_url = options
-            .url_override
-            .as_deref()
-            .or(config.server_url.as_deref());
-
-        // The free function rather than `Config::device_url`, because the rule
-        // applies to the override merged over the stored value, not to the
-        // stored value alone.
-        match DeviceUrl::parse_optional(server_url) {
-            Ok(url) => configured_url = url,
-            // Only when the bad URL came from the command line. A bad *stored*
-            // URL has already been reported by the config layer above, which
-            // hands back the original so the user can see what needs fixing --
-            // reporting it here as well would say the same thing twice.
-            Err(error) => {
-                if options.url_override.is_some() {
+        // Branch explicitly on CLI `--url` vs stored `server_url`: an explicit
+        // blank `--url ""` or `--url "   "` is an invalid override (matching
+        // one-shot `cli::fetch::resolve_device_url`), whereas a blank stored
+        // `server_url` simply means "unconfigured". A bad *stored* URL has
+        // already been reported by `read_display_config` above, so we stay
+        // quiet here to avoid reporting it twice.
+        let configured_url = match options.url_override.as_deref() {
+            Some(raw) => match DeviceUrl::parse(raw) {
+                Ok(url) => Some(url),
+                Err(error) => {
                     problems.push(format_error_chain(&error));
+                    None
                 }
-            }
-        }
+            },
+            None => DeviceUrl::parse_optional(config.server_url.as_deref())
+                .ok()
+                .flatten(),
+        };
 
         // A `--refresh` override out of range is pulled into range rather than
         // failing the launch, like every other resolution problem here: the
@@ -385,5 +382,27 @@ mod tests {
             error.contains("unknown theme `drakula"),
             "sanitized theme name missing from error: {error}"
         );
+    }
+
+    #[test]
+    fn blank_url_override_reports_error_instead_of_silently_shadowing_stored_url() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let path = config_file(temp_dir.path(), r#"{"server_url": "http://192.168.1.201"}"#);
+
+        for blank in ["", "   "] {
+            let resolved = EffectiveConfig::resolve(&options(path.clone(), Some(blank)));
+
+            assert!(
+                resolved.configured_url.is_none(),
+                "blank --url {blank:?} must not fall back to stored URL silently"
+            );
+            let error = resolved
+                .current_error
+                .expect("blank --url override must surface an error");
+            assert!(
+                error.to_lowercase().contains("url") || error.to_lowercase().contains("empty host"),
+                "unexpected error for blank --url {blank:?}: {error}"
+            );
+        }
     }
 }

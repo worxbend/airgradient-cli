@@ -12,6 +12,10 @@
 //! lossless `\u00xx` JSON escapes so terminal-safe stdout stays byte-for-byte
 //! round-trippable for JSON parsers.
 //!
+//! [`format_error_chain`] joins an error with its `source()` chain for surfaces
+//! without a CLI `-v` flag (TUI panels and Waybar tooltips) and sanitizes every
+//! link at the boundary so callers cannot forget.
+//!
 //! This module does *not* own JSON serialization or intentional ANSI styling
 //! produced by [`crate::output::text`].
 
@@ -151,6 +155,24 @@ fn is_json_terminal_control(ch: char) -> bool {
     matches!(ch, '\u{007f}'..='\u{009f}')
 }
 
+/// Formats an error together with its full `source()` chain for surfaces (TUI
+/// panels and Waybar tooltips) that do not have a CLI `-v` flag to reveal
+/// underlying causes.
+///
+/// Each link in the chain is passed through [`sanitize_terminal_text`] before
+/// joining so untrusted text in an outer error (including an unterminated
+/// escape sequence) cannot inject terminal controls or swallow downstream
+/// source causes.
+pub(crate) fn format_error_chain(error: &dyn std::error::Error) -> String {
+    let mut message = sanitize_terminal_text(&error.to_string()).into_owned();
+    let mut current = error.source();
+    while let Some(source) = current {
+        let _ = write!(message, ": {}", sanitize_terminal_text(&source.to_string()));
+        current = source.source();
+    }
+    message
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -226,5 +248,40 @@ mod tests {
         let decoded: serde_json::Value =
             serde_json::from_str(&escaped).expect("escaped JSON must remain valid");
         assert_eq!(decoded["server_url"], payload);
+    }
+
+    #[test]
+    fn format_error_chain_joins_and_sanitizes_each_link() {
+        #[derive(Debug)]
+        struct Leaf(&'static str);
+        impl std::fmt::Display for Leaf {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(self.0)
+            }
+        }
+        impl std::error::Error for Leaf {}
+
+        #[derive(Debug)]
+        struct Outer(&'static str, Leaf);
+        impl std::fmt::Display for Outer {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(self.0)
+            }
+        }
+        impl std::error::Error for Outer {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                Some(&self.1)
+            }
+        }
+
+        // An unterminated OSC in the outer error must not eat the inner cause,
+        // and control sequences in either link must be stripped.
+        let chained = Outer(
+            "outer \x1b]52;c;unterminated",
+            Leaf("cause \x1b[31mbad\r\n\u{009b}1mport\u{007f}"),
+        );
+        let formatted = format_error_chain(&chained);
+        assert_eq!(formatted, "outer : cause bad port ");
+        assert!(!formatted.chars().any(char::is_control));
     }
 }

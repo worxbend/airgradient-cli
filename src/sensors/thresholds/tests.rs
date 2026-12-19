@@ -190,16 +190,20 @@ fn classify_keeps_valid_readings_above_gauge_ceiling_and_at_sensor_edges() {
 #[test]
 fn classify_rejects_values_above_valid_max_for_every_scale() {
     let expected = [
-        (AQI, AQI_BOUNDS.1, Status::VeryUnhealthy),
-        (CO2, CO2_BOUNDS.1, Status::VeryUnhealthy),
-        (PM25, PM_MASS_BOUNDS.1, Status::VeryUnhealthy),
-        (PM1, PM_MASS_BOUNDS.1, Status::VeryUnhealthy),
-        (PM10, PM_MASS_BOUNDS.1, Status::VeryUnhealthy),
-        (PARTICLE_COUNT, PM03_COUNT_BOUNDS.1, Status::VeryUnhealthy),
-        (TVOC, TVOC_BOUNDS.1, Status::VeryUnhealthy),
-        (NOX, NOX_BOUNDS.1, Status::VeryUnhealthy),
-        (TEMPERATURE, TEMPERATURE_BOUNDS.1, Status::Elevated),
-        (HUMIDITY, HUMIDITY_BOUNDS.1, Status::Unhealthy),
+        (AQI, AQI_BOUNDS.max(), Status::VeryUnhealthy),
+        (CO2, CO2_BOUNDS.max(), Status::VeryUnhealthy),
+        (PM25, PM_MASS_BOUNDS.max(), Status::VeryUnhealthy),
+        (PM1, PM_MASS_BOUNDS.max(), Status::VeryUnhealthy),
+        (PM10, PM_MASS_BOUNDS.max(), Status::VeryUnhealthy),
+        (
+            PARTICLE_COUNT,
+            PM03_COUNT_BOUNDS.max(),
+            Status::VeryUnhealthy,
+        ),
+        (TVOC, TVOC_BOUNDS.max(), Status::VeryUnhealthy),
+        (NOX, NOX_BOUNDS.max(), Status::VeryUnhealthy),
+        (TEMPERATURE, TEMPERATURE_BOUNDS.max(), Status::Elevated),
+        (HUMIDITY, HUMIDITY_BOUNDS.max(), Status::Unhealthy),
     ];
 
     for (scale, valid_max, status_at_edge) in expected {
@@ -212,15 +216,73 @@ fn classify_rejects_values_above_valid_max_for_every_scale() {
 
 #[test]
 fn comfort_scale_equality_compares_band_definitions() {
-    let altered = Scale {
-        kind: ScaleKind::Comfort {
-            good: (20.0, 24.0),
-            moderate: (16.0, 30.0),
-            outside: Status::Elevated,
-        },
-        min: TEMPERATURE.min(),
-        max: TEMPERATURE.max(),
-        valid_max: TEMPERATURE.valid_max(),
-    };
+    let altered = Scale::comfort(
+        (20.0, 24.0),
+        (16.0, 30.0),
+        Status::Elevated,
+        TEMPERATURE.max(),
+        TEMPERATURE_BOUNDS,
+    );
     assert_ne!(TEMPERATURE, altered);
+}
+
+#[test]
+fn domain_bounds_and_scale_sanitize_enforce_range_and_canonicalize_zero() {
+    let bounds = DomainBounds::new(-10.0, 20.0);
+    assert!(bounds.contains(-10.0));
+    assert!(bounds.contains(20.0));
+    assert!(!bounds.contains(-10.1));
+    assert!(!bounds.contains(20.1));
+    assert!(!bounds.contains(f64::NAN));
+    assert!(!bounds.contains(f64::INFINITY));
+
+    let zero = bounds.sanitize(Some(-0.0)).expect("-0.0 is in bounds");
+    assert_eq!(zero, 0.0);
+    assert!(zero.is_sign_positive());
+    assert_eq!(bounds.sanitize(Some(20.1)), None);
+    assert_eq!(bounds.sanitize(None), None);
+
+    let sanitized_temp = TEMPERATURE.sanitize(Some(-0.0)).expect("0 C is valid");
+    assert_eq!(sanitized_temp, 0.0);
+    assert!(sanitized_temp.is_sign_positive());
+    assert_eq!(TEMPERATURE.sanitize(Some(-40.1)), None);
+    assert_eq!(TEMPERATURE.sanitize(Some(85.1)), None);
+}
+
+#[test]
+#[should_panic(expected = "domain bounds require min <= max")]
+fn domain_bounds_rejects_inverted_range() {
+    let _ = DomainBounds::new(10.0, 5.0);
+}
+
+#[test]
+#[should_panic(expected = "domain bounds require a finite min")]
+fn domain_bounds_rejects_non_finite_min() {
+    let _ = DomainBounds::new(f64::NAN, 10.0);
+}
+
+#[test]
+#[should_panic(expected = "breakpoints must be strictly ascending")]
+fn banded_scale_rejects_non_ascending_breakpoints() {
+    const BAD: [(f64, Status); 2] = [(10.0, Status::Good), (10.0, Status::Moderate)];
+    let _ = Scale::banded_to(20.0, &BAD, DomainBounds::new(0.0, 100.0));
+}
+
+#[test]
+#[should_panic(expected = "gauge ceiling must lie within domain bounds")]
+fn banded_scale_rejects_gauge_max_outside_bounds() {
+    const OK: [(f64, Status); 1] = [(10.0, Status::Good)];
+    let _ = Scale::banded_to(101.0, &OK, DomainBounds::new(0.0, 100.0));
+}
+
+#[test]
+#[should_panic(expected = "comfort bands must nest within domain bounds")]
+fn comfort_scale_rejects_non_nested_bands() {
+    let _ = Scale::comfort(
+        (15.0, 26.0),
+        (16.0, 30.0),
+        Status::Elevated,
+        40.0,
+        TEMPERATURE_BOUNDS,
+    );
 }

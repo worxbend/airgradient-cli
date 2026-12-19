@@ -4,7 +4,7 @@
 mod preview;
 
 use std::collections::HashSet;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use airgradient_cli::{
     device_url::DeviceUrl,
@@ -15,6 +15,8 @@ use airgradient_cli::{
     },
 };
 use ratatui::{
+    Terminal,
+    backend::TestBackend,
     buffer::Buffer,
     style::{Color, Modifier},
 };
@@ -246,31 +248,48 @@ fn submitted_commands_show_success_and_error_feedback_without_config_io() {
     }
 }
 
+fn render_at(app: &TuiApp, width: u16, height: u16, now: SystemTime) -> Buffer {
+    let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+    let mut hits = ui::HitMap::default();
+    terminal
+        .draw(|frame| ui::draw_with_hits_at(frame, app, &mut hits, now))
+        .unwrap();
+    terminal.backend().buffer().clone()
+}
+
 #[test]
 fn synthetic_preview_buffers_do_not_drift_with_wall_clock() {
     let candidate = theme::Theme::default_theme();
-    let before: Vec<_> = preview::SCENES
-        .iter()
-        .map(|scene| {
-            let app = preview::fixture(candidate, scene);
-            (scene, preview::render(&app, 144, 46).unwrap().0)
-        })
-        .collect();
-    let history = &before
-        .iter()
-        .find(|(scene, _)| **scene == "history")
-        .unwrap()
-        .1;
-    assert!(
-        preview::text(history).contains("23m 30s ago"),
-        "history must use the fixed acquisition clock, not wall-clock age"
-    );
-    // Cross a clock tick: rendering the same frame twice immediately misses time bugs.
-    std::thread::sleep(Duration::from_millis(1100));
-    for (scene, expected) in before {
+    let t0 = preview::acquisition_time();
+    let t1 = t0 + Duration::from_secs(65);
+
+    for &scene in preview::SCENES {
         let app = preview::fixture(candidate, scene);
-        let actual = preview::render(&app, 144, 46).unwrap().0;
-        assert_eq!(actual, expected, "{scene} depends on wall-clock time");
+        let via_preview = preview::render(&app, 144, 46).unwrap().0;
+        let at_t0 = render_at(&app, 144, 46, t0);
+        let at_t1 = render_at(&app, 144, 46, t1);
+        assert_eq!(via_preview, at_t0, "{scene} must use acquisition_time()");
+
+        match scene {
+            "themes" | "config" | "splash" => {
+                assert_eq!(at_t1, at_t0, "static scene {scene} drifted with clock");
+            }
+            "history" => {
+                assert_ne!(at_t1, at_t0, "history should advance with clock");
+                assert!(preview::text(&at_t0).contains("23m 30s ago"));
+                assert!(preview::text(&at_t1).contains("24m 35s ago"));
+            }
+            "wide" | "compact" | "palette" | "help" | "alerts" | "recovery" | "error"
+            | "feedback" => {
+                assert_ne!(at_t1, at_t0, "scene {scene} should advance with clock");
+                assert!(
+                    preview::text(&at_t1).contains("1m 5s ago"),
+                    "{scene} missed 1m 5s ago:\n{}",
+                    preview::text(&at_t1)
+                );
+            }
+            other => panic!("unclassified preview scene {other:?}"),
+        }
     }
 }
 
@@ -325,7 +344,8 @@ fn assert_mono_tty_safe(buffer: &Buffer, label: &str, allow_swatch_rgb: bool) {
                 buffer.area.height,
                 cell.bg
             );
-            if !allow_swatch_rgb {
+            let is_allowed_swatch = allow_swatch_rgb && symbol == "#";
+            if !is_allowed_swatch {
                 assert!(
                     !matches!(cell.fg, Color::Rgb(..)),
                     "mono / {label} / {}x{} / ({x},{y}) {symbol:?}: leaked 24-bit RGB fg {:?}",

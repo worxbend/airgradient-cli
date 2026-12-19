@@ -4,9 +4,9 @@
 //! formatting, and series extraction, while every renderer and series lookup
 //! reads from one authoritative table ordered by [`super::MetricId`].
 
-use super::Icons;
+use super::{Icons, MetricId};
 use crate::sensors::{
-    air_quality::{self, SensorSnapshot},
+    air_quality::SensorSnapshot,
     thresholds::{self, Scale},
 };
 
@@ -18,6 +18,7 @@ use crate::sensors::{
 /// metric row to its [`SensorSnapshot`] field, while physical domain bounds
 /// live once on [`Scale`].
 pub(super) struct MetricSpec {
+    pub(super) id: MetricId,
     pub(super) key: &'static str,
     pub(super) label: &'static str,
     pub(super) unit: &'static str,
@@ -36,20 +37,19 @@ impl MetricSpec {
     /// Reads and sanitizes this metric's value from `snapshot` using the
     /// physical domain bounds owned by [`Scale`].
     pub(super) fn read_sanitized(&self, snapshot: &SensorSnapshot) -> Option<f64> {
-        air_quality::sanitize_bound(
-            (self.read)(snapshot),
-            (self.scale.min(), self.scale.valid_max()),
-        )
+        self.scale.sanitize((self.read)(snapshot))
     }
 }
 
 /// Every metric this tool reports, in the order every renderer shows them.
 ///
-/// Row positions match [`super::MetricId::index`] (AQI first). Plain stand-in
-/// glyphs are single-width, non-emoji East-Asian-Neutral BMP symbols so
-/// columns never shift in `mono` mode or on narrow terminals.
-pub(super) const SPECS: [MetricSpec; 10] = [
+/// Row positions match [`super::MetricId::index`] (AQI first), enforced at
+/// compile time in [`super`]. Plain stand-in glyphs are single-width,
+/// non-emoji East-Asian-Neutral BMP symbols so columns never shift in `mono`
+/// mode or on narrow terminals.
+pub(super) const SPECS: [MetricSpec; MetricId::ALL.len()] = [
     MetricSpec {
+        id: MetricId::Aqi,
         key: "aqi",
         icons: Icons {
             nerd: "\u{f0599}",
@@ -62,6 +62,7 @@ pub(super) const SPECS: [MetricSpec; 10] = [
         read: |snapshot| snapshot.aqi,
     },
     MetricSpec {
+        id: MetricId::Co2,
         key: "co2",
         icons: Icons {
             nerd: "\u{f07e4}",
@@ -74,6 +75,7 @@ pub(super) const SPECS: [MetricSpec; 10] = [
         read: |snapshot| snapshot.co2,
     },
     MetricSpec {
+        id: MetricId::Pm25,
         key: "pm25",
         icons: Icons {
             nerd: "\u{f0d77}",
@@ -86,6 +88,7 @@ pub(super) const SPECS: [MetricSpec; 10] = [
         read: |snapshot| snapshot.pm25,
     },
     MetricSpec {
+        id: MetricId::Pm1,
         key: "pm1",
         icons: Icons {
             nerd: "\u{f0d77}",
@@ -98,6 +101,7 @@ pub(super) const SPECS: [MetricSpec; 10] = [
         read: |snapshot| snapshot.pm1,
     },
     MetricSpec {
+        id: MetricId::Pm10,
         key: "pm10",
         icons: Icons {
             nerd: "\u{f0d77}",
@@ -110,6 +114,7 @@ pub(super) const SPECS: [MetricSpec; 10] = [
         read: |snapshot| snapshot.pm10,
     },
     MetricSpec {
+        id: MetricId::Pm03Count,
         key: "pm03_count",
         icons: Icons {
             nerd: "\u{f0d77}",
@@ -122,6 +127,7 @@ pub(super) const SPECS: [MetricSpec; 10] = [
         read: |snapshot| snapshot.pm03_count,
     },
     MetricSpec {
+        id: MetricId::Tvoc,
         key: "tvoc",
         icons: Icons {
             nerd: "\u{f0093}",
@@ -134,6 +140,7 @@ pub(super) const SPECS: [MetricSpec; 10] = [
         read: |snapshot| snapshot.tvoc,
     },
     MetricSpec {
+        id: MetricId::Nox,
         key: "nox",
         icons: Icons {
             nerd: "\u{f0e9a}",
@@ -146,6 +153,7 @@ pub(super) const SPECS: [MetricSpec; 10] = [
         read: |snapshot| snapshot.nox,
     },
     MetricSpec {
+        id: MetricId::TemperatureC,
         key: "temperature_c",
         icons: Icons {
             nerd: "\u{f050f}",
@@ -158,6 +166,7 @@ pub(super) const SPECS: [MetricSpec; 10] = [
         read: |snapshot| snapshot.temperature_c,
     },
     MetricSpec {
+        id: MetricId::Humidity,
         key: "humidity",
         icons: Icons {
             nerd: "\u{f058e}",

@@ -287,3 +287,95 @@ fn wget_fallback_enforces_https_only_and_tls1_2() {
         "wget fallback must enforce HTTPS-only and TLS 1.2+; log:\n{wget_log}"
     );
 }
+
+fn run_without_home(
+    harness: &InstallHarness,
+    args: &[&str],
+    extra_env: &[(&str, &str)],
+) -> std::process::Output {
+    let script = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("scripts/install.sh");
+    let mut command = Command::new("sh");
+    command
+        .arg(script)
+        .args(args)
+        .env_remove("HOME")
+        .env(
+            "PATH",
+            format!("{}:/usr/bin:/bin", harness.stub_bin.display()),
+        )
+        .env("STUB_FIXTURES_DIR", &harness.fixtures)
+        .env("STUB_CURL_LOG", &harness.curl_log)
+        .env_remove("AIRGRADIENT_CLI_INSTALL_VERSION")
+        .env_remove("AIRGRADIENT_CLI_INSTALL_DIR");
+    for (key, value) in extra_env {
+        command.env(key, value);
+    }
+    command.output().expect("install.sh should execute")
+}
+
+#[test]
+fn help_succeeds_when_home_is_unset() {
+    let harness = InstallHarness::new();
+    let output = run_without_home(&harness, &["--help"], &[]);
+    assert_success(&output);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("Usage: install.sh"),
+        "expected usage text on stdout; got:\n{stdout}"
+    );
+}
+
+#[test]
+fn installs_with_explicit_dir_or_env_dir_when_home_is_unset() {
+    let harness = InstallHarness::new();
+    harness.stage_release(TAG, STUB_BINARY_SCRIPT);
+
+    let cli_dir = harness.root.path().join("no-home-cli-bin");
+    let cli_output = run_without_home(
+        &harness,
+        &["--version", TAG, "--dir", path_str(&cli_dir)],
+        &[],
+    );
+    assert_success(&cli_output);
+    assert!(cli_dir.join(BIN_NAME).is_file());
+    let expected_export = format!("export PATH='{}':\"$PATH\"", cli_dir.display());
+    let stderr = String::from_utf8_lossy(&cli_output.stderr);
+    assert!(
+        stderr.contains(&expected_export),
+        "expected manual PATH guidance on stderr when HOME is unset; got:\n{stderr}"
+    );
+
+    let env_dir = harness.root.path().join("no-home-env-bin");
+    let env_output = run_without_home(
+        &harness,
+        &["--version", TAG],
+        &[("AIRGRADIENT_CLI_INSTALL_DIR", path_str(&env_dir))],
+    );
+    assert_success(&env_output);
+    assert!(env_dir.join(BIN_NAME).is_file());
+}
+
+#[test]
+fn fails_with_exit_2_when_home_is_unset_or_empty_and_no_dir_given() {
+    let harness = InstallHarness::new();
+
+    for (label, extra_env) in [("unset HOME", &[][..]), ("empty HOME", &[("HOME", "")][..])] {
+        let output = run_without_home(&harness, &["--version", TAG], extra_env);
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "{label} without --dir should exit 2; stderr:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("--dir") && stderr.contains("AIRGRADIENT_CLI_INSTALL_DIR"),
+            "{label} error should explain how to specify install dir; stderr:\n{stderr}"
+        );
+    }
+
+    assert!(
+        !harness.curl_log.exists(),
+        "missing HOME without --dir must fail before any network request"
+    );
+}

@@ -32,6 +32,7 @@ mod splash;
 mod status_line;
 mod toast;
 
+pub use super::{MIN_TERMINAL_HEIGHT, MIN_TERMINAL_WIDTH};
 pub use hit::{HitMap, HitTarget};
 
 use std::time::SystemTime;
@@ -45,7 +46,7 @@ use ratatui::{
 
 use crate::tui::{
     app::{TuiApp, View},
-    theme::{self, Theme},
+    theme::Theme,
 };
 
 /// Terminal width at or above which the wide "Air Monitor" showcase layout
@@ -182,7 +183,7 @@ pub fn draw_with_hits_at(frame: &mut Frame<'_>, app: &TuiApp, hits: &mut HitMap,
         View::ConfigEditor => settings::render_config_editor(frame, area, app, hits),
         View::History => chart::render_history(frame, area, app, hits, now),
         View::CommandPalette | View::Dashboard => {
-            if area.width < theme::MIN_TERMINAL_WIDTH || area.height < theme::MIN_TERMINAL_HEIGHT {
+            if area.width < MIN_TERMINAL_WIDTH || area.height < MIN_TERMINAL_HEIGHT {
                 render_terminal_too_small(frame, area, theme);
                 return;
             }
@@ -236,8 +237,8 @@ fn render_dashboard_screen(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, now:
 
     status_line::render_status_line(frame, status_area, app, now);
     dashboard::render_dashboard(frame, dashboard_area, app);
-    if has_error {
-        chrome::render_error(frame, error_area, app);
+    if let Some(error) = app.current_error.as_deref() {
+        chrome::render_error(frame, error_area, app, error);
     }
     chrome::render_footer(frame, footer_area, app);
     if app.view == View::CommandPalette {
@@ -249,18 +250,14 @@ fn render_terminal_too_small(frame: &mut Frame<'_>, area: Rect, theme: Theme) {
     let lines = vec![
         Line::from(Span::styled("Terminal too small", theme.error_style())),
         Line::from(Span::styled(
-            format!(
-                "Minimum {}x{}",
-                theme::MIN_TERMINAL_WIDTH,
-                theme::MIN_TERMINAL_HEIGHT
-            ),
+            format!("Minimum {}x{}", MIN_TERMINAL_WIDTH, MIN_TERMINAL_HEIGHT),
             theme.muted_style(),
         )),
     ];
 
     frame.render_widget(
         Paragraph::new(lines)
-            .style(theme.panel_style())
+            .style(theme.surface_style())
             .wrap(Wrap { trim: true }),
         area,
     );

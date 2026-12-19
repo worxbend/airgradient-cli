@@ -3,6 +3,7 @@
 
 mod concurrency;
 mod lossy;
+mod read_limits;
 
 use std::{ffi::OsStr, fs};
 

@@ -183,8 +183,9 @@ impl TryFrom<&str> for DeviceUrl {
 /// cannot rely on the parser to locate userinfo. Recognizes `scheme://`,
 /// `scheme:/`, and schemeless prefixes, stops at `?`/`#` query and fragment
 /// boundaries when `@` precedes them so query/fragment `@` after a path stays
-/// untouched, and falls back to scanning up to the first `/` when no `/`
-/// preceded `?`/`#` so passwords containing `?` or `#` cannot leak.
+/// untouched, and falls back to scanning past `?`/`#` when no `/` preceded
+/// them or when the leading authority segment looks like `user:pass` rather
+/// than `host:port` so passwords containing `/`, `?`, or `#` cannot leak.
 pub(crate) fn redact_userinfo(input: &str) -> String {
     let (prefix, rest) = input.split_at(scheme_prefix_len(input));
     let query_or_fragment = rest.find(['?', '#']).unwrap_or(rest.len());
@@ -194,23 +195,60 @@ pub(crate) fn redact_userinfo(input: &str) -> String {
         return format!("{prefix}***@{}{suffix}", &authority_and_path[index + 1..]);
     }
 
-    // If `?` or `#` appeared before any path separator `/`, it may sit inside
-    // an unencoded password (`http://user:p?ss@host`, `http://user:p#ss@host`)
-    // rather than starting a query or fragment after a path.
-    if !authority_and_path.contains('/') {
-        let before_path = rest.split_once('/').map_or(rest, |(head, _)| head);
-        if let Some(index) = before_path.rfind('@') {
-            return format!("{prefix}***@{}", &rest[index + 1..]);
-        }
+    if let Some(index) = fallback_userinfo_at(authority_and_path, suffix) {
+        return format!("{prefix}***@{}", &suffix[index + 1..]);
     }
 
     input.to_owned()
 }
 
+/// Locates an `@` inside `suffix` (starting at the first `?` or `#`) when an
+/// unencoded password contains `?`, `#`, and/or `/`, without misclassifying a
+/// post-path query or fragment `@` on a `host:port` or empty-host URL.
+fn fallback_userinfo_at(authority_and_path: &str, suffix: &str) -> Option<usize> {
+    if suffix.is_empty() {
+        return None;
+    }
+
+    let first_segment = authority_and_path
+        .split_once('/')
+        .map_or(authority_and_path, |(head, _)| head);
+    let looks_like_credentials = has_non_port_credentials(first_segment);
+    if authority_and_path.contains('/') && !looks_like_credentials {
+        return None;
+    }
+
+    let before_path = suffix.split_once('/').map_or(suffix, |(head, _)| head);
+    if let Some(index) = before_path.rfind('@') {
+        return Some(index);
+    }
+
+    if looks_like_credentials {
+        let tail = suffix.strip_prefix(['?', '#'])?;
+        let before_next_delimiter = tail.find(['?', '#']).unwrap_or(tail.len());
+        return tail[..before_next_delimiter]
+            .rfind('@')
+            .map(|index| index + 1);
+    }
+
+    None
+}
+
+/// Distinguishes `user:pass` from `host:port`, IPv6 literals (`[::1]:80`), and
+/// empty-host inputs (`:::`) when `/` appears before `?`/`#`.
+fn has_non_port_credentials(first_segment: &str) -> bool {
+    let Some((user, pass_prefix)) = first_segment.split_once(':') else {
+        return false;
+    };
+    let is_numeric_port =
+        !pass_prefix.is_empty() && pass_prefix.bytes().all(|byte| byte.is_ascii_digit());
+    !user.is_empty() && !user.starts_with('[') && !is_numeric_port
+}
+
 /// Normalizes raw input into a candidate string for `Url::parse`, rejecting
-/// embedded control characters, leading slashes/backslashes, and single-slash
-/// scheme typos that WHATWG `Url::parse` would otherwise strip or coerce into
-/// a hostname.
+/// embedded control characters, leading slashes/backslashes, and `http`/`https`
+/// scheme typos missing `//` or carrying empty authorities that WHATWG
+/// `Url::parse` would otherwise strip or coerce into a hostname.
 fn prepare_parse_input(trimmed: &str) -> Result<String, url::ParseError> {
     // WHATWG `Url::parse` (§4.3) silently strips ASCII `\t`, `\r`, and `\n`
     // anywhere in the input, which would let inputs like `http://\t/host`
@@ -222,14 +260,22 @@ fn prepare_parse_input(trimmed: &str) -> Result<String, url::ParseError> {
     if let Some((scheme, rest)) = trimmed.split_once(':')
         && is_valid_scheme(scheme)
     {
-        if let Some(after_slashes) = rest.strip_prefix("//") {
+        if is_http_scheme(scheme) {
+            let Some(after_slashes) = rest.strip_prefix("//") else {
+                return Err(url::ParseError::EmptyHost);
+            };
             if after_slashes.starts_with(['/', '\\']) {
                 return Err(url::ParseError::EmptyHost);
             }
             return Ok(trimmed.to_owned());
         }
+
+        // Non-HTTP schemes with a slash (e.g. `file:///etc/passwd`, `ftp://host`)
+        // pass through to `Url::parse` so they surface as `UnsupportedScheme`,
+        // while bare `host:port` and schemeless `user:pass@host` fall through
+        // to the `http://` default below.
         if rest.starts_with(['/', '\\']) {
-            return Err(url::ParseError::EmptyHost);
+            return Ok(trimmed.to_owned());
         }
     }
 
@@ -238,6 +284,10 @@ fn prepare_parse_input(trimmed: &str) -> Result<String, url::ParseError> {
     }
 
     Ok(format!("http://{trimmed}"))
+}
+
+fn is_http_scheme(scheme: &str) -> bool {
+    scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
 }
 
 fn scheme_prefix_len(input: &str) -> usize {

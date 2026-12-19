@@ -9,7 +9,7 @@ use ratatui::{
 
 use super::{ADVANCED_LAYOUT_WIDTH, components, format};
 use crate::tui::{
-    app::{PaletteMessageKind, TuiApp},
+    app::{AcquisitionState, PaletteMessageKind, TuiApp},
     theme::{Theme, VisualState},
 };
 
@@ -24,10 +24,13 @@ const OPTIONAL_FOOTER_HINTS: &[(&str, &str)] = &[
 
 const QUIT_HINTS: &[(&str, &str)] = &[("q", "quit"), ("Esc", "quit")];
 
-pub(super) fn render_error(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
+pub(super) fn render_error(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, message: &str) {
     let theme = app.theme;
-    let message = app.current_error.as_deref().unwrap_or("unknown error");
-    let (title, state, lines) = error_panel_content(theme, message, app.is_fetching);
+    let retrying = matches!(
+        app.acquisition_state(),
+        AcquisitionState::RetryingInitial | AcquisitionState::RetryingStale
+    );
+    let (title, state, lines) = error_panel_content(theme, message, retrying);
     frame.render_widget(
         Paragraph::new(lines)
             .block(components::panel(theme, title, state).padding(Padding::horizontal(1)))
@@ -125,7 +128,16 @@ mod tests {
     use ratatui::{Terminal, backend::TestBackend};
 
     use super::*;
-    use crate::{refresh_interval::RefreshInterval, sensors::SensorSnapshot};
+    use crate::{
+        device_url::DeviceUrl, refresh_interval::RefreshInterval, sensors::SensorSnapshot,
+    };
+
+    fn configured_app() -> TuiApp {
+        TuiApp::new(
+            Some(DeviceUrl::parse("http://192.168.1.201").expect("url")),
+            RefreshInterval::clamping(Duration::from_secs(30)),
+        )
+    }
 
     fn render_to_text(width: u16, height: u16, draw: impl FnOnce(&mut Frame<'_>)) -> String {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("terminal");
@@ -183,7 +195,13 @@ mod tests {
 
     #[test]
     fn footer_status_covers_all_acquisition_states() {
-        let mut app = TuiApp::new(None, RefreshInterval::clamping(Duration::from_secs(30)));
+        let unconfigured = TuiApp::new(None, RefreshInterval::clamping(Duration::from_secs(30)));
+        assert_eq!(
+            format::footer_status(&unconfigured),
+            "Waiting for measurements."
+        );
+
+        let mut app = configured_app();
         assert_eq!(format::footer_status(&app), "Waiting for measurements.");
 
         app.is_fetching = true;
@@ -193,7 +211,16 @@ mod tests {
         app.current_snapshot = Some(SensorSnapshot::default());
         assert_eq!(format::footer_status(&app), "Latest measurements loaded.");
 
+        app.is_fetching = true;
+        assert_eq!(format::footer_status(&app), "Fetching measurements…");
+
         app.current_error = Some("timeout".to_string());
+        assert_eq!(
+            format::footer_status(&app),
+            "Last successful measurements retained."
+        );
+
+        app.is_fetching = false;
         assert_eq!(
             format::footer_status(&app),
             "Last successful measurements retained."
@@ -204,21 +231,31 @@ mod tests {
             format::footer_status(&app),
             "No successful measurements yet."
         );
+
+        app.is_fetching = true;
+        assert_eq!(
+            format::footer_status(&app),
+            "No successful measurements yet."
+        );
     }
 
     #[test]
     fn render_error_distinguishes_idle_error_from_retrying_state() {
-        let mut app = TuiApp::new(None, RefreshInterval::clamping(Duration::from_secs(30)));
+        let mut app = configured_app();
         app.current_error = Some("connection refused".to_string());
 
-        let idle = render_to_text(60, 5, |frame| render_error(frame, frame.area(), &app));
+        let idle = render_to_text(60, 5, |frame| {
+            render_error(frame, frame.area(), &app, "connection refused")
+        });
         assert!(idle.contains("Current Error"), "{idle}");
         assert!(idle.contains("ERROR"), "{idle}");
         assert!(idle.contains("connection refused"), "{idle}");
         assert!(idle.contains("r retry"), "{idle}");
 
         app.is_fetching = true;
-        let retrying = render_to_text(60, 5, |frame| render_error(frame, frame.area(), &app));
+        let retrying = render_to_text(60, 5, |frame| {
+            render_error(frame, frame.area(), &app, "connection refused")
+        });
         assert!(retrying.contains("Retrying After Error"), "{retrying}");
         assert!(
             retrying.contains("Retrying now; previous error:"),

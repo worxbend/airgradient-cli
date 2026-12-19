@@ -357,8 +357,8 @@ fn plot_points_filters_non_finite_readings_and_chart_degrades_to_waiting_state()
         ),
     ]);
 
-    let metric = app.history_metric();
-    assert!(plot_points(&app, &metric, now).is_empty());
+    let metric_id = app.history_metric_id();
+    assert!(plot_points(&app, metric_id, now).is_empty());
 
     let mut terminal = Terminal::new(TestBackend::new(80, 24)).expect("terminal");
     let mut hits = HitMap::default();
@@ -411,6 +411,6 @@ fn plot_points_filters_non_finite_readings_and_chart_degrades_to_waiting_state()
             },
         ),
     ]);
-    let points = plot_points(&app, &metric, now);
+    let points = plot_points(&app, metric_id, now);
     assert_eq!(points, vec![(-60.0, 25.0), (0.0, 45.0)]);
 }

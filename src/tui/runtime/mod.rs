@@ -4,11 +4,14 @@
 //! The pieces are split so each has one reason to change:
 //!
 //! - [`effective_config`] — merging config file, CLI overrides, and defaults
-//! - [`terminal`] — the crossterm/ratatui adapter and its teardown ordering
+//! - [`terminal`] — the crossterm/ratatui adapter and event translation
+//! - [`terminal_teardown`] — teardown ordering, setup rollback, and panic hook
+//! - [`signals`] — Unix termination signal handling and shutdown seam
 //! - [`event`] — what a keypress means in the currently active mode
 //! - [`fetch`] — scheduling background measurement fetches
 //! - [`history_writer`] — off-loop bounded persistence for reading history
 //! - [`schedule`] — when the next automatic refresh is due
+//! - [`splash`] — the startup splash animation and input priming
 //! - [`event_loop`] — the draw/poll/refresh loop that drives them
 //!
 //! Everything below the top-level [`run`] is written against the
@@ -22,7 +25,10 @@ mod fetch;
 mod history_writer;
 mod keymap;
 mod schedule;
+mod signals;
+mod splash;
 mod terminal;
+mod terminal_teardown;
 mod view_events;
 
 #[cfg(test)]
@@ -41,15 +47,17 @@ use crate::{
     device::{self, FetchSettings},
     device_url::DeviceUrlError,
     history::{self, Reading},
-    tui::app::{MAX_READING_HISTORY, TuiApp},
+    tui::app::{MAX_READING_HISTORY, PaletteMessage, TuiApp},
 };
 
 use effective_config::{EffectiveConfig, runtime_refresh_schedule_interval};
 use event::RuntimeEvent;
-use event_loop::{LoopConfig, run_loop, run_splash};
+use event_loop::{LoopConfig, run_loop};
 use fetch::{BackgroundMeasureFetcher, MeasureFetchWorker};
 use history_writer::HistoryWriter;
 use schedule::SystemClock;
+use signals::ShutdownSignal;
+use splash::run_splash;
 use terminal::{CrosstermRuntime, TerminalRuntime};
 
 pub use effective_config::TUI_TEST_REFRESH_INTERVAL_MS_ENV;
@@ -155,10 +163,9 @@ pub async fn run(options: RuntimeOptions) -> Result<(), RuntimeError> {
         env::var(TUI_TEST_REFRESH_INTERVAL_MS_ENV).ok().as_deref(),
     );
 
-    if let Some(error) = effective_config.current_error {
-        app.current_error = Some(error);
-    }
+    apply_startup_diagnostic(&mut app, effective_config.current_error);
 
+    let mut shutdown = ShutdownSignal::install();
     let history_writer = options.record_path.clone().map(HistoryWriter::spawn);
     let mut terminal = CrosstermRuntime::default();
     let mut fetcher = BackgroundMeasureFetcher::new(fetch_client);
@@ -171,6 +178,7 @@ pub async fn run(options: RuntimeOptions) -> Result<(), RuntimeError> {
             refresh_schedule_interval,
             show_splash: true,
             history_writer: history_writer.as_ref(),
+            shutdown: &mut shutdown,
         },
     )
     .await;
@@ -180,6 +188,26 @@ pub async fn run(options: RuntimeOptions) -> Result<(), RuntimeError> {
     }
 
     result
+}
+
+/// Routes startup resolution diagnostics to the surface that fits the session.
+///
+/// An unconfigured TUI has no initial fetch, so `app.current_error` displays
+/// the error panel cleanly. A configured TUI immediately starts fetching:
+/// putting CLI/config warnings into `app.current_error` would render
+/// `"Retrying After Error"` during the initial fetch and vanish the moment
+/// `finish_fetch_success` clears `current_error`, so route them into
+/// `app.palette_message` instead.
+pub(super) fn apply_startup_diagnostic(app: &mut TuiApp, diagnostic: Option<String>) {
+    let Some(message) = diagnostic else {
+        return;
+    };
+
+    if app.configured_url.is_none() {
+        app.current_error = Some(message);
+    } else {
+        app.palette_message = Some(PaletteMessage::error(message));
+    }
 }
 
 /// Runs startup disk reads (`config.json` and `history.jsonl`) off the Tokio
@@ -232,6 +260,7 @@ struct AdapterRunOptions<'a> {
     refresh_schedule_interval: Duration,
     show_splash: bool,
     history_writer: Option<&'a HistoryWriter>,
+    shutdown: &'a mut ShutdownSignal,
 }
 
 #[cfg(test)]
@@ -245,6 +274,7 @@ where
     F: MeasureFetchWorker,
 {
     let refresh_schedule_interval = app.refresh_interval.as_duration();
+    let mut shutdown = ShutdownSignal::never();
     run_with_adapters_with_refresh_interval(
         terminal,
         app,
@@ -253,6 +283,7 @@ where
             refresh_schedule_interval,
             show_splash: false,
             history_writer: None,
+            shutdown: &mut shutdown,
         },
     )
     .await
@@ -279,7 +310,7 @@ where
     // `cleanup` would hand the user back a terminal in that state.
     let mut clock = SystemClock;
     let splash_result: Result<Option<RuntimeEvent>, RuntimeError> = if options.show_splash {
-        run_splash(terminal, app, &mut clock).await
+        run_splash(terminal, app, &mut clock, options.shutdown).await
     } else {
         Ok(None)
     };
@@ -294,6 +325,7 @@ where
                     initial_refresh_schedule_interval: options.refresh_schedule_interval,
                     priming_event,
                     history_writer: options.history_writer,
+                    shutdown: options.shutdown,
                 },
             )
             .await

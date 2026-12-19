@@ -15,8 +15,8 @@ use crate::{
     device_url::DeviceUrl,
     history::Reading,
     sensors,
-    terminal_text::sanitize_terminal_text,
-    tui::app::{TuiApp, format_error_chain},
+    terminal_text::{format_error_chain, sanitize_terminal_text},
+    tui::app::TuiApp,
 };
 
 use super::{RuntimeError, history_writer::HistoryWriter};
@@ -61,6 +61,16 @@ pub(super) struct FetchScheduler {
     last_generation: FetchGeneration,
 }
 
+/// Result of draining ready background fetch completions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) struct ApplyOutcome {
+    /// Whether at least one matching completion updated `app` (requiring a redraw).
+    pub(super) applied: bool,
+    /// Whether a coalesced follow-up fetch was kicked off, so the caller can
+    /// restart its periodic refresh schedule from now.
+    pub(super) started_follow_up: bool,
+}
+
 impl FetchScheduler {
     /// Starts a fetch, or — if one is already running — records that exactly
     /// one more should follow. Repeated requests while busy collapse into that
@@ -90,7 +100,7 @@ impl FetchScheduler {
     }
 
     /// Drains any finished fetch into the app model, returning whether
-    /// anything was applied (i.e. whether the caller needs to redraw).
+    /// anything was applied and whether a coalesced follow-up fetch started.
     ///
     /// Completions with no matching in-flight generation — or whose target URL
     /// no longer matches `app.configured_url` — are discarded so a slow answer
@@ -101,16 +111,16 @@ impl FetchScheduler {
         app: &mut TuiApp,
         fetcher: &mut F,
         history_writer: Option<&HistoryWriter>,
-    ) -> Result<bool, RuntimeError>
+    ) -> Result<ApplyOutcome, RuntimeError>
     where
         F: MeasureFetchWorker,
     {
         if self.in_flight.is_none() {
             while fetcher.recv_ready_fetch().await?.is_some() {}
-            return Ok(false);
+            return Ok(ApplyOutcome::default());
         }
 
-        let mut applied_result = false;
+        let mut outcome = ApplyOutcome::default();
 
         loop {
             let completion = match fetcher.recv_ready_fetch().await {
@@ -137,15 +147,16 @@ impl FetchScheduler {
                 continue;
             }
 
-            applied_result = true;
+            outcome.applied = true;
             apply_completion(app, completion, history_writer);
 
             if active.follow_up_requested {
                 self.request_refresh(app, fetcher);
+                outcome.started_follow_up = true;
             }
         }
 
-        Ok(applied_result)
+        Ok(outcome)
     }
 
     /// Aborts any in-flight fetch on shutdown or URL change. The scheduler and
@@ -180,7 +191,9 @@ fn apply_completion(
     match completion.result {
         Ok(payload) => {
             let snapshot = sensors::parse_snapshot(&payload);
-            if let Some(writer) = history_writer {
+            if snapshot.has_any_reading()
+                && let Some(writer) = history_writer
+            {
                 writer.record(Reading::new(completion.completed_at, snapshot.clone()));
             }
             app.finish_fetch_success(snapshot, completion.duration, completion.completed_at);
@@ -256,7 +269,7 @@ impl MeasureFetchWorker for BackgroundMeasureFetcher {
             let result = client
                 .fetch_current_measures(&base_url)
                 .await
-                .map_err(|error| sanitize_terminal_text(&format_error_chain(&error)).into_owned());
+                .map_err(|error| format_error_chain(&error));
             FetchCompletion {
                 generation,
                 result,

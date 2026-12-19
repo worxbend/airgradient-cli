@@ -75,6 +75,7 @@ async fn switching_url_via_palette_mid_fetch_cancels_old_request_and_fetches_new
     let mut app = app(Some(url_a.clone()));
     app.history_path = None;
 
+    let mut shutdown = ShutdownSignal::never();
     run_with_adapters_with_refresh_interval(
         &mut terminal,
         &mut app,
@@ -83,6 +84,7 @@ async fn switching_url_via_palette_mid_fetch_cancels_old_request_and_fetches_new
             refresh_schedule_interval: Duration::from_secs(30),
             show_splash: false,
             history_writer: Some(&writer),
+            shutdown: &mut shutdown,
         },
     )
     .await
@@ -189,11 +191,12 @@ async fn stale_generation_completion_is_discarded_while_newer_fetch_stays_in_fli
         completed_at: SystemTime::UNIX_EPOCH + Duration::from_secs(60),
     }));
 
-    assert!(
-        !scheduler
+    assert_eq!(
+        scheduler
             .apply_ready_results(&mut app, &mut fetcher, None)
             .await
             .expect("stale completion should be discarded"),
+        ApplyOutcome::default(),
     );
     assert_eq!(app.current_snapshot, None);
     assert!(app.is_fetching, "generation 2 must remain in flight");
@@ -210,7 +213,8 @@ async fn stale_generation_completion_is_discarded_while_newer_fetch_stays_in_fli
         scheduler
             .apply_ready_results(&mut app, &mut fetcher, None)
             .await
-            .expect("matching generation should apply"),
+            .expect("matching generation should apply")
+            .applied,
     );
     assert_eq!(
         app.current_snapshot.as_ref().and_then(|s| s.aqi),
@@ -266,6 +270,7 @@ async fn runtime_loop_records_history_via_background_writer_without_app_history_
     let mut app = app(Some(configured_url()));
     assert_eq!(app.history_path, None);
 
+    let mut shutdown = ShutdownSignal::never();
     run_with_adapters_with_refresh_interval(
         &mut terminal,
         &mut app,
@@ -274,6 +279,7 @@ async fn runtime_loop_records_history_via_background_writer_without_app_history_
             refresh_schedule_interval: Duration::from_secs(30),
             show_splash: false,
             history_writer: Some(&writer),
+            shutdown: &mut shutdown,
         },
     )
     .await
@@ -378,6 +384,7 @@ async fn fetch_scheduler_clears_tracking_state_on_recv_error() {
             .apply_ready_results(&mut app, &mut fetcher, None)
             .await
             .expect("new fetch should complete cleanly")
+            .applied
     );
     assert_eq!(
         fetcher.calls.len(),
@@ -410,6 +417,7 @@ async fn fetch_scheduler_url_mismatch_discard_clears_coalesced_follow_up() {
             .apply_ready_results(&mut app, &mut fetcher, None)
             .await
             .expect("URL-mismatch completion should be discarded")
+            .applied
     );
     assert!(!app.is_fetching);
 
@@ -427,6 +435,7 @@ async fn fetch_scheduler_url_mismatch_discard_clears_coalesced_follow_up() {
             .apply_ready_results(&mut app, &mut fetcher, None)
             .await
             .expect("url_b completion should apply")
+            .applied
     );
     assert_eq!(
         fetcher.calls,

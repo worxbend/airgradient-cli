@@ -257,4 +257,157 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn notification_strips_ansi_and_osc_escape_sequences() {
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).expect("terminal");
+        let mut hits = HitMap::default();
+        terminal
+            .draw(|frame| {
+                render_notification(
+                    frame,
+                    frame.area(),
+                    Notification {
+                        theme: Theme::default_theme(),
+                        label: "ATTENTION",
+                        message: "CO2 \x1b]52;c;c3Bvb2Y=\x07\x1b[31mhigh\x1b[0m\r\nnow",
+                        state: VisualState::Warning,
+                    },
+                    &mut hits,
+                );
+            })
+            .expect("render");
+        let buffer = terminal.backend().buffer();
+        let text: String = (0..24)
+            .map(|y| (0..80).map(|x| buffer[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("CO2 high now"), "{text}");
+        assert!(!text.contains('\x1b'));
+        assert!(!text.contains("c3Bvb2Y="));
+    }
+
+    #[test]
+    fn tiny_viewport_clears_underlay_preserves_backgrounds_and_occludes_hits() {
+        use crate::tui::ui::hit::HitTarget;
+
+        for theme in theme::ALL {
+            let mut terminal = Terminal::new(TestBackend::new(7, 3)).expect("terminal");
+            let mut hits = HitMap::default();
+            terminal
+                .draw(|frame| {
+                    frame.render_widget(
+                        Paragraph::new(vec![Line::raw("X".repeat(7)); 3]).style(theme.page_style()),
+                        frame.area(),
+                    );
+                    hits.push(frame.area(), HitTarget::ThemeRow(0));
+                    render_notification(
+                        frame,
+                        frame.area(),
+                        Notification {
+                            theme: *theme,
+                            label: "UNHEALTHY",
+                            message: "CO2 high",
+                            state: VisualState::Error,
+                        },
+                        &mut hits,
+                    );
+                })
+                .expect("render");
+
+            let buffer = terminal.backend().buffer();
+            for y in 0..3 {
+                for x in 0..7 {
+                    let cell = &buffer[(x, y)];
+                    assert_ne!(cell.symbol(), "X", "underlay leaked in {}", theme.id);
+                    assert_eq!(cell.bg, theme.surface_hi(), "theme {}", theme.id);
+                    assert!(theme.is_background(cell.bg), "theme {}", theme.id);
+                    assert_eq!(
+                        hits.hit(x, y),
+                        None,
+                        "tiny toast must occlude ({x}, {y}) in {}",
+                        theme.id
+                    );
+                    if theme.id == "mono" {
+                        assert!(!matches!(cell.fg, Color::Rgb(..)));
+                        assert!(!matches!(cell.bg, Color::Rgb(..)));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn render_alert_dispatches_none_and_some_alerts() {
+        use std::time::Duration;
+
+        use crate::{
+            refresh_interval::RefreshInterval, sensors::SensorSnapshot, tui::ui::hit::HitTarget,
+        };
+
+        let mut app = TuiApp::new(None, RefreshInterval::clamping(Duration::from_secs(30)));
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).expect("terminal");
+        let mut hits = HitMap::default();
+        terminal
+            .draw(|frame| {
+                frame.render_widget(
+                    Paragraph::new(vec![Line::raw(".".repeat(80)); 24])
+                        .style(app.theme.page_style()),
+                    frame.area(),
+                );
+                hits.push(frame.area(), HitTarget::ThemeRow(0));
+                render_alert(frame, frame.area(), &app, &mut hits);
+            })
+            .expect("render without alert");
+        let idle_buf = terminal.backend().buffer();
+        assert_eq!(idle_buf[(70, 20)].symbol(), ".");
+        assert_eq!(hits.hit(70, 20), Some(HitTarget::ThemeRow(0)));
+
+        // Transition Good -> Unhealthy to queue a live alert.
+        let t0 = UNIX_EPOCH + Duration::from_secs(10);
+        let t1 = UNIX_EPOCH + Duration::from_secs(40);
+        app.finish_fetch_success(
+            SensorSnapshot {
+                pm25: Some(5.0),
+                ..SensorSnapshot::default()
+            },
+            Duration::from_millis(20),
+            t0,
+        );
+        app.finish_fetch_success(
+            SensorSnapshot {
+                pm25: Some(60.0),
+                ..SensorSnapshot::default()
+            },
+            Duration::from_millis(20),
+            t1,
+        );
+        assert!(app.current_alert().is_some());
+
+        hits.clear();
+        terminal
+            .draw(|frame| {
+                frame.render_widget(
+                    Paragraph::new(vec![Line::raw(".".repeat(80)); 24])
+                        .style(app.theme.page_style()),
+                    frame.area(),
+                );
+                hits.push(frame.area(), HitTarget::ThemeRow(0));
+                render_alert(frame, frame.area(), &app, &mut hits);
+            })
+            .expect("render with alert");
+        let active_buf = terminal.backend().buffer();
+        let output: String = (0..24)
+            .map(|y| {
+                (0..80)
+                    .map(|x| active_buf[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(output.contains("AIR QUALITY"), "{output}");
+        assert!(output.contains("UNHEALTHY"), "{output}");
+        assert_eq!(hits.hit(70, 20), None, "popup should occlude bottom-right");
+        assert_eq!(hits.hit(0, 0), Some(HitTarget::ThemeRow(0)));
+    }
 }

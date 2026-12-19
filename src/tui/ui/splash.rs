@@ -8,7 +8,8 @@ use ratatui::{
 };
 
 use crate::tui::{
-    theme::{self, Theme, VisualState},
+    SPLASH_TOTAL_FRAMES,
+    theme::{Theme, VisualState},
     ui::{components, gradient},
 };
 
@@ -73,8 +74,8 @@ pub(super) fn render_splash(frame: &mut Frame<'_>, area: Rect, theme: Theme, fra
                 Span::styled(
                     format!(
                         "{:02} / {:02}",
-                        frame_no.saturating_add(1).min(theme::SPLASH_TOTAL_FRAMES),
-                        theme::SPLASH_TOTAL_FRAMES
+                        frame_no.saturating_add(1).min(SPLASH_TOTAL_FRAMES),
+                        SPLASH_TOTAL_FRAMES
                     ),
                     theme.title_style(),
                 ),
@@ -98,8 +99,7 @@ pub(super) fn render_splash(frame: &mut Frame<'_>, area: Rect, theme: Theme, fra
 
 fn progress_ratio(frame_no: u64) -> f64 {
     // The runtime emits 0..TOTAL_FRAMES, so its last frame must be complete.
-    frame_no.saturating_add(1).min(theme::SPLASH_TOTAL_FRAMES) as f64
-        / theme::SPLASH_TOTAL_FRAMES as f64
+    frame_no.saturating_add(1).min(SPLASH_TOTAL_FRAMES) as f64 / SPLASH_TOTAL_FRAMES as f64
 }
 
 /// Preserve centering and containment even in a one-cell or offset viewport.
@@ -117,14 +117,15 @@ fn centered_splash_box(area: Rect) -> Rect {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tui::theme;
     use ratatui::{Terminal, backend::TestBackend, style::Color};
 
     #[test]
     fn progress_completes_on_the_last_scheduled_frame_and_saturates() {
         assert!(progress_ratio(0) > 0.0);
-        assert_eq!(progress_ratio(theme::SPLASH_TOTAL_FRAMES - 1), 1.0);
+        assert_eq!(progress_ratio(SPLASH_TOTAL_FRAMES - 1), 1.0);
         assert_eq!(progress_ratio(u64::MAX), 1.0);
-        for frame_no in 1..theme::SPLASH_TOTAL_FRAMES {
+        for frame_no in 1..SPLASH_TOTAL_FRAMES {
             assert!(progress_ratio(frame_no) > progress_ratio(frame_no - 1));
         }
     }

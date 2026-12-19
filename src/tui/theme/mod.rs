@@ -19,15 +19,7 @@ use ratatui::style::{Color, Modifier, Style};
 
 use crate::sensors::{Status, Trend};
 
-/// Minimum dashboard contract shared by runtime rendering and render tests.
-/// Smaller terminals show a compact fallback instead of overlapping panels.
-pub const MIN_TERMINAL_WIDTH: u16 = 36;
-pub const MIN_TERMINAL_HEIGHT: u16 = 20;
-
-/// Frame budget for the startup splash animation, shared by the runtime
-/// (which drives frame timing) and the renderer (which computes shimmer
-/// phase / progress-bar fill from `frame_no as f64 / SPLASH_TOTAL_FRAMES as f64`).
-pub const SPLASH_TOTAL_FRAMES: u64 = 24;
+pub use super::{MIN_TERMINAL_HEIGHT, MIN_TERMINAL_WIDTH, SPLASH_TOTAL_FRAMES};
 
 /// A selectable color palette for the TUI, chosen via the `theme` config
 /// field, `--theme`, or the in-app theme settings view (`t`/`F2`).

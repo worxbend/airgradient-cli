@@ -38,10 +38,13 @@ impl ListCursor {
     /// pressed.
     pub fn move_by(&mut self, delta: i32, len: usize) {
         let last = len.saturating_sub(1);
-        // `last` bounds the cast: these lists are a handful of rows, never
-        // anywhere near `i32::MAX`.
-        let next = (self.index.min(last) as i32).saturating_add(delta);
-        self.index = next.clamp(0, last as i32) as usize;
+        let current = self.index.min(last);
+        let magnitude = usize::try_from(delta.unsigned_abs()).unwrap_or(usize::MAX);
+        self.index = if delta >= 0 {
+            current.saturating_add(magnitude).min(last)
+        } else {
+            current.saturating_sub(magnitude)
+        };
     }
 
     /// Selects `index`, clamped to the list — e.g. from a click on a row.
@@ -58,7 +61,8 @@ impl ListCursor {
     /// also previews the theme under it -- so this returns the delta rather
     /// than moving anything itself.
     pub fn half_page_delta(direction: i32, len: usize) -> i32 {
-        direction * (len / 2).max(1) as i32
+        let step = i32::try_from((len / 2).max(1)).unwrap_or(i32::MAX);
+        direction.signum().saturating_mul(step)
     }
 }
 
@@ -123,5 +127,31 @@ mod tests {
     fn a_half_page_upwards_is_the_same_step_negated() {
         assert_eq!(ListCursor::half_page_delta(-1, 10), -5);
         assert_eq!(ListCursor::half_page_delta(-1, 0), -1);
+    }
+
+    #[test]
+    fn extreme_lengths_and_deltas_saturate_without_panicking() {
+        let mut cursor = ListCursor::default();
+        cursor.move_by(i32::MAX, usize::MAX);
+        assert_eq!(cursor.index(usize::MAX), i32::MAX as usize);
+
+        cursor.move_by(i32::MIN, usize::MAX);
+        assert_eq!(cursor.index(usize::MAX), 0);
+
+        cursor.set(usize::MAX, usize::MAX);
+        assert_eq!(cursor.index(usize::MAX), usize::MAX - 1);
+        cursor.move_by(1, usize::MAX);
+        assert_eq!(cursor.index(usize::MAX), usize::MAX - 1);
+        cursor.move_by(0, usize::MAX);
+        assert_eq!(cursor.index(usize::MAX), usize::MAX - 1);
+        cursor.move_by(-1, usize::MAX);
+        assert_eq!(cursor.index(usize::MAX), usize::MAX - 2);
+
+        assert_eq!(ListCursor::half_page_delta(0, 10), 0);
+        assert_eq!(ListCursor::half_page_delta(0, usize::MAX), 0);
+        assert_eq!(ListCursor::half_page_delta(i32::MAX, 10), 5);
+        assert_eq!(ListCursor::half_page_delta(i32::MIN, 10), -5);
+        assert_eq!(ListCursor::half_page_delta(i32::MAX, usize::MAX), i32::MAX);
+        assert_eq!(ListCursor::half_page_delta(i32::MIN, usize::MAX), -i32::MAX);
     }
 }

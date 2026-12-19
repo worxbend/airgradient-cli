@@ -257,3 +257,64 @@ fn rejects_malformed_or_tag_name_less_latest_release_payloads() {
         );
     }
 }
+
+#[test]
+fn resolves_latest_tag_from_minified_and_spaced_json() {
+    let harness = InstallHarness::new();
+    harness.stage_release(TAG, STUB_BINARY_SCRIPT);
+
+    let minified =
+        format!(r#"{{"id":1,"tag_name":"{TAG}","body":"example {{\"tag_name\":\"v9.9.9\"}}"}}"#);
+    harness.write_latest_json(&minified);
+    let minified_dir = harness.home.join("minified-latest-bin");
+    let minified_out = harness.run(&["--dir", path_str(&minified_dir)]);
+    assert_success(&minified_out);
+    assert!(minified_dir.join(BIN_NAME).is_file());
+
+    let spaced = format!(r#"{{"tag_name" : "{TAG}", "name" : "release"}}"#);
+    harness.write_latest_json(&spaced);
+    let spaced_dir = harness.home.join("spaced-latest-bin");
+    let spaced_out = harness.run(&["--dir", path_str(&spaced_dir)]);
+    assert_success(&spaced_out);
+    assert!(spaced_dir.join(BIN_NAME).is_file());
+}
+
+#[test]
+fn rejects_null_and_empty_latest_tag_name_without_leaking_payload() {
+    let harness = InstallHarness::new();
+    harness.stage_release(TAG, STUB_BINARY_SCRIPT);
+    let install_dir = harness.home.join("null-or-empty-latest-bin");
+
+    for (label, payload) in [
+        (
+            "null tag_name",
+            r#"{"tag_name": null, "body": "SENSITIVE_PAYLOAD_MARKER"}"#,
+        ),
+        (
+            "empty tag_name",
+            r#"{"tag_name": "", "body": "SENSITIVE_PAYLOAD_MARKER"}"#,
+        ),
+    ] {
+        harness.write_latest_json(payload);
+        let output = harness.run(&["--dir", path_str(&install_dir)]);
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "{label} should exit 1 (unresolved tag); stderr:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("could not resolve the latest release tag"),
+            "{label}: expected unresolved-tag error; got:\n{stderr}"
+        );
+        assert!(
+            !stderr.contains("SENSITIVE_PAYLOAD_MARKER"),
+            "{label}: raw JSON payload leaked to stderr:\n{stderr}"
+        );
+        assert!(
+            !install_dir.join(BIN_NAME).exists(),
+            "{label} must not install binary"
+        );
+    }
+}

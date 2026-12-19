@@ -4,7 +4,7 @@ use std::{
     process::{Command, Output, Stdio},
 };
 
-use tempfile::tempdir;
+use tempfile::{TempDir, tempdir};
 
 const BIN_NAME: &str = "airgradient-cli";
 const AMD64_TARGET: &str = "x86_64-unknown-linux-gnu";
@@ -269,29 +269,13 @@ fn colon_containing_output_dir_stages_archive_and_checksums() {
 
 #[test]
 fn hyphen_prefixed_non_empty_output_dir_is_refused_and_empty_one_succeeds() {
-    // Stage a minimal temporary copy of the repo root so relative `-`-prefixed
-    // output directories can be tested without touching the real working tree.
-    let fake_repo = tempdir().expect("tempdir should be created");
-    let scripts_dir = fake_repo.path().join("scripts");
-    fs::create_dir(&scripts_dir).unwrap();
-    let script_copy = scripts_dir.join("release-dry-run.sh");
-    fs::copy(repo_root().join("scripts/release-dry-run.sh"), &script_copy).unwrap();
-    fs::copy(
-        repo_root().join("Cargo.toml"),
-        fake_repo.path().join("Cargo.toml"),
-    )
-    .unwrap();
-    fs::copy(
-        repo_root().join("LICENSE"),
-        fake_repo.path().join("LICENSE"),
-    )
-    .unwrap();
+    let (fake_repo, script_copy) = stage_fake_repo();
 
     let binary_path = fake_repo.path().join(BIN_NAME);
     write_executable_fixture(&binary_path);
 
-    // `-name` is a real GNU `find` predicate, so without `./` normalization
-    // `find "-name" ...` fails and bypasses the non-empty guard.
+    // `-name` is a real GNU `find` predicate, so without `./` or absolute-path
+    // normalization `find "-name" ...` fails and bypasses the non-empty guard.
     let stale_dir = fake_repo.path().join("-name");
     fs::create_dir(&stale_dir).unwrap();
     let stale_file = stale_dir.join("old.tar.gz");
@@ -336,6 +320,151 @@ fn hyphen_prefixed_non_empty_output_dir_is_refused_and_empty_one_succeeds() {
 
 #[cfg(unix)]
 #[test]
+fn symlink_to_non_empty_output_dir_is_refused() {
+    use std::os::unix::fs::symlink;
+
+    let tempdir = tempdir().expect("tempdir should be created");
+    let real_dir = tempdir.path().join("real-dist");
+    fs::create_dir(&real_dir).unwrap();
+    let stale_file = real_dir.join("old.tar.gz");
+    fs::write(&stale_file, b"stale").unwrap();
+
+    let symlink_dir = tempdir.path().join("dist-link");
+    symlink(&real_dir, &symlink_dir).unwrap();
+
+    let binary_path = tempdir.path().join(BIN_NAME);
+    write_executable_fixture(&binary_path);
+
+    let output = release_dry_run()
+        .args([
+            "--skip-build",
+            "--binary",
+            path_str(&binary_path),
+            "--output-dir",
+            path_str(&symlink_dir),
+        ])
+        .output()
+        .expect("release dry-run script should execute");
+
+    assert_failure_contains(
+        &output,
+        "release dry run failed: output directory must be absent or empty before release dry run",
+    );
+    assert!(stale_file.is_file(), "stale file must remain untouched");
+    assert!(
+        !real_dir.join("SHA256SUMS").exists(),
+        "refused symlinked output dir must not be written into"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn symlink_to_empty_output_dir_succeeds_and_broken_symlink_is_refused() {
+    use std::os::unix::fs::symlink;
+
+    let tempdir = tempdir().expect("tempdir should be created");
+    let binary_path = tempdir.path().join(BIN_NAME);
+    write_executable_fixture(&binary_path);
+
+    let empty_target = tempdir.path().join("empty-target");
+    fs::create_dir(&empty_target).unwrap();
+    let empty_link = tempdir.path().join("empty-link");
+    symlink(&empty_target, &empty_link).unwrap();
+
+    let ok = release_dry_run()
+        .args([
+            "--skip-build",
+            "--binary",
+            path_str(&binary_path),
+            "--output-dir",
+            path_str(&empty_link),
+        ])
+        .output()
+        .expect("release dry-run script should execute");
+    assert_success(&ok);
+    assert!(empty_target.join("SHA256SUMS").is_file());
+
+    let broken_link = tempdir.path().join("broken-link");
+    symlink(tempdir.path().join("missing-target"), &broken_link).unwrap();
+    let refused = release_dry_run()
+        .args([
+            "--skip-build",
+            "--binary",
+            path_str(&binary_path),
+            "--output-dir",
+            path_str(&broken_link),
+        ])
+        .output()
+        .expect("release dry-run script should execute");
+    assert_failure_contains(
+        &refused,
+        "release dry run failed: output path exists but is not a directory",
+    );
+}
+
+#[test]
+fn relative_binary_and_output_dir_resolve_against_caller_cwd() {
+    let caller_dir = tempdir().expect("caller tempdir should be created");
+    let bin_subdir = caller_dir.path().join("bin");
+    fs::create_dir(&bin_subdir).unwrap();
+    write_executable_fixture(&bin_subdir.join(BIN_NAME));
+
+    let output = Command::new("bash")
+        .arg(repo_root().join("scripts/release-dry-run.sh"))
+        .current_dir(caller_dir.path())
+        .args([
+            "--skip-build",
+            "--binary",
+            "bin/airgradient-cli",
+            "--output-dir",
+            "staged-out",
+            "--target",
+            AMD64_TARGET,
+        ])
+        .output()
+        .expect("release dry-run script should execute");
+
+    assert_success(&output);
+    let version = package_version();
+    let artifact_name = format!("{BIN_NAME}-v{version}-{AMD64_TARGET}.tar.gz");
+    let staged_dir = caller_dir.path().join("staged-out");
+    assert!(
+        staged_dir.join(&artifact_name).is_file(),
+        "relative --output-dir should resolve against caller cwd"
+    );
+    assert!(staged_dir.join("SHA256SUMS").is_file());
+    assert!(
+        !repo_root().join("staged-out").exists(),
+        "relative --output-dir must not be created inside repo root"
+    );
+}
+
+#[test]
+fn default_output_dir_stays_anchored_at_repo_root_when_invoked_from_outside() {
+    let (fake_repo, script_copy) = stage_fake_repo();
+    let caller_dir = tempdir().expect("caller tempdir should be created");
+    write_executable_fixture(&caller_dir.path().join("local-bin"));
+
+    let output = Command::new("bash")
+        .arg(&script_copy)
+        .current_dir(caller_dir.path())
+        .args(["--skip-build", "--binary", "./local-bin"])
+        .output()
+        .expect("release dry-run script should execute");
+
+    assert_success(&output);
+    assert!(
+        fake_repo.path().join("dist/SHA256SUMS").is_file(),
+        "default dist output directory should remain anchored at repo root"
+    );
+    assert!(
+        !caller_dir.path().join("dist").exists(),
+        "default dist should not be created in caller cwd"
+    );
+}
+
+#[cfg(unix)]
+#[test]
 fn skip_build_rejects_non_executable_binary_on_unix() {
     let tempdir = tempdir().expect("tempdir should be created");
     let output_dir = tempdir.path().join("dist");
@@ -361,6 +490,25 @@ fn skip_build_rejects_non_executable_binary_on_unix() {
         !output_dir.exists(),
         "non-executable skip-build binary should fail before creating output directory"
     );
+}
+
+fn stage_fake_repo() -> (TempDir, PathBuf) {
+    let fake_repo = tempdir().expect("tempdir should be created");
+    let scripts_dir = fake_repo.path().join("scripts");
+    fs::create_dir(&scripts_dir).unwrap();
+    let script_copy = scripts_dir.join("release-dry-run.sh");
+    fs::copy(repo_root().join("scripts/release-dry-run.sh"), &script_copy).unwrap();
+    fs::copy(
+        repo_root().join("Cargo.toml"),
+        fake_repo.path().join("Cargo.toml"),
+    )
+    .unwrap();
+    fs::copy(
+        repo_root().join("LICENSE"),
+        fake_repo.path().join("LICENSE"),
+    )
+    .unwrap();
+    (fake_repo, script_copy)
 }
 
 fn release_dry_run() -> Command {

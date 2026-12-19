@@ -15,6 +15,7 @@
 
 mod lossy;
 mod store;
+mod version;
 
 #[cfg(test)]
 mod tests;
@@ -29,14 +30,18 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub use store::{
-    ConfigUpdate, ConfigVersion, config_version, read_config, read_display_config,
-    read_display_config_with_version, read_server_url, set_device_url, set_refresh,
-    set_refresh_interval, set_session, set_session_settings, set_theme, set_url, write_config,
-    write_config_if_unchanged,
+    ConfigUpdate, read_config, read_display_config, read_display_config_with_version,
+    read_server_url, set_device_url, set_refresh, set_refresh_interval, set_session,
+    set_session_settings, set_theme, set_url, write_config, write_config_if_unchanged,
 };
+pub use version::{ConfigVersion, config_version};
 
 #[cfg(test)]
-use store::{MAX_CONFIG_BYTES, update_config};
+use lossy::OverwrittenFields;
+#[cfg(test)]
+use store::update_config;
+#[cfg(test)]
+use version::MAX_CONFIG_BYTES;
 
 use crate::device_url::{DeviceUrl, DeviceUrlError};
 pub use crate::refresh_interval::{

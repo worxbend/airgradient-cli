@@ -28,7 +28,8 @@ USAGE
 repo="worxbend/airgradient-cli"
 bin_name="airgradient-cli"
 version=${AIRGRADIENT_CLI_INSTALL_VERSION:-latest}
-install_dir=${AIRGRADIENT_CLI_INSTALL_DIR:-"$HOME/.local/bin"}
+install_dir=${AIRGRADIENT_CLI_INSTALL_DIR:-}
+install_dir_explicit=0
 
 while [ "$#" -gt 0 ]; do
 	case "$1" in
@@ -46,6 +47,7 @@ while [ "$#" -gt 0 ]; do
 			exit 2
 		fi
 		install_dir=$2
+		install_dir_explicit=1
 		shift 2
 		;;
 	--help | -h)
@@ -59,6 +61,14 @@ while [ "$#" -gt 0 ]; do
 		;;
 	esac
 done
+
+if [ "$install_dir_explicit" -eq 0 ] && [ -z "$install_dir" ]; then
+	install_dir=${HOME:+${HOME}/.local/bin}
+	if [ -z "$install_dir" ]; then
+		echo "cannot determine default install directory: HOME is not set; pass --dir DIR or set AIRGRADIENT_CLI_INSTALL_DIR" >&2
+		exit 2
+	fi
+fi
 
 validate_version() {
 	val=$1
@@ -154,7 +164,7 @@ fetch_stdout() {
 if [ "$version" = "latest" ]; then
 	echo "resolving latest release tag..." >&2
 	api_response=$(fetch_stdout "https://api.github.com/repos/${repo}/releases/latest")
-	version=$(printf '%s' "$api_response" | grep -m1 '"tag_name"' | sed -E 's/.*"tag_name":[[:space:]]*"([^"]+)".*/\1/')
+	version=$(printf '%s\n' "$api_response" | grep -Eo '"tag_name"[[:space:]]*:[[:space:]]*"[^"]*"' | sed -nE '1s/^"tag_name"[[:space:]]*:[[:space:]]*"([^"]*)"$/\1/p')
 	if [ -z "$version" ]; then
 		echo "could not resolve the latest release tag from the GitHub API" >&2
 		exit 1
@@ -250,12 +260,16 @@ add_path_line() {
 	printf 'added %s to PATH in %s\n' "$install_dir" "$rc_file" >&2
 }
 
-case ":$PATH:" in
+case ":${PATH:-}:" in
 *":$install_dir:"*) ;;
 *)
-	add_path_line "$HOME/.bashrc"
-	add_path_line "$HOME/.zshrc"
-	printf 'PATH updated; restart your shell (or run: %s) to use %s\n' "$path_export" "$bin_name" >&2
+	if [ -n "${HOME:-}" ]; then
+		add_path_line "${HOME}/.bashrc"
+		add_path_line "${HOME}/.zshrc"
+		printf 'PATH updated; restart your shell (or run: %s) to use %s\n' "$path_export" "$bin_name" >&2
+	else
+		printf 'HOME is not set; skipped shell rc updates. Add %s to PATH (or run: %s) to use %s\n' "$install_dir" "$path_export" "$bin_name" >&2
+	fi
 	;;
 esac
 

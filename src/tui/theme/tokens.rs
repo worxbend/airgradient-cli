@@ -96,13 +96,7 @@ impl Theme {
 
     /// The complete set of fills allowed in a frame; used by buffer regressions.
     pub fn is_background(&self, color: Color) -> bool {
-        [
-            self.bg,
-            self.surface(),
-            self.surface_hi(),
-            self.highlight_bg,
-        ]
-        .contains(&color)
+        [self.bg, self.surface(), self.surface_hi()].contains(&color)
             || Status::ALL
                 .into_iter()
                 .any(|status| self.card_surface(status).bg == Some(color))

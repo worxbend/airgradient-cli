@@ -3,6 +3,11 @@
 
 mod io_safety;
 
+use std::{
+    fs,
+    io::{self, Write},
+};
+
 use super::*;
 
 pub(super) fn snapshot(aqi: f64) -> SensorSnapshot {
@@ -51,6 +56,37 @@ fn a_truncated_last_line_costs_only_that_reading() {
 
     assert_eq!(readings.len(), 1);
     assert_eq!(readings[0].at_unix_secs, 10);
+}
+
+#[test]
+fn appending_after_crash_truncated_line_without_newline_preserves_new_reading() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("history.jsonl");
+    append(&path, &reading(10, 40.0)).unwrap();
+
+    // Simulate a crash or full disk leaving a partial record without trailing `\n`.
+    let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+    file.write_all(br#"{"at_unix_secs":20,"snap"#).unwrap();
+    drop(file);
+
+    // Next append must insert a newline separator instead of fusing onto the fragment.
+    append(&path, &reading(30, 52.0)).unwrap();
+
+    let readings = load(&path).unwrap();
+    assert_eq!(readings.len(), 2, "{readings:?}");
+    assert_eq!(readings[0].at_unix_secs, 10);
+    assert_eq!(readings[1].at_unix_secs, 30);
+    assert_eq!(readings[1].snapshot.aqi, Some(52.0));
+
+    // Also recover when the entire file is a single truncated fragment without `\n`.
+    let only_fragment = dir.path().join("only-fragment.jsonl");
+    fs::write(&only_fragment, br#"{"at_unix_secs":1,"broken"#).unwrap();
+    append(&only_fragment, &reading(99, 12.0)).unwrap();
+
+    let recovered = load(&only_fragment).unwrap();
+    assert_eq!(recovered.len(), 1, "{recovered:?}");
+    assert_eq!(recovered[0].at_unix_secs, 99);
+    assert_eq!(recovered[0].snapshot.aqi, Some(12.0));
 }
 
 #[test]
@@ -400,4 +436,57 @@ fn load_sanitizes_out_of_range_floats_and_negative_zero_from_jsonl() {
 
     let recent = load_recent(&path, 2).unwrap();
     assert_eq!(recent, loaded);
+}
+
+#[test]
+fn load_latest_non_empty_skips_trailing_empty_and_all_invalid_readings() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("missing.jsonl");
+    assert_eq!(load_latest_non_empty(&missing).unwrap(), None);
+
+    let only_empty = dir.path().join("only-empty.jsonl");
+    fs::write(
+        &only_empty,
+        concat!(
+            r#"{"at_unix_secs":10,"snapshot":{}}"#,
+            "\n",
+            r#"{"at_unix_secs":20,"snapshot":{"aqi":-1.0,"co2":50000.0,"humidity":150.0}}"#,
+            "\n",
+            "not valid json\n",
+        ),
+    )
+    .unwrap();
+    assert_eq!(load_latest_non_empty(&only_empty).unwrap(), None);
+
+    let mixed = dir.path().join("mixed.jsonl");
+    append(&mixed, &reading(10, 42.0)).unwrap();
+    append(
+        &mixed,
+        &Reading::new(
+            UNIX_EPOCH + Duration::from_secs(20),
+            SensorSnapshot::default(),
+        ),
+    )
+    .unwrap();
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&mixed)
+        .unwrap()
+        .write_all(
+            br#"{"at_unix_secs":30,"snapshot":{"aqi":-1.0,"co2":99999.0,"temperature_c":200.0}}"#,
+        )
+        .unwrap();
+
+    let latest = load_latest_non_empty(&mixed)
+        .unwrap()
+        .expect("should recover last non-empty reading");
+    assert_eq!(latest.at_unix_secs, 10);
+    assert_eq!(latest.snapshot.aqi, Some(42.0));
+
+    append(&mixed, &reading(40, 55.0)).unwrap();
+    let newer = load_latest_non_empty(&mixed)
+        .unwrap()
+        .expect("newer non-empty reading should supersede older one");
+    assert_eq!(newer.at_unix_secs, 40);
+    assert_eq!(newer.snapshot.aqi, Some(55.0));
 }

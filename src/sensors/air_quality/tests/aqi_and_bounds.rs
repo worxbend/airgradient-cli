@@ -326,3 +326,72 @@ fn sanitized_serialize_and_deserialize_enforce_domain_bounds_and_canonicalize_ze
     assert_eq!(deserialized.temperature_c, None);
     assert_eq!(deserialized.humidity, None);
 }
+
+#[test]
+fn has_any_reading_ignores_empty_and_all_invalid_snapshots_and_detects_every_field() {
+    assert!(!SensorSnapshot::default().has_any_reading());
+
+    let all_invalid = SensorSnapshot {
+        aqi: Some(501.0),
+        co2: Some(-1.0),
+        pm25: Some(f64::NAN),
+        pm1: Some(1_000.1),
+        pm10: Some(f64::INFINITY),
+        pm03_count: Some(-0.1),
+        tvoc: Some(500.1),
+        nox: Some(f64::NEG_INFINITY),
+        temperature_c: Some(-40.1),
+        humidity: Some(100.1),
+    };
+    assert!(!all_invalid.has_any_reading());
+
+    let single_field_snapshots = [
+        SensorSnapshot {
+            aqi: Some(0.0),
+            ..SensorSnapshot::default()
+        },
+        SensorSnapshot {
+            co2: Some(612.0),
+            ..SensorSnapshot::default()
+        },
+        SensorSnapshot {
+            pm25: Some(-0.0),
+            ..SensorSnapshot::default()
+        },
+        SensorSnapshot {
+            pm1: Some(4.2),
+            ..SensorSnapshot::default()
+        },
+        SensorSnapshot {
+            pm10: Some(11.8),
+            ..SensorSnapshot::default()
+        },
+        SensorSnapshot {
+            pm03_count: Some(1234.0),
+            ..SensorSnapshot::default()
+        },
+        SensorSnapshot {
+            tvoc: Some(83.0),
+            ..SensorSnapshot::default()
+        },
+        SensorSnapshot {
+            nox: Some(1.0),
+            ..SensorSnapshot::default()
+        },
+        SensorSnapshot {
+            temperature_c: Some(-40.0),
+            ..SensorSnapshot::default()
+        },
+        SensorSnapshot {
+            humidity: Some(100.0),
+            ..SensorSnapshot::default()
+        },
+    ];
+
+    for snapshot in single_field_snapshots {
+        assert!(
+            snapshot.has_any_reading(),
+            "expected valid reading in {snapshot:?}"
+        );
+    }
+}

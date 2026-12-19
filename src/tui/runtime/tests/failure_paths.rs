@@ -172,6 +172,7 @@ async fn stale_completion_after_cancellation_does_not_mutate_app() {
             .apply_ready_results(&mut app, &mut fetcher, None)
             .await
             .expect("stale completion drain should not fail")
+            .applied
     );
     assert_eq!(fetcher.calls, [url]);
     assert_eq!(fetcher.canceled_fetches, 1);

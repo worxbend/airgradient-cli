@@ -5,7 +5,7 @@ use ratatui::{
     Frame,
     layout::{Constraint, Layout, Rect},
     text::{Line, Span},
-    widgets::{Cell, Paragraph, Row, Table},
+    widgets::{Cell, Paragraph, Row, Table, Wrap},
 };
 
 use super::components;
@@ -62,7 +62,9 @@ pub(super) fn render(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         .collect::<Vec<_>>();
     if rows.is_empty() {
         frame.render_widget(
-            Paragraph::new("Enter runs the typed command; Esc cancels.").style(theme.muted_style()),
+            Paragraph::new("Enter runs the typed command; Esc cancels.")
+                .style(theme.muted_style())
+                .wrap(Wrap { trim: true }),
             reference,
         );
     } else {
@@ -94,25 +96,37 @@ pub(super) fn render(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
 mod tests {
     use std::time::Duration;
 
-    use ratatui::{Terminal, backend::TestBackend};
+    use ratatui::{Terminal, backend::TestBackend, style::Color};
 
     use super::*;
-    use crate::refresh_interval::RefreshInterval;
+    use crate::{
+        refresh_interval::RefreshInterval,
+        tui::theme::{self, Theme},
+    };
 
-    fn render_palette(input: &str) -> String {
+    fn render_palette_at(input: &str, width: u16, height: u16, theme: Theme) -> String {
         let mut app = TuiApp::new(None, RefreshInterval::clamping(Duration::from_secs(30)));
+        app.theme = theme;
         app.open_command_palette();
         app.palette_input = input.to_string();
 
-        let mut terminal = Terminal::new(TestBackend::new(80, 24)).expect("terminal");
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("terminal");
         terminal
             .draw(|frame| render(frame, frame.area(), &app))
             .expect("render");
         let buffer = terminal.backend().buffer();
-        (0..24)
-            .map(|y| (0..80).map(|x| buffer[(x, y)].symbol()).collect::<String>())
+        (0..height)
+            .map(|y| {
+                (0..width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+            })
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    fn render_palette(input: &str) -> String {
+        render_palette_at(input, 80, 24, Theme::default_theme())
     }
 
     #[test]
@@ -137,5 +151,87 @@ mod tests {
         assert!(output.contains("http://host"), "{output}");
         assert!(!output.contains('\x1b'), "{output:?}");
         assert!(!output.contains("ZGF0YQ=="), "{output}");
+    }
+
+    #[test]
+    fn unmatched_query_wraps_fallback_hint_at_standard_and_minimum_sizes() {
+        for (width, height) in [(80, 24), (36, 20)] {
+            let output = render_palette_at("nonexistent", width, height, Theme::default_theme());
+            assert!(
+                output.contains("Enter runs the typed"),
+                "{width}x{height} clipped leading hint:\n{output}"
+            );
+            assert!(
+                output.contains("Esc cancels."),
+                "{width}x{height} clipped trailing hint:\n{output}"
+            );
+        }
+    }
+
+    #[test]
+    fn narrow_palette_suppresses_descriptions_and_compact_footer_drops_clear_hint() {
+        // inner.width = area.width - 8 (4 popup margin + 2 border + 2 padding).
+        let wide = render_palette_at("", 56, 24, Theme::default_theme());
+        assert!(wide.contains("Return to your terminal"), "{wide}");
+        assert!(wide.contains("Ctrl-u clear"), "{wide}");
+
+        // inner.width == 47: narrow (< 48) hides descriptions; footer (>= 47) keeps Ctrl-u.
+        let mid = render_palette_at("", 55, 24, Theme::default_theme());
+        assert!(mid.contains("quit"), "{mid}");
+        assert!(!mid.contains("Return to your terminal"), "{mid}");
+        assert!(mid.contains("Ctrl-u clear"), "{mid}");
+
+        // inner.width == 46: footer (< 47) drops Ctrl-u while keeping Enter/Esc.
+        let compact = render_palette_at("", 54, 24, Theme::default_theme());
+        assert!(compact.contains("quit"), "{compact}");
+        assert!(!compact.contains("Return to your terminal"), "{compact}");
+        assert!(!compact.contains("Ctrl-u"), "{compact}");
+        assert!(compact.contains("Enter run"), "{compact}");
+        assert!(compact.contains("Esc cancel"), "{compact}");
+    }
+
+    #[test]
+    fn palette_clears_underlay_and_preserves_semantic_backgrounds_across_themes() {
+        for theme in theme::ALL {
+            let mut app = TuiApp::new(None, RefreshInterval::clamping(Duration::from_secs(30)));
+            app.theme = *theme;
+            app.open_command_palette();
+            app.palette_input = "unknown-verb".to_string();
+
+            let mut terminal = Terminal::new(TestBackend::new(60, 20)).expect("terminal");
+            terminal
+                .draw(|frame| {
+                    frame.render_widget(
+                        Paragraph::new(vec![Line::raw("X".repeat(60)); 20])
+                            .style(theme.page_style()),
+                        frame.area(),
+                    );
+                    render(frame, frame.area(), &app);
+                })
+                .expect("render");
+            let buffer = terminal.backend().buffer();
+            // Center of dialog must be cleared of underlay and painted with raised surface.
+            assert_ne!(buffer[(30, 8)].symbol(), "X");
+            assert_eq!(buffer[(30, 8)].bg, theme.surface_hi());
+            for cell in &buffer.content {
+                assert!(
+                    theme.is_background(cell.bg),
+                    "{} leaked background {:?}",
+                    theme.id,
+                    cell.bg
+                );
+                if theme.id == "mono" {
+                    assert!(!matches!(cell.fg, Color::Rgb(..)));
+                    assert!(!matches!(cell.bg, Color::Rgb(..)));
+                    assert!(
+                        cell.symbol()
+                            .chars()
+                            .all(|ch| !('\u{e000}'..='\u{f8ff}').contains(&ch)),
+                        "mono palette emitted PUA glyph {:?}",
+                        cell.symbol()
+                    );
+                }
+            }
+        }
     }
 }

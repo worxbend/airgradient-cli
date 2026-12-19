@@ -251,3 +251,48 @@ fn falls_back_to_fuzzy_sibling_when_exact_canonical_key_is_invalid() {
     assert_eq!(snapshot.co2, Some(612.0));
     assert_eq!(snapshot.pm25, Some(7.4));
 }
+
+#[test]
+fn tvoc_and_nox_prefer_explicit_index_aliases_over_bare_keys_in_mixed_payloads() {
+    // Mixed payloads can carry raw/ppb `tvoc` alongside an explicit Sensirion
+    // VOC index; thresholds classify the 0-500 index scale, so explicit index
+    // aliases must take precedence over bare `tvoc` and `nox`.
+    assert_eq!(
+        parse_snapshot(&json!({ "tvoc": 420, "vocIndex": 83 })).tvoc,
+        Some(83.0)
+    );
+    assert_eq!(
+        parse_snapshot(&json!({ "tvoc": 420, "voc_index": 83 })).tvoc,
+        Some(83.0)
+    );
+    assert_eq!(
+        parse_snapshot(&json!({ "tvoc": 420, "tvoc_index": 83 })).tvoc,
+        Some(83.0)
+    );
+    assert_eq!(
+        parse_snapshot(&json!({ "tvoc": 420, "tvocIndex": 83 })).tvoc,
+        Some(83.0)
+    );
+    assert_eq!(
+        parse_snapshot(&json!({ "nox": 150, "nox_index": 2 })).nox,
+        Some(2.0)
+    );
+    assert_eq!(
+        parse_snapshot(&json!({ "nox": 150, "noxIndex": 2 })).nox,
+        Some(2.0)
+    );
+}
+
+#[test]
+fn tvoc_and_nox_preserve_bare_key_fallback_when_index_is_absent_or_invalid() {
+    assert_eq!(parse_snapshot(&json!({ "tvoc": 140 })).tvoc, Some(140.0));
+    assert_eq!(parse_snapshot(&json!({ "nox": 15 })).nox, Some(15.0));
+    assert_eq!(
+        parse_snapshot(&json!({ "tvoc": 140, "vocIndex": 501 })).tvoc,
+        Some(140.0)
+    );
+    assert_eq!(
+        parse_snapshot(&json!({ "nox": 15, "nox_index": -1 })).nox,
+        Some(15.0)
+    );
+}

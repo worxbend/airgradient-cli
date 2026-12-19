@@ -293,3 +293,59 @@ fn theme_chosen_inside_the_config_editor_survives_save_and_close() {
     assert_eq!(app.theme.id, chosen.id);
     assert_eq!(config::read_config(&path).unwrap().theme, chosen.id);
 }
+
+#[test]
+fn escape_laden_stored_server_url_sanitizes_on_edit_and_can_be_repaired() {
+    let mut app = app_with_refresh(refresh(30));
+    app.open_config_editor();
+    app.config_draft.server_url = Some(
+        "http://admin:hunter2@192.168.1.9\x1b]52;c;SGVsbG8=\x07\x1b[31m\u{009b}1m/".to_owned(),
+    );
+
+    app.config_editor_confirm();
+    let seeded = app
+        .config_editor_editing
+        .as_deref()
+        .expect("edit buffer should open");
+    assert_eq!(seeded, "http://***@192.168.1.9/");
+    assert!(!seeded.contains("hunter2"), "{seeded:?}");
+    assert!(!seeded.contains("SGVsbG8="), "{seeded:?}");
+    assert!(!seeded.chars().any(char::is_control), "{seeded:?}");
+
+    // Backspace deletes visible characters immediately and the user can repair the URL.
+    app.config_editor_backspace();
+    assert_eq!(
+        app.config_editor_editing.as_deref(),
+        Some("http://***@192.168.1.9")
+    );
+    app.config_editor_clear_line();
+    type_text(&mut app, "http://192.168.1.9");
+    app.config_editor_confirm();
+
+    assert_eq!(app.config_editor_editing, None);
+    assert_eq!(app.config_editor_error, None);
+    assert_eq!(
+        app.config_draft.server_url.as_deref(),
+        Some("http://192.168.1.9/")
+    );
+}
+
+#[test]
+fn config_editor_push_char_ignores_control_characters() {
+    let mut app = app_with_refresh(refresh(30));
+    app.open_config_editor();
+    app.config_editor_confirm();
+
+    for ch in ['\x1b', '\x00', '\x07', '\n', '\r', '\t', '\x7f', '\u{009b}'] {
+        app.config_editor_push_char(ch);
+    }
+    assert_eq!(app.config_editor_editing.as_deref(), Some(""));
+
+    type_text(&mut app, "http://192.168.1.5");
+    app.config_editor_push_char('\x1b');
+    app.config_editor_push_char('\u{009d}');
+    assert_eq!(
+        app.config_editor_editing.as_deref(),
+        Some("http://192.168.1.5")
+    );
+}

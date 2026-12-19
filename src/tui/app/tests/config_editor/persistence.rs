@@ -286,3 +286,30 @@ fn config_editor_save_detects_concurrent_repair_after_initial_parse_error() {
         Some("http://192.168.1.9/")
     );
 }
+
+#[test]
+fn open_config_editor_sanitizes_control_sequences_in_loaded_warnings() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let (mut app, path) = app_with_config(temp_dir.path());
+    // Unterminated OSC 52 in server_url must be stripped without swallowing
+    // the subsequent refresh_interval_secs warning or leaking control bytes.
+    std::fs::write(
+        &path,
+        "{\
+            \"server_url\": \"ftp://\\u001b]52;c;SGVsbG8=\\u0007\\u001b[31m192.168.1.9\\u009b1m\\u001b]52;c;unterminated\",\
+            \"refresh_interval_secs\": \"bad\"\
+        }",
+    )
+    .unwrap();
+
+    app.open_config_editor();
+
+    let error = app
+        .config_editor_error
+        .as_deref()
+        .expect("malformed fields should produce a warning");
+    assert!(!error.chars().any(char::is_control), "{error:?}");
+    assert!(!error.contains("SGVsbG8="), "{error:?}");
+    assert!(!error.contains("unterminated"), "{error:?}");
+    assert!(error.contains("refresh_interval_secs"), "{error:?}");
+}

@@ -2,14 +2,17 @@
 //!
 //! Appending to `history.jsonl` can trigger a rewrite and `fsync` when the
 //! file crosses the trim threshold. Running that on the Tokio event-loop
-//! thread would stall input and rendering, so the runtime hands snapshots to
-//! a bounded channel drained by one dedicated `spawn_blocking` task.
+//! thread would stall input and rendering, and running it on
+//! `tokio::task::spawn_blocking` would cause Tokio's `Runtime::drop` to block
+//! process exit indefinitely if the filesystem hangs — defeating
+//! [`SHUTDOWN_FLUSH_TIMEOUT`]. Instead, one dedicated named OS thread drains
+//! a bounded channel and can be detached on shutdown timeout.
 
-use std::{path::PathBuf, time::Duration};
+use std::{path::PathBuf, thread, time::Duration};
 
-use tokio::{
-    sync::mpsc::{self, error::TrySendError},
-    task::JoinHandle,
+use tokio::sync::{
+    mpsc::{self, error::TrySendError},
+    oneshot,
 };
 
 use crate::history::{self, Reading};
@@ -23,17 +26,18 @@ const SHUTDOWN_FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub(super) struct HistoryWriter {
     // Field order is load-bearing: Rust drops struct fields in declaration
-    // order, so `sender` drops before `worker`. That closes the channel and
-    // lets the blocking worker drain queued readings and exit cleanly even if
-    // a caller drops `HistoryWriter` without awaiting `shutdown`.
+    // order, so `sender` drops before `done_rx` and `thread`. That closes the
+    // channel and lets the worker thread drain queued readings and exit
+    // cleanly even if a caller drops `HistoryWriter` without awaiting
+    // `shutdown`.
     sender: mpsc::Sender<Reading>,
-    worker: JoinHandle<()>,
+    done_rx: oneshot::Receiver<()>,
+    thread: Option<thread::JoinHandle<()>>,
 }
 
 impl HistoryWriter {
     pub(super) fn spawn(path: PathBuf) -> Self {
-        let (sender, mut receiver) = mpsc::channel::<Reading>(HISTORY_QUEUE_CAPACITY);
-        let worker = tokio::task::spawn_blocking(move || {
+        Self::spawn_worker(HISTORY_QUEUE_CAPACITY, move |mut receiver| {
             while let Some(reading) = receiver.blocking_recv() {
                 if let Err(error) = history::append(&path, &reading) {
                     tracing::warn!(
@@ -43,9 +47,37 @@ impl HistoryWriter {
                     );
                 }
             }
-        });
+        })
+    }
 
-        Self { sender, worker }
+    fn spawn_worker(
+        capacity: usize,
+        work: impl FnOnce(mpsc::Receiver<Reading>) + Send + 'static,
+    ) -> Self {
+        let (sender, receiver) = mpsc::channel::<Reading>(capacity);
+        let (done_tx, done_rx) = oneshot::channel::<()>();
+
+        let thread = match thread::Builder::new()
+            .name("history-writer".into())
+            .spawn(move || {
+                work(receiver);
+                let _ = done_tx.send(());
+            }) {
+            Ok(handle) => Some(handle),
+            Err(error) => {
+                tracing::warn!(
+                    error = %error,
+                    "failed to spawn history persistence worker thread"
+                );
+                None
+            }
+        };
+
+        Self {
+            sender,
+            done_rx,
+            thread,
+        }
     }
 
     /// Enqueues one reading for background persistence without blocking.
@@ -70,23 +102,35 @@ impl HistoryWriter {
     }
 
     pub(super) async fn shutdown_with_timeout(self, timeout: Duration) {
-        // Dropping the sender closes the channel so the blocking worker drains
+        // Dropping the sender closes the channel so the worker thread drains
         // already-queued entries and exits its receive loop.
-        let Self { sender, worker } = self;
+        let Self {
+            sender,
+            done_rx,
+            thread,
+        } = self;
         drop(sender);
 
-        match tokio::time::timeout(timeout, worker).await {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => {
-                tracing::warn!(error = %error, "history persistence worker task failed");
-            }
+        match tokio::time::timeout(timeout, done_rx).await {
+            Ok(Ok(())) | Ok(Err(_)) => join_worker(thread),
             Err(_) => {
+                // Detach the stalled OS thread rather than joining it so a
+                // hung filesystem never blocks process exit or `Runtime::drop`.
+                drop(thread);
                 tracing::warn!(
                     timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
                     "timed out waiting for history persistence worker to flush"
                 );
             }
         }
+    }
+}
+
+fn join_worker(thread: Option<thread::JoinHandle<()>>) {
+    if let Some(handle) = thread
+        && handle.join().is_err()
+    {
+        tracing::warn!("history persistence worker thread panicked");
     }
 }
 
@@ -127,9 +171,11 @@ mod tests {
     #[tokio::test]
     async fn drops_overflow_without_blocking_when_queue_is_full() {
         let (sender, _receiver) = mpsc::channel::<Reading>(1);
+        let (_done_tx, done_rx) = oneshot::channel::<()>();
         let writer = HistoryWriter {
             sender,
-            worker: tokio::spawn(async {}),
+            done_rx,
+            thread: None,
         };
 
         writer.record(reading(100, 10.0));
@@ -139,21 +185,19 @@ mod tests {
 
     #[tokio::test]
     async fn dropping_writer_without_shutdown_closes_channel_for_worker() {
-        let (sender, mut receiver) = mpsc::channel::<Reading>(2);
-        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<usize>();
-        let worker = tokio::task::spawn_blocking(move || {
+        let (drained_tx, drained_rx) = oneshot::channel::<usize>();
+        let writer = HistoryWriter::spawn_worker(2, move |mut receiver| {
             let mut count = 0;
             while receiver.blocking_recv().is_some() {
                 count += 1;
             }
-            let _ = done_tx.send(count);
+            let _ = drained_tx.send(count);
         });
-        let writer = HistoryWriter { sender, worker };
         writer.record(reading(100, 15.0));
 
         drop(writer);
 
-        let drained = tokio::time::timeout(Duration::from_secs(1), done_rx)
+        let drained = tokio::time::timeout(Duration::from_secs(1), drained_rx)
             .await
             .expect("dropping HistoryWriter must close channel so worker exits")
             .expect("worker should report drained count");
@@ -162,18 +206,60 @@ mod tests {
 
     #[tokio::test]
     async fn shutdown_with_timeout_returns_when_worker_is_stalled() {
-        let (sender, mut receiver) = mpsc::channel::<Reading>(1);
         let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
-        let worker = tokio::task::spawn_blocking(move || {
+        let writer = HistoryWriter::spawn_worker(1, move |mut receiver| {
             let _ = receiver.blocking_recv();
             let _ = release_rx.recv();
         });
-        let writer = HistoryWriter { sender, worker };
         writer.record(reading(100, 10.0));
 
         writer
             .shutdown_with_timeout(Duration::from_millis(25))
             .await;
+        let _ = release_tx.send(());
+    }
+
+    #[test]
+    fn tokio_runtime_drops_promptly_while_history_worker_remains_stalled() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_time()
+            .build()
+            .expect("test tokio runtime should build");
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+
+        runtime.block_on(async {
+            let writer = HistoryWriter::spawn_worker(1, move |mut receiver| {
+                let _ = receiver.blocking_recv();
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv();
+            });
+            writer.record(reading(100, 10.0));
+            entered_rx
+                .recv_timeout(Duration::from_secs(1))
+                .expect("worker thread should receive reading and enter stall");
+
+            writer
+                .shutdown_with_timeout(Duration::from_millis(25))
+                .await;
+        });
+
+        // Drop the Tokio runtime while the OS worker thread is *still* stalled
+        // on `release_rx.recv()`. With `spawn_blocking` this would hang forever.
+        let (dropped_tx, dropped_rx) = std::sync::mpsc::channel::<()>();
+        let drop_thread = thread::spawn(move || {
+            drop(runtime);
+            let _ = dropped_tx.send(());
+        });
+
+        dropped_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("Tokio Runtime::drop must not block on a detached stalled history worker");
+        drop_thread.join().expect("drop helper thread should join");
+
+        // Unblock the detached worker thread so it exits cleanly before test end.
         let _ = release_tx.send(());
     }
 }

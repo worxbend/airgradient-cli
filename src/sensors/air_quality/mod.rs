@@ -10,12 +10,20 @@
 //! corrected `…Compensated` value — the corrected one is what the monitor's
 //! own display and the AirGradient dashboard show, so it is what this reports.
 //! See [`preferred_value`] and [`display_shows_compensated_particulates`].
+//! Generic JSON traversal and fuzzy key matching live in [`lookup`].
 
+mod lookup;
 #[cfg(test)]
 mod tests;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+use self::lookup::{find_bool, find_bounded_number, find_bounded_number_in_groups};
+use super::thresholds::{
+    AQI_BOUNDS, CO2_BOUNDS, DomainBounds, HUMIDITY_BOUNDS, NOX_BOUNDS, PM_MASS_BOUNDS,
+    PM03_COUNT_BOUNDS, TEMPERATURE_BOUNDS, TVOC_BOUNDS,
+};
 
 const AQI_KEYS: &[&str] = &[
     "aqi",
@@ -72,19 +80,29 @@ const HUMIDITY_COMPENSATED_KEYS: &[&str] = &[
     "humidity_compensated",
 ];
 const HUMIDITY_KEYS: &[&str] = &["rhum", "humidity", "relativeHumidity", "relative_humidity"];
-const TVOC_KEYS: &[&str] = &["tvocIndex", "tvoc", "vocIndex", "voc_index", "tvoc_index"];
-const NOX_KEYS: &[&str] = &["noxIndex", "nox", "nox_index"];
+/// Sensirion SGP41 VOC Index aliases. Explicit index spellings precede bare
+/// `"tvoc"` because mixed payloads may carry raw/ppb `"tvoc"` alongside an
+/// explicit `"vocIndex"`, while thresholds classify the 0-500 index scale.
+const TVOC_KEYS: &[&str] = &["tvocIndex", "tvoc_index", "vocIndex", "voc_index", "tvoc"];
+/// Sensirion SGP41 NOx Index aliases; explicit index spellings precede bare
+/// `"nox"` for the same reason as [`TVOC_KEYS`].
+const NOX_KEYS: &[&str] = &["noxIndex", "nox_index", "nox"];
 
-// Parser domain limits reject impossible transport/glitch values before they reach
-// shared presentation. The caps intentionally sit above normal threshold ranges.
-pub(super) const AQI_BOUNDS: (f64, f64) = (0.0, 500.0);
-pub(super) const CO2_BOUNDS: (f64, f64) = (0.0, 40_000.0);
-pub(super) const TVOC_BOUNDS: (f64, f64) = (0.0, 500.0);
-pub(super) const NOX_BOUNDS: (f64, f64) = (0.0, 500.0);
-pub(super) const PM_MASS_BOUNDS: (f64, f64) = (0.0, 1_000.0);
-pub(super) const PM03_COUNT_BOUNDS: (f64, f64) = (0.0, 1_000_000.0);
-pub(super) const TEMPERATURE_BOUNDS: (f64, f64) = (-40.0, 85.0);
-pub(super) const HUMIDITY_BOUNDS: (f64, f64) = (0.0, 100.0);
+/// US EPA PM2.5 AQI breakpoints (revised May 6, 2024; 40 CFR Part 58,
+/// Appendix G).
+///
+/// Each tuple is `(c_low, c_high, i_low, i_high)` in ug/m3 and AQI units.
+/// Per EPA calculation rules, PM2.5 is truncated (floored) to 0.1 ug/m3 before
+/// linear interpolation, values above the final 325.4 ug/m3 breakpoint cap at
+/// `500.0`, and negative or non-finite inputs floor to `0.0`.
+const EPA_2024_PM25_AQI_BREAKPOINTS: [(f64, f64, f64, f64); 6] = [
+    (0.0, 9.0, 0.0, 50.0),
+    (9.1, 35.4, 51.0, 100.0),
+    (35.5, 55.4, 101.0, 150.0),
+    (55.5, 125.4, 151.0, 200.0),
+    (125.5, 225.4, 201.0, 300.0),
+    (225.5, 325.4, 301.0, 500.0),
+];
 
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct SensorSnapshot {
@@ -171,17 +189,52 @@ impl SensorSnapshot {
     /// negative zero (`-0.0`) is canonicalized to `0.0`.
     pub fn sanitized(&self) -> Self {
         Self {
-            aqi: sanitize_bound(self.aqi, AQI_BOUNDS),
-            co2: sanitize_bound(self.co2, CO2_BOUNDS),
-            pm25: sanitize_bound(self.pm25, PM_MASS_BOUNDS),
-            pm1: sanitize_bound(self.pm1, PM_MASS_BOUNDS),
-            pm10: sanitize_bound(self.pm10, PM_MASS_BOUNDS),
-            pm03_count: sanitize_bound(self.pm03_count, PM03_COUNT_BOUNDS),
-            tvoc: sanitize_bound(self.tvoc, TVOC_BOUNDS),
-            nox: sanitize_bound(self.nox, NOX_BOUNDS),
-            temperature_c: sanitize_bound(self.temperature_c, TEMPERATURE_BOUNDS),
-            humidity: sanitize_bound(self.humidity, HUMIDITY_BOUNDS),
+            aqi: AQI_BOUNDS.sanitize(self.aqi),
+            co2: CO2_BOUNDS.sanitize(self.co2),
+            pm25: PM_MASS_BOUNDS.sanitize(self.pm25),
+            pm1: PM_MASS_BOUNDS.sanitize(self.pm1),
+            pm10: PM_MASS_BOUNDS.sanitize(self.pm10),
+            pm03_count: PM03_COUNT_BOUNDS.sanitize(self.pm03_count),
+            tvoc: TVOC_BOUNDS.sanitize(self.tvoc),
+            nox: NOX_BOUNDS.sanitize(self.nox),
+            temperature_c: TEMPERATURE_BOUNDS.sanitize(self.temperature_c),
+            humidity: HUMIDITY_BOUNDS.sanitize(self.humidity),
         }
+    }
+
+    /// Returns `true` when at least one sensor field holds a valid, in-bounds
+    /// reading after sanitization.
+    ///
+    /// Out-of-range and non-finite fields count as missing so downstream
+    /// history and Waybar guards treat an all-invalid snapshot identically to
+    /// an empty one.
+    pub fn has_any_reading(&self) -> bool {
+        let Self {
+            aqi,
+            co2,
+            pm25,
+            pm1,
+            pm10,
+            pm03_count,
+            tvoc,
+            nox,
+            temperature_c,
+            humidity,
+        } = self.sanitized();
+        [
+            aqi,
+            co2,
+            pm25,
+            pm1,
+            pm10,
+            pm03_count,
+            tvoc,
+            nox,
+            temperature_c,
+            humidity,
+        ]
+        .iter()
+        .any(Option::is_some)
     }
 
     pub fn from_airgradient_payload(payload: &Value) -> Self {
@@ -227,17 +280,6 @@ impl SensorSnapshot {
     }
 }
 
-pub(super) fn sanitize_bound(value: Option<f64>, bounds: (f64, f64)) -> Option<f64> {
-    let (min, max) = bounds;
-    value
-        .filter(|v| v.is_finite() && (min..=max).contains(v))
-        .map(canonicalize_zero)
-}
-
-fn canonicalize_zero(value: f64) -> f64 {
-    if value == 0.0 { 0.0 } else { value }
-}
-
 /// Reads a measurement the firmware reports twice — raw and corrected —
 /// preferring the corrected one at each object level before descending.
 ///
@@ -253,7 +295,7 @@ fn preferred_value(
     payload: &Value,
     compensated_keys: &[&str],
     raw_keys: &[&str],
-    bounds: (f64, f64),
+    bounds: DomainBounds,
 ) -> Option<f64> {
     find_bounded_number_in_groups(payload, &[compensated_keys, raw_keys], bounds)
 }
@@ -272,182 +314,23 @@ fn display_shows_compensated_particulates(payload: &Value) -> bool {
     find_bool(payload, DISPLAY_COMPENSATED_KEY).unwrap_or(true)
 }
 
-/// Finds a boolean anywhere in the payload, accepting the `"true"`/`"false"`
-/// strings some firmware revisions emit for the same field.
-fn find_bool(value: &Value, wanted: &str) -> Option<bool> {
-    match value {
-        Value::Object(map) => find_bool_in_map(map, wanted).or_else(|| {
-            map.values()
-                .filter(|child| matches!(child, Value::Object(_) | Value::Array(_)))
-                .find_map(|child| find_bool(child, wanted))
-        }),
-        Value::Array(items) => items.iter().find_map(|child| find_bool(child, wanted)),
-        _ => None,
-    }
-}
-
-/// Prefers the exact canonical key before fuzzy siblings so ASCII-earlier
-/// variants (such as uppercase keys in `serde_json::Map`'s `BTreeMap`) cannot
-/// shadow the canonical field.
-fn find_bool_in_map(map: &serde_json::Map<String, Value>, wanted: &str) -> Option<bool> {
-    if let Some(found) = map.get(wanted).and_then(value_as_bool) {
-        return Some(found);
-    }
-
-    map.iter()
-        .filter(|(key, _)| key.as_str() != wanted && keys_match(wanted, key))
-        .find_map(|(_, found)| value_as_bool(found))
-}
-
-fn value_as_bool(value: &Value) -> Option<bool> {
-    match value {
-        Value::Bool(flag) => Some(*flag),
-        Value::String(text) => {
-            let trimmed = text.trim();
-            if trimmed.eq_ignore_ascii_case("true") {
-                Some(true)
-            } else if trimmed.eq_ignore_ascii_case("false") {
-                Some(false)
-            } else {
-                None
-            }
-        }
-        _ => None,
-    }
-}
-
 pub fn parse_snapshot(payload: &Value) -> SensorSnapshot {
     SensorSnapshot::from_airgradient_payload(payload)
 }
 
+/// Converts a PM2.5 mass concentration (ug/m3) to US EPA AQI using
+/// [`EPA_2024_PM25_AQI_BREAKPOINTS`].
 pub fn us_aqi_from_pm25(pm25: f64) -> f64 {
     if !pm25.is_finite() || pm25 < 0.0 {
         return 0.0;
     }
 
     let truncated = (pm25 * 10.0).floor() / 10.0;
-    let breakpoints = [
-        (0.0, 9.0, 0.0, 50.0),
-        (9.1, 35.4, 51.0, 100.0),
-        (35.5, 55.4, 101.0, 150.0),
-        (55.5, 125.4, 151.0, 200.0),
-        (125.5, 225.4, 201.0, 300.0),
-        (225.5, 325.4, 301.0, 500.0),
-    ];
-
-    for (c_low, c_high, i_low, i_high) in breakpoints {
+    for (c_low, c_high, i_low, i_high) in EPA_2024_PM25_AQI_BREAKPOINTS {
         if (c_low..=c_high).contains(&truncated) {
             return (((i_high - i_low) / (c_high - c_low)) * (truncated - c_low) + i_low).round();
         }
     }
 
     500.0
-}
-
-/// Finds the first number in `value` reachable under any of `keys` and within
-/// `bounds.0..=bounds.1`, searching nested objects and arrays.
-fn find_bounded_number(value: &Value, keys: &[&str], bounds: (f64, f64)) -> Option<f64> {
-    find_bounded_number_in_groups(value, &[keys], bounds)
-}
-
-/// Searches `key_groups` in priority order at each object level before
-/// descending into nested objects or arrays.
-fn find_bounded_number_in_groups(
-    value: &Value,
-    key_groups: &[&[&str]],
-    bounds: (f64, f64),
-) -> Option<f64> {
-    match value {
-        Value::Object(map) => key_groups
-            .iter()
-            .flat_map(|group| group.iter().copied())
-            .find_map(|wanted| find_bounded_number_in_map(map, wanted, bounds))
-            .or_else(|| {
-                map.values().find_map(|child| {
-                    matches!(child, Value::Object(_) | Value::Array(_))
-                        .then(|| find_bounded_number_in_groups(child, key_groups, bounds))
-                        .flatten()
-                })
-            }),
-        Value::Array(items) => items
-            .iter()
-            .find_map(|child| find_bounded_number_in_groups(child, key_groups, bounds)),
-        _ => None,
-    }
-}
-
-/// Prefers the exact canonical key before fuzzy siblings so ASCII-earlier
-/// variants (uppercase or punctuation spellings) cannot shadow it.
-fn find_bounded_number_in_map(
-    map: &serde_json::Map<String, Value>,
-    wanted: &str,
-    bounds: (f64, f64),
-) -> Option<f64> {
-    let (min, max) = bounds;
-    let parse_in_bounds =
-        |value: &Value| value_as_number(value).filter(|number| (min..=max).contains(number));
-
-    if let Some(found) = map.get(wanted).and_then(parse_in_bounds) {
-        return Some(found);
-    }
-
-    map.iter()
-        .filter(|(key, _)| key.as_str() != wanted && keys_match(wanted, key))
-        .find_map(|(_, value)| parse_in_bounds(value))
-}
-
-fn value_as_number(value: &Value) -> Option<f64> {
-    let parsed = match value {
-        Value::Number(number) => number.as_f64(),
-        Value::String(text) => text.trim().parse::<f64>().ok(),
-        _ => None,
-    };
-    parsed
-        .filter(|value| value.is_finite())
-        .map(canonicalize_zero)
-}
-
-/// Compares a wanted key against a payload key without heap allocation.
-///
-/// Both the ASCII-alphanumeric lowercase stream and the ordered digit runs
-/// must match, so `pm02` matches `pm_02` and `PM 02` without matching `pm2`
-/// or `pm025`.
-fn keys_match(expected: &str, actual: &str) -> bool {
-    actual.eq_ignore_ascii_case(expected)
-        || (normalized_bytes(expected).eq(normalized_bytes(actual))
-            && NumericRuns::new(expected).eq(NumericRuns::new(actual)))
-}
-
-fn normalized_bytes(key: &str) -> impl Iterator<Item = u8> + '_ {
-    key.bytes()
-        .filter(u8::is_ascii_alphanumeric)
-        .map(|byte| byte.to_ascii_lowercase())
-}
-
-/// Yields consecutive ASCII digit runs from a key slice with zero allocation.
-struct NumericRuns<'a> {
-    rest: &'a str,
-}
-
-impl<'a> NumericRuns<'a> {
-    fn new(key: &'a str) -> Self {
-        Self { rest: key }
-    }
-}
-
-impl<'a> Iterator for NumericRuns<'a> {
-    type Item = &'a str;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        let bytes = self.rest.as_bytes();
-        let start = bytes.iter().position(u8::is_ascii_digit)?;
-        let after_start = &bytes[start..];
-        let len = after_start
-            .iter()
-            .position(|byte| !byte.is_ascii_digit())
-            .unwrap_or(after_start.len());
-        let run = &self.rest[start..start + len];
-        self.rest = &self.rest[start + len..];
-        Some(run)
-    }
 }

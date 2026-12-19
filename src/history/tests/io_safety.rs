@@ -2,6 +2,8 @@
 //! refusal (`O_NOFOLLOW`), non-regular file rejection (FIFOs, `/dev/zero`,
 //! directories), and unreadable parent propagation.
 
+use std::{fs, io};
+
 use super::super::*;
 use super::reading;
 
@@ -24,6 +26,29 @@ fn append_creates_0600_file_and_preserves_mode_across_trim() {
         fs::symlink_metadata(&path).unwrap().permissions().mode() & 0o777,
         0o600
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn append_falls_back_to_write_only_open_for_0200_history_file() {
+    use std::os::unix::fs::PermissionsExt;
+
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("write-only.jsonl");
+    append(&path, &reading(10, 40.0)).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o200)).unwrap();
+
+    let append_result = append(&path, &reading(20, 45.0));
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+
+    append_result.expect("write-only file should still accept appends");
+    let readings = load(&path).unwrap();
+    assert_eq!(readings.len(), 2);
+    assert_eq!(readings[1].at_unix_secs, 20);
 }
 
 #[cfg(unix)]
@@ -120,7 +145,12 @@ fn assert_invalid_write(path: &Path) {
 
 #[cfg(unix)]
 fn assert_invalid_read(path: &Path) {
-    for result in [load(path), load_recent(path, 5)] {
+    let results = [
+        load(path).map(|_| ()),
+        load_recent(path, 5).map(|_| ()),
+        load_latest_non_empty(path).map(|_| ()),
+    ];
+    for result in results {
         let err = result.expect_err("reading symlink or non-regular file must be refused");
         assert!(
             matches!(

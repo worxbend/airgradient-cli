@@ -28,6 +28,7 @@ use std::{
     time::{Duration, SystemTime},
 };
 
+pub use super::SPLASH_TOTAL_FRAMES;
 pub use alerts::{AirAlert, AlertKind};
 pub use leader::{LEADER_BINDINGS, LeaderAction, LeaderBinding, LeaderSection};
 pub use palette::{PaletteMessage, PaletteMessageKind};
@@ -38,6 +39,7 @@ use crate::{
     history::{self, Reading},
     refresh_interval::RefreshInterval,
     sensors::{MetricId, Metrics, SensorSnapshot, metrics, series, series_for},
+    terminal_text::sanitize_terminal_text,
     tui::theme::{self, Theme},
 };
 
@@ -93,6 +95,22 @@ impl ConfigField {
 pub enum PaletteOutcome {
     Continue,
     Quit,
+}
+
+/// Unified acquisition lifecycle state derived from [`TuiApp`] so the status
+/// bar, AQI summary, wide footer, and error banner never disagree on what the
+/// poller is doing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AcquisitionState {
+    Unconfigured,
+    WaitingForFirstFetch,
+    FetchingInitial,
+    RetryingInitial,
+    FailedNoData,
+    Loaded,
+    Refreshing,
+    RetryingStale,
+    FailedStale,
 }
 
 #[derive(Debug, Clone)]
@@ -269,6 +287,28 @@ impl TuiApp {
         self.is_fetching = self.configured_url.is_some();
     }
 
+    /// Current fetch/acquisition lifecycle state shared across TUI surfaces.
+    pub fn acquisition_state(&self) -> AcquisitionState {
+        if self.configured_url.is_none() {
+            return AcquisitionState::Unconfigured;
+        }
+
+        match (
+            self.is_fetching,
+            self.current_error.is_some(),
+            self.current_snapshot.is_some(),
+        ) {
+            (true, true, false) => AcquisitionState::RetryingInitial,
+            (true, true, true) => AcquisitionState::RetryingStale,
+            (true, false, false) => AcquisitionState::FetchingInitial,
+            (true, false, true) => AcquisitionState::Refreshing,
+            (false, true, false) => AcquisitionState::FailedNoData,
+            (false, true, true) => AcquisitionState::FailedStale,
+            (false, false, false) => AcquisitionState::WaitingForFirstFetch,
+            (false, false, true) => AcquisitionState::Loaded,
+        }
+    }
+
     pub fn finish_fetch_success(
         &mut self,
         snapshot: SensorSnapshot,
@@ -289,7 +329,7 @@ impl TuiApp {
     pub fn finish_fetch_failure(&mut self, error: impl fmt::Display, fetch_duration: Duration) {
         self.is_fetching = false;
         self.last_fetch_duration = Some(fetch_duration);
-        self.current_error = Some(error.to_string());
+        self.current_error = Some(sanitize_terminal_text(&error.to_string()).into_owned());
     }
 
     pub fn increase_refresh_interval(&mut self) {
@@ -331,7 +371,9 @@ impl TuiApp {
     /// module: a history file that cannot be written must not disturb the
     /// reading the user can already see on screen.
     fn remember_successful_snapshot(&mut self, reading: Reading) {
-        if let Some(path) = &self.history_path {
+        if reading.snapshot.has_any_reading()
+            && let Some(path) = &self.history_path
+        {
             let _ = history::append(path, &reading);
         }
 
@@ -379,19 +421,4 @@ impl TuiApp {
             None => metrics(&SensorSnapshot::default(), None),
         }
     }
-}
-
-/// Formats an error together with its full `source()` chain for surfaces (TUI
-/// panels and Waybar tooltips) that do not have a CLI `-v` flag to reveal
-/// underlying causes.
-pub(crate) fn format_error_chain(error: &dyn std::error::Error) -> String {
-    use std::fmt::Write;
-
-    let mut message = error.to_string();
-    let mut current = error.source();
-    while let Some(source) = current {
-        let _ = write!(message, ": {source}");
-        current = source.source();
-    }
-    message
 }

@@ -18,6 +18,7 @@ mod input_routing;
 mod lifecycle;
 mod loop_flow;
 mod schedule;
+mod signals_and_redraw;
 mod splash_and_clock;
 mod terminal;
 mod terminal_fakes;
@@ -41,24 +42,23 @@ use serde_json::{Value, json};
 use crate::tui::{app::TuiApp, theme};
 
 use super::{
-    AdapterRunOptions, RuntimeError,
+    AdapterRunOptions, RuntimeError, apply_startup_diagnostic,
     effective_config::runtime_refresh_schedule_interval,
     event::{InputMode, RuntimeEvent},
-    event_loop::{
-        ANIMATION_FRAME_INTERVAL, FETCH_RESULT_POLL_INTERVAL, LoopConfig, SPLASH_FRAME_INTERVAL,
-        run_loop, run_splash,
-    },
+    event_loop::{ANIMATION_FRAME_INTERVAL, FETCH_RESULT_POLL_INTERVAL, LoopConfig, run_loop},
     fetch::{
-        BackgroundMeasureFetcher, FetchCompletion, FetchGeneration, FetchScheduler,
+        ApplyOutcome, BackgroundMeasureFetcher, FetchCompletion, FetchGeneration, FetchScheduler,
         MeasureFetchWorker, observe_fetch_handle,
     },
     history_writer::HistoryWriter,
     is_interactive_terminal, load_startup_state, run_with_adapters,
     run_with_adapters_with_refresh_interval,
     schedule::RuntimeClock,
+    signals::{ShutdownSignal, ShutdownTrigger},
+    splash::{SPLASH_FRAME_INTERVAL, run_splash},
     terminal::{
         TerminalCleanupStep, TerminalRuntime, TerminalState, run_cleanup_steps,
-        terminal_cleanup_steps,
+        sync_terminal_state_to, take_terminal_state_from, terminal_cleanup_steps,
     },
 };
 
@@ -113,6 +113,7 @@ where
     terminal.enter()?;
 
     let mut clock = FakeClock::new(clock);
+    let mut shutdown = ShutdownSignal::never();
     let refresh_schedule_interval = app.refresh_interval.as_duration();
     let result = run_loop(
         terminal,
@@ -123,6 +124,7 @@ where
             initial_refresh_schedule_interval: refresh_schedule_interval,
             priming_event: None,
             history_writer: None,
+            shutdown: &mut shutdown,
         },
     )
     .await;

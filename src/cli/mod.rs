@@ -140,6 +140,9 @@ pub enum CliError {
     #[error("failed to serialize output")]
     Output(#[from] serde_json::Error),
 
+    #[error("failed to write output to stdout")]
+    Stdout(#[source] io::Error),
+
     #[error(
         "No AirGradient device URL is configured. Run `airgradient-cli config set-url <URL>` or pass `--url <URL>`."
     )]
@@ -242,6 +245,43 @@ pub fn no_color_env() -> bool {
 pub fn print_error(error: &dyn Error, verbose: u8) {
     let mut stderr = io::stderr().lock();
     let _ = write_error(&mut stderr, error, verbose);
+}
+
+/// Writes `content` to stdout, treating `BrokenPipe` (e.g. a downstream `head`
+/// closing the pipe early) as a clean exit instead of panicking.
+pub(super) fn write_stdout(content: &str) -> Result<(), CliError> {
+    let mut stdout = io::stdout().lock();
+    write_stdout_to(&mut stdout, content)
+}
+
+/// Writes `content` followed by a newline to stdout, with the same `BrokenPipe`
+/// handling as [`write_stdout`].
+pub(super) fn write_stdout_line(content: &str) -> Result<(), CliError> {
+    let mut stdout = io::stdout().lock();
+    write_stdout_line_to(&mut stdout, content)
+}
+
+pub(super) fn write_stdout_to(writer: &mut impl Write, content: &str) -> Result<(), CliError> {
+    match writer
+        .write_all(content.as_bytes())
+        .and_then(|()| writer.flush())
+    {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        Err(error) => Err(CliError::Stdout(error)),
+    }
+}
+
+pub(super) fn write_stdout_line_to(writer: &mut impl Write, content: &str) -> Result<(), CliError> {
+    match writer
+        .write_all(content.as_bytes())
+        .and_then(|()| writer.write_all(b"\n"))
+        .and_then(|()| writer.flush())
+    {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        Err(error) => Err(CliError::Stdout(error)),
+    }
 }
 
 pub(super) fn write_error(

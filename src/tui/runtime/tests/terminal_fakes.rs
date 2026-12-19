@@ -15,14 +15,17 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::tui::{
-    app::TuiApp,
-    runtime::{
-        RuntimeError,
-        event::{InputMode, RuntimeEvent},
-        terminal::{TerminalRuntime, blocking_terminal_call},
+use crate::{
+    device_url::DeviceUrl,
+    tui::{
+        app::TuiApp,
+        runtime::{
+            RuntimeError,
+            event::{InputMode, RuntimeEvent},
+            terminal::{TerminalRuntime, blocking_terminal_call},
+        },
+        ui::HitTarget,
     },
-    ui::HitTarget,
 };
 
 use super::test_clock_start;
@@ -50,6 +53,7 @@ pub(super) struct HarnessTerminal {
     pub(super) calls: Vec<RuntimeCall>,
     pub(super) read_modes: Vec<InputMode>,
     pub(super) drawn_errors: Vec<Option<String>>,
+    pub(super) drawn_states: Vec<(Option<DeviceUrl>, bool)>,
     pub(super) cleanup_called: bool,
     /// What `hit_test` should report, standing in for the geometry a real
     /// render would have recorded.
@@ -71,6 +75,7 @@ impl HarnessTerminal {
             calls: Vec::new(),
             read_modes: Vec::new(),
             drawn_errors: Vec::new(),
+            drawn_states: Vec::new(),
             cleanup_called: false,
             hit: None,
         }
@@ -134,6 +139,8 @@ impl TerminalRuntime for HarnessTerminal {
     fn draw(&mut self, app: &TuiApp) -> Result<(), RuntimeError> {
         self.calls.push(RuntimeCall::Draw);
         self.drawn_errors.push(app.current_error.clone());
+        self.drawn_states
+            .push((app.configured_url.clone(), app.is_fetching));
         if let Some(error) = self.draw_error.take() {
             return Err(error.into());
         }

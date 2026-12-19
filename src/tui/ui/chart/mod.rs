@@ -25,7 +25,7 @@ use ratatui::{
 
 use self::series::{PlotBounds, plot_points, split_into_bands};
 use crate::{
-    sensors::{MISSING_VALUE, Metric, MetricId},
+    sensors::{Metric, MetricId},
     tui::{
         app::TuiApp,
         theme::{Theme, VisualState},
@@ -62,6 +62,7 @@ pub(super) fn render_history(
 ) {
     let theme = app.theme;
     let area = screen_inset(area);
+    let metric_id = app.history_metric_id();
     let metric = app.history_metric();
 
     let outer = panel(theme, "History", VisualState::Focused).padding(Padding::horizontal(1));
@@ -87,7 +88,7 @@ pub(super) fn render_history(
     // On a narrow terminal the plot is worth more than the list: the title bar
     // already names the metric, and j/k still change it.
     if content.width < METRIC_LIST_WIDTH * 2 {
-        render_plot(frame, content, app, &metric, now);
+        render_plot(frame, content, app, metric_id, &metric, now);
         return;
     }
 
@@ -101,7 +102,7 @@ pub(super) fn render_history(
         .areas(content);
 
     render_metric_list(frame, list_area, app, hits);
-    render_plot(frame, plot_area, app, &metric, now);
+    render_plot(frame, plot_area, app, metric_id, &metric, now);
 }
 
 /// The metric picker: status-coloured live values and, when height allows,
@@ -133,10 +134,7 @@ fn render_metric_list(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, hits: &mu
             Span::styled(if index == selected { "> " } else { "  " }, row_style),
             Span::styled(format!("{:<METRIC_LABEL_WIDTH$}", metric.label), row_style),
             Span::styled(
-                format!(
-                    "{:>METRIC_VALUE_WIDTH$}",
-                    metric.formatted_value.as_deref().unwrap_or(MISSING_VALUE)
-                ),
+                format!("{:>METRIC_VALUE_WIDTH$}", metric.display_value()),
                 if index == selected {
                     row_style
                 } else {
@@ -161,7 +159,14 @@ fn render_metric_list(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, hits: &mu
     hits.push_window(window, row_height, HitTarget::HistoryRow);
 }
 
-fn render_plot(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, metric: &Metric, now: SystemTime) {
+fn render_plot(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    app: &TuiApp,
+    metric_id: MetricId,
+    metric: &Metric,
+    now: SystemTime,
+) {
     let theme = app.theme;
     let block = panel(theme, &plot_title(metric), VisualState::Normal)
         .padding(Padding::horizontal(1))
@@ -169,7 +174,7 @@ fn render_plot(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, metric: &Metric,
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
-    let points = plot_points(app, metric, now);
+    let points = plot_points(app, metric_id, now);
     let [summary, graph] = Layout::vertical([
         Constraint::Length(if inner.height >= 7 { 3 } else { 0 }),
         Constraint::Min(1),

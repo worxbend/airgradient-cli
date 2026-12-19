@@ -9,10 +9,11 @@ use crate::{
     config::{self, Config},
     device_url::{DeviceUrl, redact_userinfo},
     refresh_interval::RefreshInterval,
+    terminal_text::{format_error_chain, sanitize_terminal_text},
     tui::theme,
 };
 
-use super::{ConfigField, TuiApp, View, format_error_chain, palette::delete_word_before};
+use super::{ConfigField, TuiApp, View, palette::delete_word_before};
 
 impl TuiApp {
     /// Loads the draft from disk and opens the editor.
@@ -34,7 +35,14 @@ impl TuiApp {
                 Ok((version, display)) => (
                     Some(version),
                     display.config,
-                    (!display.warnings.is_empty()).then(|| display.warnings.join("; ")),
+                    (!display.warnings.is_empty()).then(|| {
+                        display
+                            .warnings
+                            .iter()
+                            .map(|warning| sanitize_terminal_text(warning))
+                            .collect::<Vec<_>>()
+                            .join("; ")
+                    }),
                 ),
                 Err(error) => (
                     // Capture the broken file's version so if another program
@@ -134,6 +142,9 @@ impl TuiApp {
     }
 
     pub fn config_editor_push_char(&mut self, c: char) {
+        if c.is_control() {
+            return;
+        }
         if let Some(buffer) = self.config_editor_editing.as_mut() {
             buffer.push(c);
         }
@@ -186,7 +197,7 @@ impl TuiApp {
                     self.config_draft
                         .server_url
                         .as_deref()
-                        .map(redact_userinfo)
+                        .map(|url| sanitize_terminal_text(&redact_userinfo(url)).into_owned())
                         .unwrap_or_default(),
                 );
             }
