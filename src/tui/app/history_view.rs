@@ -5,7 +5,7 @@
 //! that is, and the motions that change it.
 
 use super::ListCursor;
-use crate::sensors::{Metric, Metrics};
+use crate::sensors::{Metric, MetricId, Metrics, SensorSnapshot, metric_for};
 
 use super::{TuiApp, View};
 
@@ -18,26 +18,29 @@ impl TuiApp {
         self.view = View::Dashboard;
     }
 
-    /// The metric currently plotted, with its live reading.
+    /// The typed identifier of the metric currently plotted.
     ///
     /// The cursor is clamped rather than trusted: it does not own the list and
     /// is read on every frame, so clamping on the way out is what makes "in
     /// range" a property of the cursor rather than a rule each caller has to
     /// remember.
-    pub fn history_metric(&self) -> Metric {
-        let metrics = self.metrics();
-        let index = self.history_cursor.index(metrics.len());
+    pub fn history_metric_id(&self) -> MetricId {
+        let index = self.history_cursor.index(Metrics::LEN);
+        MetricId::from_index(index).unwrap_or(MetricId::Aqi)
+    }
 
-        metrics
-            .iter()
-            .nth(index)
-            .cloned()
-            .unwrap_or_else(|| metrics.aqi().clone())
+    /// The metric currently plotted, with its live reading.
+    pub fn history_metric(&self) -> Metric {
+        let id = self.history_metric_id();
+        match &self.current_snapshot {
+            Some(snapshot) => metric_for(snapshot, self.trend_baseline(), id),
+            None => metric_for(&SensorSnapshot::default(), None, id),
+        }
     }
 
     /// The plotted metric's recorded values, oldest first.
     pub fn history_series(&self) -> Vec<Option<f64>> {
-        self.metric_history(self.history_metric().key)
+        self.metric_history_for(self.history_metric_id())
     }
 
     pub fn history_next_metric(&mut self) {

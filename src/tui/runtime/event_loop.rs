@@ -4,7 +4,7 @@
 //! terminal with a short timeout, applies any finished fetch, and redraws
 //! only when something actually changed.
 
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 use crate::{
     device_url::DeviceUrl,
@@ -29,7 +29,11 @@ use crate::{
 /// appear on screen.
 pub(super) const FETCH_RESULT_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
-const SPLASH_FRAME_INTERVAL: Duration = Duration::from_millis(50);
+/// Cadence for active UI animations (fetch spinner, alert pulse) while
+/// [`TuiApp::is_animating`] holds.
+pub(super) const ANIMATION_FRAME_INTERVAL: Duration = Duration::from_millis(100);
+
+pub(super) const SPLASH_FRAME_INTERVAL: Duration = Duration::from_millis(50);
 
 /// Startup options threaded into [`run_loop`].
 pub(super) struct LoopConfig<'a> {
@@ -39,20 +43,21 @@ pub(super) struct LoopConfig<'a> {
 }
 
 /// Shows the startup splash for a fixed number of frames using the app's
-/// already-resolved theme. Any real user keypress skips it immediately; that
-/// key is returned rather than discarded so the caller can feed it into the
-/// main loop as a priming event — pressing `q`/`Esc` during the splash both
-/// dismisses it and quits in the same keystroke, which is what keeps the
-/// single-keypress PTY shutdown tests passing unmodified.
+/// already-resolved theme. Any real user keypress skips it immediately: bound
+/// Normal-mode keys (such as `q`/`Esc`/`t`/`c`/`h`) are returned so the caller
+/// can feed them into the main loop as a priming event, while unbound keys
+/// (`DismissSplash`) skip cleanly with `Ok(None)`.
 ///
-/// Non-input events (`Ignored` such as focus/key-release/mouse-move, and
+/// Non-input events (`Ignored` such as focus/key-release/mouse events, and
 /// `Resize`) do not abort the splash; resizes trigger an immediate redraw.
-pub(super) async fn run_splash<T>(
+pub(super) async fn run_splash<T, C>(
     terminal: &mut T,
     app: &mut TuiApp,
+    clock: &mut C,
 ) -> Result<Option<RuntimeEvent>, RuntimeError>
 where
     T: TerminalRuntime,
+    C: RuntimeClock,
 {
     let mut priming_event = None;
 
@@ -60,9 +65,12 @@ where
         app.splash_frame = Some(frame);
         terminal.draw(app)?;
 
-        if let Some(event) = poll_splash_frame(terminal, app).await? {
-            priming_event = Some(event);
-            break;
+        match poll_splash_frame(terminal, app, clock).await? {
+            SplashPoll::Continue => {}
+            SplashPoll::Skip(event) => {
+                priming_event = event;
+                break;
+            }
         }
     }
 
@@ -70,29 +78,37 @@ where
     Ok(priming_event)
 }
 
-async fn poll_splash_frame<T>(
+enum SplashPoll {
+    Continue,
+    Skip(Option<RuntimeEvent>),
+}
+
+async fn poll_splash_frame<T, C>(
     terminal: &mut T,
     app: &TuiApp,
-) -> Result<Option<RuntimeEvent>, RuntimeError>
+    clock: &mut C,
+) -> Result<SplashPoll, RuntimeError>
 where
     T: TerminalRuntime,
+    C: RuntimeClock,
 {
-    let frame_deadline = Instant::now() + SPLASH_FRAME_INTERVAL;
+    let frame_deadline = clock.now() + SPLASH_FRAME_INTERVAL;
 
     loop {
-        let remaining = frame_deadline.saturating_duration_since(Instant::now());
+        let remaining = frame_deadline.saturating_duration_since(clock.now());
         if !terminal.poll_event(remaining).await? {
-            return Ok(None);
+            return Ok(SplashPoll::Continue);
         }
 
-        match terminal.read_event(InputMode::Normal).await? {
+        match terminal.read_event(InputMode::Splash).await? {
             RuntimeEvent::Ignored => {}
             RuntimeEvent::Resize => terminal.draw(app)?,
-            event => return Ok(Some(event)),
+            RuntimeEvent::DismissSplash => return Ok(SplashPoll::Skip(None)),
+            event => return Ok(SplashPoll::Skip(Some(event))),
         }
 
-        if Instant::now() >= frame_deadline {
-            return Ok(None);
+        if clock.now() >= frame_deadline {
+            return Ok(SplashPoll::Continue);
         }
     }
 }
@@ -148,6 +164,7 @@ struct LoopContext<'a, T, F, C> {
     clock: &'a mut C,
     fetch_scheduler: FetchScheduler,
     schedule: RefreshSchedule,
+    next_animation_at: Option<Instant>,
     history_writer: Option<&'a HistoryWriter>,
 }
 
@@ -177,6 +194,7 @@ where
                 interval: initial_refresh_schedule_interval,
                 next_at,
             },
+            next_animation_at: None,
             history_writer,
         }
     }
@@ -196,26 +214,32 @@ where
         let mut scheduled_url = self.app.configured_url.clone();
 
         loop {
+            let mut needs_redraw = false;
+
             if self
                 .fetch_scheduler
                 .apply_ready_results(self.app, self.fetcher, self.history_writer)
                 .await?
             {
-                self.draw()?;
+                needs_redraw = true;
             }
 
             // An alert is the one thing on screen that goes away on its own, so
             // it needs the loop to notice rather than waiting for the next
             // keypress or fetch to trigger a repaint.
-            if self.app.expire_due_alerts(SystemTime::now()) {
+            if self.app.expire_due_alerts(self.clock.system_now()) {
+                needs_redraw = true;
+            }
+
+            if self.advance_animation_if_due() {
+                needs_redraw = true;
+            }
+
+            if needs_redraw {
                 self.draw()?;
             }
 
-            let time_until_refresh = self
-                .schedule
-                .next_at
-                .saturating_duration_since(self.clock.now());
-            let poll_timeout = time_until_refresh.min(FETCH_RESULT_POLL_INTERVAL);
+            let poll_timeout = self.next_poll_timeout();
 
             // A splash-priming event (see `run_splash`) is consumed exactly
             // once, ahead of any real polling, so a keypress that skipped
@@ -225,14 +249,6 @@ where
             } else if self.terminal.poll_event(poll_timeout).await? {
                 Some(self.terminal.read_event(input_mode(self.app)).await?)
             } else {
-                // The poll timed out with nothing to report, which is the only
-                // moment the loop has spare: advance any running animation
-                // then, so a spinner turns without a keypress and an idle
-                // dashboard is still never repainted.
-                if self.app.is_animating() {
-                    self.app.advance_animation();
-                    self.draw()?;
-                }
                 None
             };
 
@@ -249,6 +265,41 @@ where
         }
 
         Ok(())
+    }
+
+    /// Advances the animation frame on a fixed [`ANIMATION_FRAME_INTERVAL`]
+    /// cadence while [`TuiApp::is_animating`] holds, independent of whether
+    /// `poll_event` timed out or returned ignored events (such as mouse moves).
+    /// When idle, disarms the deadline and performs zero redraws.
+    fn advance_animation_if_due(&mut self) -> bool {
+        if !self.app.is_animating() {
+            self.next_animation_at = None;
+            return false;
+        }
+
+        let now = self.clock.now();
+        match self.next_animation_at {
+            None => {
+                self.next_animation_at = Some(now + ANIMATION_FRAME_INTERVAL);
+                false
+            }
+            Some(deadline) if now >= deadline => {
+                self.app.advance_animation();
+                self.next_animation_at = Some(now + ANIMATION_FRAME_INTERVAL);
+                true
+            }
+            Some(_) => false,
+        }
+    }
+
+    fn next_poll_timeout(&mut self) -> Duration {
+        let now = self.clock.now();
+        let time_until_refresh = self.schedule.next_at.saturating_duration_since(now);
+        let mut timeout = time_until_refresh.min(FETCH_RESULT_POLL_INTERVAL);
+        if let Some(deadline) = self.next_animation_at {
+            timeout = timeout.min(deadline.saturating_duration_since(now));
+        }
+        timeout
     }
 
     /// Adopts refresh-interval and configured-URL mutations made by any event
@@ -270,6 +321,7 @@ where
 
         if self.app.configured_url != *scheduled_url {
             self.cancel_pending_fetch().await?;
+            self.app.clear_live_device_state();
             *scheduled_url = self.app.configured_url.clone();
             let now = self.clock.now();
             self.schedule.restart_from(now);
@@ -298,6 +350,7 @@ where
                 // An unbound key just closes the popup, which already happened
                 // when the sequence resolved — so only the repaint is left.
                 LeaderAction::Dismiss => {
+                    self.app.pending_g = false;
                     self.draw()?;
                     return Ok(false);
                 }
@@ -311,12 +364,14 @@ where
         // change does not leave a stale deadline that fires again immediately.
         match event {
             RuntimeEvent::Refresh => {
+                self.app.pending_g = false;
                 let now = self.clock.now();
                 self.start_refresh_if_configured().await?;
                 self.schedule.restart_from(now);
                 self.draw()?;
             }
             RuntimeEvent::IncreaseRefreshInterval | RuntimeEvent::DecreaseRefreshInterval => {
+                self.app.pending_g = false;
                 let now = self.clock.now();
                 if event == RuntimeEvent::IncreaseRefreshInterval {
                     self.app.increase_refresh_interval();
@@ -331,6 +386,7 @@ where
                 self.draw()?;
             }
             RuntimeEvent::MouseClick(column, row) => {
+                self.app.pending_g = false;
                 match self.terminal.hit_test(column, row) {
                     Some(target) if apply_hit(self.app, target) => self.draw()?,
                     // A click on empty space is not an error, just nothing.

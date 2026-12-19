@@ -272,6 +272,11 @@ fn metric_lines(rows: &Metrics) -> impl Iterator<Item = String> + '_ {
 }
 
 fn aqi_percentage(rows: &Metrics) -> Option<i64> {
-    let aqi = rows.aqi().value?;
-    Some(aqi.round() as i64)
+    let metric = rows.aqi();
+    let aqi = metric.value?;
+    if !(0.0..=metric.scale.max()).contains(&aqi) {
+        return None;
+    }
+    let normalized = if aqi == 0.0 { 0.0 } else { aqi };
+    Some(normalized.round() as i64)
 }

@@ -12,11 +12,11 @@ pub(super) use theme::render_theme_settings;
 use ratatui::{
     Frame,
     layout::{Constraint, Layout, Rect},
-    text::{Line, Span},
+    text::Line,
     widgets::Paragraph,
 };
 
-use crate::tui::{theme::Theme, ui::components::key_hint};
+use crate::tui::{theme::Theme, ui::components::key_hints};
 
 pub(super) fn settings_regions(inner: Rect) -> [Rect; 3] {
     // At very short sizes the list wins over explanatory copy.
@@ -37,19 +37,21 @@ pub(super) fn render_controls(
     nav: &str,
     enter: &str,
 ) {
-    let mut first = key_hint(theme, "j/k", nav);
-    first.push(Span::raw("   "));
-    first.extend(key_hint(theme, "Enter", enter));
-    let mut second = key_hint(theme, "gg/G", "ends");
-    second.push(Span::raw("   "));
-    second.extend(key_hint(theme, "Esc", "cancel"));
-    if area.width >= 64 {
-        first.push(Span::raw("   "));
-        first.extend(second);
-        second = Vec::new();
-    }
-    frame.render_widget(
-        Paragraph::new(vec![Line::from(first), Line::from(second)]).style(theme.surface_style()),
-        area,
-    );
+    let lines = if area.width >= 64 {
+        vec![Line::from(key_hints(
+            theme,
+            &[
+                ("j/k", nav),
+                ("Enter", enter),
+                ("gg/G", "ends"),
+                ("Esc", "cancel"),
+            ],
+        ))]
+    } else {
+        vec![
+            Line::from(key_hints(theme, &[("j/k", nav), ("Enter", enter)])),
+            Line::from(key_hints(theme, &[("gg/G", "ends"), ("Esc", "cancel")])),
+        ]
+    };
+    frame.render_widget(Paragraph::new(lines).style(theme.surface_style()), area);
 }

@@ -48,6 +48,12 @@ const MIN_TICK_WIDTH: u16 = 24;
 /// terminal with a narrow palette.
 const FILLED: &str = "█";
 const UNFILLED: &str = "░";
+const TICK: &str = "▲";
+
+/// TTY-safe ASCII counterparts for the `mono` theme (`!theme.nerd_icons`).
+const ASCII_FILLED: &str = "#";
+const ASCII_UNFILLED: &str = "-";
+const ASCII_TICK: &str = "^";
 
 /// Draws the gauge into `area`, using as much of it as it can.
 ///
@@ -85,6 +91,11 @@ fn render_bar(frame: &mut Frame<'_>, area: Rect, theme: Theme, metric: &Metric) 
     let width = area.width;
     let reading = metric.value.unwrap_or(0.0).clamp(0.0, metric.scale.max());
     let filled_cells = ((reading / metric.scale.max()) * f64::from(width)).round() as u16;
+    let (filled_glyph, unfilled_glyph) = if theme.nerd_icons {
+        (FILLED, UNFILLED)
+    } else {
+        (ASCII_FILLED, ASCII_UNFILLED)
+    };
 
     let cells: Vec<Span> = (0..width)
         .map(|cell| {
@@ -95,7 +106,7 @@ fn render_bar(frame: &mut Frame<'_>, area: Rect, theme: Theme, metric: &Metric) 
             let filled = cell < filled_cells;
 
             Span::styled(
-                if filled { FILLED } else { UNFILLED },
+                if filled { filled_glyph } else { unfilled_glyph },
                 if filled {
                     Style::default().fg(theme.status_color(band))
                 } else {
@@ -113,10 +124,11 @@ fn render_bar(frame: &mut Frame<'_>, area: Rect, theme: Theme, metric: &Metric) 
 
 /// A tick under each band boundary, plus one at each end of the scale.
 fn render_ticks(frame: &mut Frame<'_>, area: Rect, theme: Theme, metric: &Metric) {
-    let mut row = vec![" ".to_string(); usize::from(area.width)];
+    let tick = if theme.nerd_icons { TICK } else { ASCII_TICK };
+    let mut row = vec![" "; usize::from(area.width)];
 
     for (column, _) in tick_positions(metric, area.width) {
-        row[usize::from(column)] = "▲".to_string();
+        row[usize::from(column)] = tick;
     }
 
     frame.render_widget(
@@ -311,6 +323,43 @@ mod tests {
         assert_eq!(format_scale_value(54.0), "54");
         assert_eq!(format_scale_value(2000.0), "2k");
         assert_eq!(format_scale_value(1500.0), "1.5k");
+    }
+
+    #[test]
+    fn mono_band_gauge_uses_ascii_symbols_without_block_elements() {
+        let metric = co2_metric(1200.0);
+        let mono = Theme::by_id("mono");
+        let mut terminal = Terminal::new(TestBackend::new(40, FULL_HEIGHT)).expect("test terminal");
+        terminal
+            .draw(|frame| render_band_gauge(frame, frame.area(), mono, &metric))
+            .expect("mono gauge should render");
+
+        let buffer = terminal.backend().buffer();
+        let bar_row: String = (0..40).map(|x| buffer[(x, 0)].symbol()).collect();
+        let tick_row: String = (0..40).map(|x| buffer[(x, 1)].symbol()).collect();
+        let scale_row: String = (0..40).map(|x| buffer[(x, 2)].symbol()).collect();
+
+        assert!(
+            bar_row.contains('#') && bar_row.contains('-'),
+            "{bar_row:?}"
+        );
+        assert!(tick_row.contains('^'), "{tick_row:?}");
+        assert!(scale_row.contains("2k"), "{scale_row:?}");
+
+        for cell in &buffer.content {
+            assert!(
+                cell.symbol().is_ascii(),
+                "mono gauge emitted non-ASCII glyph {:?}",
+                cell.symbol()
+            );
+            assert!(
+                cell.symbol()
+                    .chars()
+                    .all(|ch| !('\u{2580}'..='\u{259f}').contains(&ch)),
+                "mono gauge emitted Block Element {:?}",
+                cell.symbol()
+            );
+        }
     }
 
     #[test]

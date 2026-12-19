@@ -15,6 +15,8 @@ use ratatui::{
     text::Span,
 };
 
+use crate::tui::theme::blend;
+
 /// How far the ramp shifts between neighbouring characters. Tuned so a short
 /// word shows most of the ramp at once rather than one flat colour.
 const PHASE_PER_CHARACTER: f64 = 0.55;
@@ -22,17 +24,11 @@ const PHASE_PER_CHARACTER: f64 = 0.55;
 /// How far the ramp travels per animation frame.
 const PHASE_PER_FRAME: f64 = 0.30;
 
-/// Colours `text` along a ramp from `from` to `to`, travelling with `frame`.
+/// Colours `text` in bold along a ramp from `from` to `to`, travelling with `frame`.
 ///
 /// Pass a constant `frame` for a still gradient; the ramp still varies across
 /// the characters, so the word is coloured either way.
-pub(super) fn gradient_spans(
-    text: &str,
-    from: Color,
-    to: Color,
-    frame: u64,
-    bold: bool,
-) -> Vec<Span<'static>> {
+pub(super) fn gradient_spans(text: &str, from: Color, to: Color, frame: u64) -> Vec<Span<'static>> {
     let phase = frame as f64 * PHASE_PER_FRAME;
 
     text.chars()
@@ -41,33 +37,29 @@ pub(super) fn gradient_spans(
             let offset = phase + index as f64 * PHASE_PER_CHARACTER;
             // `sin` maps to -1..1; this puts it in 0..1 so it can be a blend.
             let mix = (0.5 + 0.5 * offset.sin()).clamp(0.0, 1.0) as f32;
-            let mut style = Style::default().fg(blend(from, to, mix));
-            if bold {
-                style = style.add_modifier(Modifier::BOLD);
-            }
+            let style = Style::default()
+                .fg(blend(from, to, mix))
+                .add_modifier(Modifier::BOLD);
 
             Span::styled(character.to_string(), style)
         })
         .collect()
 }
 
-pub(super) use crate::tui::theme::blend;
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn one_span_per_character_carrying_the_character() {
-        let spans = gradient_spans(
-            "AQI",
-            Color::Rgb(0, 0, 0),
-            Color::Rgb(255, 255, 255),
-            0,
-            false,
-        );
+    fn one_bold_span_per_character_carrying_the_character() {
+        let spans = gradient_spans("AQI", Color::Rgb(0, 0, 0), Color::Rgb(255, 255, 255), 0);
 
         assert_eq!(spans.len(), 3);
+        assert!(
+            spans
+                .iter()
+                .all(|span| span.style.add_modifier.contains(Modifier::BOLD))
+        );
         assert_eq!(
             spans
                 .iter()
@@ -84,7 +76,6 @@ mod tests {
             Color::Rgb(0, 0, 0),
             Color::Rgb(255, 255, 255),
             0,
-            false,
         );
         let colours: Vec<_> = spans.iter().map(|span| span.style.fg).collect();
 
@@ -101,14 +92,12 @@ mod tests {
             Color::Rgb(0, 0, 0),
             Color::Rgb(255, 255, 255),
             0,
-            false,
         );
         let later = gradient_spans(
             "AirGradient",
             Color::Rgb(0, 0, 0),
             Color::Rgb(255, 255, 255),
             4,
-            false,
         );
 
         assert_ne!(
@@ -120,20 +109,10 @@ mod tests {
     #[test]
     fn named_terminal_colours_are_left_alone() {
         // The TTY-safe theme must not flicker between palette slots.
-        let spans = gradient_spans("AQI", Color::White, Color::Cyan, 3, false);
+        let spans = gradient_spans("AQI", Color::White, Color::Cyan, 3);
 
         for span in spans {
             assert_eq!(span.style.fg, Some(Color::White));
         }
-    }
-
-    #[test]
-    fn blending_hits_both_ends_exactly() {
-        let black = Color::Rgb(0, 0, 0);
-        let white = Color::Rgb(255, 255, 255);
-
-        assert_eq!(blend(black, white, 0.0), black);
-        assert_eq!(blend(black, white, 1.0), white);
-        assert_eq!(blend(black, white, 0.5), Color::Rgb(128, 128, 128));
     }
 }

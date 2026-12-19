@@ -317,4 +317,66 @@ mod tests {
             0o640
         );
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn replacing_destination_symlink_uses_0600_and_leaves_target_untouched() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target.json");
+        let destination = dir.path().join("config.json");
+        fs::write(&target, b"target-data").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o644)).unwrap();
+        symlink(&target, &destination).unwrap();
+
+        write_atomically(&destination, b"replacement").unwrap();
+
+        let destination_meta = fs::symlink_metadata(&destination).unwrap();
+        assert!(destination_meta.file_type().is_file());
+        assert_eq!(destination_meta.permissions().mode() & 0o777, 0o600);
+        assert_eq!(fs::read_to_string(&destination).unwrap(), "replacement");
+
+        let target_meta = fs::symlink_metadata(&target).unwrap();
+        assert_eq!(target_meta.permissions().mode() & 0o777, 0o644);
+        assert_eq!(fs::read_to_string(&target).unwrap(), "target-data");
+    }
+
+    #[test]
+    fn exhausting_temp_file_retry_cap_returns_already_exists_and_preserves_destination() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        fs::write(&path, b"original").unwrap();
+
+        for seq in 0..MAX_CREATE_ATTEMPTS as u64 {
+            fs::write(temp_path_for(&path, seq), b"occupied").unwrap();
+        }
+
+        let counter = AtomicU64::new(0);
+        let error = write_atomically_with_counter(&path, b"new", &counter)
+            .expect_err("all candidate temp paths are occupied");
+
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert!(
+            error
+                .to_string()
+                .contains(&format!("{MAX_CREATE_ATTEMPTS} attempts")),
+            "{error}"
+        );
+        assert_eq!(counter.load(Ordering::Relaxed), MAX_CREATE_ATTEMPTS as u64);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "original");
+    }
+
+    #[test]
+    fn nonexistent_parent_directory_fails_immediately_with_not_found_after_one_attempt() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("missing-dir").join("config.json");
+        let counter = AtomicU64::new(0);
+
+        let error = write_atomically_with_counter(&path, b"new", &counter)
+            .expect_err("missing parent directory should fail fast");
+
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        assert_eq!(counter.load(Ordering::Relaxed), 1);
+    }
 }

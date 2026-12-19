@@ -15,7 +15,6 @@ use std::{
 
 use crate::{
     config,
-    device::{self, DeviceError},
     device_url::DeviceUrl,
     history,
     output::{
@@ -23,7 +22,6 @@ use crate::{
         waybar::{self, StaleContext, WaybarTemplate},
     },
     sensors,
-    terminal_text::sanitize_terminal_text,
 };
 
 use super::{
@@ -71,6 +69,7 @@ pub(super) async fn run_fetch(action: FetchAction) -> Result<(), CliError> {
             OneShotFormat::Waybar { template } => {
                 waybar_failure(
                     &failure.error,
+                    action.verbose,
                     failure.device_url.as_ref(),
                     template.as_ref(),
                 );
@@ -88,13 +87,13 @@ async fn fetch_reading(action: &FetchAction) -> Result<FetchedReading, FetchFail
         action.config_path.as_deref(),
     )
     .map_err(FetchFailure::without_url)?;
-    let client = match fetch_settings.client() {
+    let client = match fetch_settings.build_client() {
         Ok(client) => client,
         Err(error) => return Err(FetchFailure::with_url(error.into(), device_url)),
     };
 
     let started = Instant::now();
-    let payload = match device::fetch_current_measures_with_client(&client, &device_url).await {
+    let payload = match client.fetch_current_measures(&device_url).await {
         Ok(payload) => payload,
         Err(error) => return Err(FetchFailure::with_url(error.into(), device_url)),
     };
@@ -112,6 +111,9 @@ async fn fetch_reading(action: &FetchAction) -> Result<FetchedReading, FetchFail
 
 /// Resolves the device address to poll, short-circuiting `--url` without
 /// touching `config.json` or parsing the URL twice.
+///
+/// Uses [`config::read_server_url`] so unrelated TUI/desktop fields drifting in
+/// the shared config file do not break one-shot or Waybar fetches.
 pub(super) fn resolve_device_url(
     url_override: Option<&str>,
     config_override: Option<&Path>,
@@ -121,8 +123,16 @@ pub(super) fn resolve_device_url(
     }
 
     let path = config::resolve_config_path(config_override)?;
-    let config = config::read_config(&path)?;
-    config.device_url()?.ok_or(CliError::MissingServerUrl)
+    let raw_url = config::read_server_url(&path)?;
+    DeviceUrl::parse_optional(raw_url.as_deref())?.ok_or(CliError::MissingServerUrl)
+}
+
+pub(super) fn should_disable_text_color(
+    no_color_flag: bool,
+    stdout_is_tty: bool,
+    no_color_env: bool,
+) -> bool {
+    no_color_flag || !stdout_is_tty || no_color_env
 }
 
 fn render_fetched(format: &OneShotFormat, fetched: &FetchedReading) -> Result<(), CliError> {
@@ -141,7 +151,11 @@ fn render_fetched(format: &OneShotFormat, fetched: &FetchedReading) -> Result<()
             );
         }
         OneShotFormat::Text { no_color } => {
-            let no_color = *no_color || !io::stdout().is_terminal();
+            let no_color = should_disable_text_color(
+                *no_color,
+                io::stdout().is_terminal(),
+                env::no_color_env(),
+            );
             print!(
                 "{}",
                 crate::output::text::render(&fetched.snapshot, previous, metadata, no_color)
@@ -160,10 +174,11 @@ fn render_fetched(format: &OneShotFormat, fetched: &FetchedReading) -> Result<()
 
 fn waybar_failure(
     error: &CliError,
+    verbose: u8,
     device_url: Option<&DeviceUrl>,
     template: Option<&WaybarTemplate>,
 ) {
-    eprintln!("error: {}", sanitize_terminal_text(&error.to_string()));
+    super::print_error(error, verbose);
     let cached = shows_cached_reading(error).then(latest_reading).flatten();
     let json = render_waybar_failure(
         error,
@@ -211,15 +226,7 @@ pub(super) fn render_waybar_failure(
 /// config, invalid timeout override, HTTP client build failure) must render
 /// `offline` rather than disguising a misconfiguration behind stale history.
 pub(super) fn shows_cached_reading(error: &CliError) -> bool {
-    matches!(
-        error,
-        CliError::Device(
-            DeviceError::Request { .. }
-                | DeviceError::NonSuccessStatus { .. }
-                | DeviceError::ResponseTooLarge { .. }
-                | DeviceError::JsonParse { .. }
-        )
-    )
+    matches!(error, CliError::Device(err) if err.is_poll_failure())
 }
 
 /// Records a one-shot reading alongside the dashboard's history so polled runs

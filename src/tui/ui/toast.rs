@@ -9,7 +9,7 @@ use ratatui::{
     Frame,
     layout::Rect,
     text::Line,
-    widgets::{Clear, Padding, Paragraph, Wrap},
+    widgets::{Clear, Paragraph, Wrap},
 };
 
 use crate::{
@@ -78,9 +78,9 @@ fn render_notification(
         height,
     );
 
-    frame.render_widget(Clear, popup);
     hits.block(popup);
     if width < 8 || height < 4 {
+        frame.render_widget(Clear, popup);
         frame.render_widget(
             Paragraph::new(message.as_ref())
                 .style(theme.raised_style().patch(theme.state_style(state)))
@@ -90,11 +90,15 @@ fn render_notification(
         return;
     }
 
-    let block = components::panel(theme, "AIR QUALITY", state)
-        .style(theme.raised_style())
-        .padding(Padding::horizontal(1));
-    let inner = block.inner(popup);
-    frame.render_widget(block, popup);
+    let inner = components::dialog(
+        frame,
+        popup,
+        components::Dialog {
+            theme,
+            title: "AIR QUALITY",
+            state,
+        },
+    );
     frame.render_widget(
         Paragraph::new(Line::from(components::badge(
             theme,

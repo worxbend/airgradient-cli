@@ -15,6 +15,19 @@ use crate::{
     tui::theme::{Theme, VisualState},
 };
 
+/// The frame every dashboard widget is drawn inside.
+///
+/// One definition so the whole screen agrees on a corner style — the top bar
+/// used rounded corners while the panels below it used square ones, which read
+/// as two different applications stacked on top of each other.
+pub(super) fn block(theme: Theme) -> Block<'static> {
+    Block::default()
+        .borders(Borders::ALL)
+        .border_set(symbols::border::ROUNDED)
+        .border_style(theme.border_style())
+        .style(theme.panel_style())
+}
+
 pub(super) fn panel(theme: Theme, title: &str, state: VisualState) -> Block<'static> {
     Block::default()
         .borders(Borders::ALL)
@@ -48,12 +61,26 @@ fn badge_with_color(theme: Theme, label: impl Into<String>, color: Color) -> Spa
     Span::styled(text, theme.badge_style(color))
 }
 
+const KEY_HINT_SEPARATOR: &str = "   ";
+
 /// Keep key and description adjacent in text dumps as well as styled terminals.
 pub(super) fn key_hint(theme: Theme, key: &str, label: &str) -> Vec<Span<'static>> {
     vec![
         Span::styled(key.to_owned(), theme.key_style()),
         Span::styled(format!(" {label}"), theme.muted_style()),
     ]
+}
+
+/// Joins multiple key hints with the shared spacing separator.
+pub(super) fn key_hints(theme: Theme, hints: &[(&str, &str)]) -> Vec<Span<'static>> {
+    let mut spans = Vec::with_capacity(hints.len().saturating_mul(3));
+    for (index, &(key, label)) in hints.iter().enumerate() {
+        if index > 0 {
+            spans.push(Span::raw(KEY_HINT_SEPARATOR));
+        }
+        spans.extend(key_hint(theme, key, label));
+    }
+    spans
 }
 
 pub(super) fn section(theme: Theme, label: &str, detail: &str) -> Line<'static> {
@@ -86,33 +113,60 @@ pub(super) fn meter(theme: Theme, ratio: f64, width: u16, state: VisualState) ->
     let spans = (0..width)
         .map(|column| {
             let remaining = (filled - f64::from(column)).clamp(0.0, 1.0);
-            let symbol = if !theme.nerd_icons {
-                if remaining >= 0.5 { "#" } else { "-" }
-            } else if remaining >= 1.0 {
-                "━"
-            } else if remaining > 0.0 {
-                [" ", "▏", "▎", "▍", "▌", "▋", "▊", "▉"][(remaining * 8.0) as usize]
-            } else {
-                "─"
-            };
+            let (symbol, is_filled) = meter_cell(theme.nerd_icons, remaining);
             Span::styled(
                 symbol,
-                Style::default().fg(if remaining > 0.0 {
-                    color
-                } else {
-                    theme.track()
-                }),
+                Style::default().fg(if is_filled { color } else { theme.track() }),
             )
         })
         .collect::<Vec<_>>();
     Line::from(spans)
 }
 
+fn meter_cell(nerd_icons: bool, remaining: f64) -> (&'static str, bool) {
+    if !nerd_icons {
+        return if remaining >= 0.5 {
+            ("#", true)
+        } else {
+            ("-", false)
+        };
+    }
+
+    if remaining >= 1.0 {
+        return ("━", true);
+    }
+
+    const PARTIAL: [&str; 7] = ["▏", "▎", "▍", "▌", "▋", "▊", "▉"];
+    let eighths = (remaining * 8.0) as usize;
+    if eighths > 0 {
+        (PARTIAL[(eighths - 1).min(PARTIAL.len() - 1)], true)
+    } else {
+        ("─", false)
+    }
+}
+
+/// Parameters for a raised overlay dialog frame.
+pub(super) struct Dialog<'a> {
+    pub(super) theme: Theme,
+    pub(super) title: &'a str,
+    pub(super) state: VisualState,
+}
+
+impl<'a> Dialog<'a> {
+    pub(super) fn focused(theme: Theme, title: &'a str) -> Self {
+        Self {
+            theme,
+            title,
+            state: VisualState::Focused,
+        }
+    }
+}
+
 /// Clear and repaint overlays: Clear alone introduces terminal-default holes.
-pub(super) fn dialog(frame: &mut Frame<'_>, area: Rect, theme: Theme, title: &str) -> Rect {
+pub(super) fn dialog(frame: &mut Frame<'_>, area: Rect, spec: Dialog<'_>) -> Rect {
     frame.render_widget(Clear, area);
-    let block = panel(theme, title, VisualState::Focused)
-        .style(theme.raised_style())
+    let block = panel(spec.theme, spec.title, spec.state)
+        .style(spec.theme.raised_style())
         .padding(Padding::horizontal(1));
     let inner = block.inner(area);
     frame.render_widget(block, area);
@@ -174,14 +228,7 @@ mod tests {
 
     #[test]
     fn status_badge_uses_theme_status_color_and_mono_brackets() {
-        for status in [
-            Status::Unknown,
-            Status::Good,
-            Status::Moderate,
-            Status::Elevated,
-            Status::Unhealthy,
-            Status::VeryUnhealthy,
-        ] {
+        for status in Status::ALL {
             let default = Theme::default_theme();
             let span = status_badge(default, status);
             assert_eq!(span.content, format!(" {} ", status.label()));
@@ -192,6 +239,57 @@ mod tests {
             assert_eq!(mono_span.content, format!("[{}]", status.label()));
             assert_eq!(mono_span.style.fg, Some(mono.status_color(status)));
         }
+    }
+
+    #[test]
+    fn meter_keeps_glyph_and_color_coupled_at_partial_boundaries() {
+        let mono = Theme::by_id("mono");
+        let active_mono = mono.state_color(VisualState::Active);
+        // width 10, ratio 0.14 -> filled = 1.4: cell 0 is full (1.0), cell 1 has
+        // remaining = 0.4 (< 0.5) so it must draw '-' in track colour, not active.
+        let mono_line = meter(mono, 0.14, 10, VisualState::Active);
+        assert_eq!(mono_line.spans[0].content, "#");
+        assert_eq!(mono_line.spans[0].style.fg, Some(active_mono));
+        assert_eq!(mono_line.spans[1].content, "-");
+        assert_eq!(mono_line.spans[1].style.fg, Some(mono.track()));
+
+        // width 10, ratio 0.15 -> filled = 1.5: cell 1 hits remaining = 0.5 -> filled '#'.
+        let mono_half = meter(mono, 0.15, 10, VisualState::Active);
+        assert_eq!(mono_half.spans[1].content, "#");
+        assert_eq!(mono_half.spans[1].style.fg, Some(active_mono));
+
+        let unicode = Theme::default_theme();
+        let active_unicode = unicode.state_color(VisualState::Active);
+        // width 10, ratio 0.105 -> filled = 1.05: cell 1 has remaining = 0.05 (< 1/8)
+        // so it must render the unfilled track glyph '─' in track colour, never a blank space.
+        let unicode_sub_eighth = meter(unicode, 0.105, 10, VisualState::Active);
+        assert_eq!(unicode_sub_eighth.spans[0].content, "━");
+        assert_eq!(unicode_sub_eighth.spans[0].style.fg, Some(active_unicode));
+        assert_eq!(unicode_sub_eighth.spans[1].content, "─");
+        assert_eq!(unicode_sub_eighth.spans[1].style.fg, Some(unicode.track()));
+
+        // width 10, ratio 0.115 -> filled = 1.15: cell 1 has remaining = 0.15 (>= 1/8) -> '▏'.
+        let unicode_eighth = meter(unicode, 0.115, 10, VisualState::Active);
+        assert_eq!(unicode_eighth.spans[1].content, "▏");
+        assert_eq!(unicode_eighth.spans[1].style.fg, Some(active_unicode));
+    }
+
+    #[test]
+    fn key_hints_joins_entries_with_shared_separator() {
+        let theme = Theme::default_theme();
+        assert!(key_hints(theme, &[]).is_empty());
+
+        let single: String = key_hints(theme, &[("r", "refresh")])
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect();
+        assert_eq!(single, "r refresh");
+
+        let joined: String = key_hints(theme, &[("Enter", "run"), ("Esc", "cancel")])
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect();
+        assert_eq!(joined, "Enter run   Esc cancel");
     }
 
     #[test]

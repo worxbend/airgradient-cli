@@ -11,7 +11,10 @@
 //! knows it is an `http`/`https` address with no credentials and no path — the
 //! rest of the program never re-checks and never has to.
 
-use std::fmt;
+use std::{fmt, str::FromStr};
+
+#[cfg(test)]
+mod tests;
 
 use thiserror::Error;
 use url::Url;
@@ -24,7 +27,7 @@ const CURRENT_MEASURES_PATH: &str = "measures/current";
 /// Construct with [`DeviceUrl::parse`]. The inner [`Url`] is private on
 /// purpose — a caller that could edit it could reintroduce the path, query, or
 /// credentials this type exists to have removed.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct DeviceUrl(Url);
 
 #[derive(Debug, Error)]
@@ -110,6 +113,22 @@ impl DeviceUrl {
         self.0.as_str()
     }
 
+    /// The validated URL scheme (`"http"` or `"https"`).
+    pub fn scheme(&self) -> &str {
+        self.0.scheme()
+    }
+
+    /// The validated host component, if present.
+    pub fn host_str(&self) -> Option<&str> {
+        self.0.host_str()
+    }
+
+    /// The explicit port, or the known default port (`80` for `http`, `443` for
+    /// `https`).
+    pub fn port_or_known_default(&self) -> Option<u16> {
+        self.0.port_or_known_default()
+    }
+
     /// Interprets a stored or overridden address, where blank means "unset".
     ///
     /// Both halves of that rule live here rather than at each call site: a
@@ -135,6 +154,28 @@ impl fmt::Display for DeviceUrl {
     }
 }
 
+impl AsRef<str> for DeviceUrl {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl FromStr for DeviceUrl {
+    type Err = DeviceUrlError;
+
+    fn from_str(input: &str) -> Result<Self, Self::Err> {
+        Self::parse(input)
+    }
+}
+
+impl TryFrom<&str> for DeviceUrl {
+    type Error = DeviceUrlError;
+
+    fn try_from(input: &str) -> Result<Self, Self::Error> {
+        Self::parse(input)
+    }
+}
+
 /// Masks a `user:password@` prefix so a rejected URL can be echoed back safely.
 ///
 /// `Url::parse` failed for this string (or rejected it before parsing), so we
@@ -154,9 +195,17 @@ pub(crate) fn redact_userinfo(input: &str) -> String {
 }
 
 /// Normalizes raw input into a candidate string for `Url::parse`, rejecting
-/// leading slashes/backslashes and single-slash scheme typos that WHATWG
-/// `Url::parse` would otherwise coerce into a hostname.
+/// embedded control characters, leading slashes/backslashes, and single-slash
+/// scheme typos that WHATWG `Url::parse` would otherwise strip or coerce into
+/// a hostname.
 fn prepare_parse_input(trimmed: &str) -> Result<String, url::ParseError> {
+    // WHATWG `Url::parse` (§4.3) silently strips ASCII `\t`, `\r`, and `\n`
+    // anywhere in the input, which would let inputs like `http://\t/host`
+    // bypass the empty-authority slash/backslash guards below.
+    if trimmed.chars().any(char::is_control) {
+        return Err(url::ParseError::InvalidDomainCharacter);
+    }
+
     if let Some((scheme, rest)) = trimmed.split_once(':')
         && is_valid_scheme(scheme)
     {
@@ -203,192 +252,4 @@ fn is_valid_scheme(scheme: &str) -> bool {
         .next()
         .is_some_and(|first| first.is_ascii_alphabetic())
         && bytes.all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.'))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn normalizes_bare_host_to_http_base_url() {
-        let url = DeviceUrl::parse("192.168.1.201").expect("URL should normalize");
-
-        assert_eq!(url.as_str(), "http://192.168.1.201/");
-    }
-
-    #[test]
-    fn normalizes_bare_host_with_port_to_http_base_url() {
-        let url = DeviceUrl::parse("localhost:9925").expect("URL should normalize");
-
-        assert_eq!(url.as_str(), "http://localhost:9925/");
-    }
-
-    #[test]
-    fn accepts_http_and_https_schemes() {
-        let http = DeviceUrl::parse("http://192.168.1.201").expect("URL should normalize");
-        let https = DeviceUrl::parse("https://airgradient.local").expect("URL should normalize");
-
-        assert_eq!(http.as_str(), "http://192.168.1.201/");
-        assert_eq!(https.as_str(), "https://airgradient.local/");
-    }
-
-    #[test]
-    fn rejects_unsupported_schemes() {
-        let err = DeviceUrl::parse("ftp://192.168.1.201").expect_err("URL should be rejected");
-
-        assert!(matches!(
-            err,
-            DeviceUrlError::UnsupportedScheme { scheme } if scheme == "ftp"
-        ));
-    }
-
-    #[test]
-    fn strips_path_query_and_fragment() {
-        let url = DeviceUrl::parse("http://192.168.1.201/foo/bar?debug=true#latest")
-            .expect("URL should normalize");
-
-        assert_eq!(url.as_str(), "http://192.168.1.201/");
-    }
-
-    #[test]
-    fn rejects_urls_that_embed_credentials() {
-        for input in [
-            "http://admin:hunter2@192.168.1.201",
-            "https://admin@airgradient.local",
-            "admin:hunter2@192.168.1.201",
-        ] {
-            let err = DeviceUrl::parse(input).expect_err("credentials should be rejected");
-
-            assert!(matches!(err, DeviceUrlError::CredentialsInUrl), "{input}");
-        }
-    }
-
-    #[test]
-    fn credential_rejection_message_does_not_leak_the_password() {
-        let err = DeviceUrl::parse("http://admin:hunter2@192.168.1.201")
-            .expect_err("credentials should be rejected");
-
-        assert!(!err.to_string().contains("hunter2"));
-    }
-
-    #[test]
-    fn invalid_url_error_masks_embedded_credentials() {
-        let err = DeviceUrl::parse("http://admin:hunter2@:::/measures")
-            .expect_err("URL should be rejected");
-
-        let message = err.to_string();
-        assert!(!message.contains("hunter2"), "{message}");
-        assert!(message.contains("***@"), "{message}");
-    }
-
-    #[test]
-    fn redact_userinfo_masks_single_slash_typos_and_slashes_in_passwords() {
-        assert_eq!(
-            redact_userinfo("http:/admin:hunter2@192.168.1.201"),
-            "http:/***@192.168.1.201"
-        );
-        assert_eq!(redact_userinfo("http://admin:p/ass@:::"), "http://***@:::");
-        assert_eq!(redact_userinfo("admin:hunter2@:::"), "***@:::");
-
-        for input in [
-            "http:/admin:hunter2@192.168.1.201",
-            "http://admin:p/ass@:::",
-        ] {
-            let err = DeviceUrl::parse(input).expect_err("malformed URL should be rejected");
-            let message = err.to_string();
-            assert!(!message.contains("hunter2"), "{message}");
-            assert!(!message.contains("p/ass"), "{message}");
-            assert!(message.contains("***@"), "{message}");
-        }
-    }
-
-    #[test]
-    fn redact_userinfo_stops_at_query_and_fragment_boundaries() {
-        assert_eq!(
-            redact_userinfo("http://:::/measures?email=user@example.com"),
-            "http://:::/measures?email=user@example.com"
-        );
-        assert_eq!(
-            redact_userinfo("http://:::/measures#section@1"),
-            "http://:::/measures#section@1"
-        );
-        assert_eq!(
-            redact_userinfo("http://admin:p/ass@:::/measures?email=user@example.com#section@1"),
-            "http://***@:::/measures?email=user@example.com#section@1"
-        );
-    }
-
-    #[test]
-    fn rejects_leading_slash_and_empty_authority_inputs() {
-        for input in [
-            "/measures/current",
-            "/etc/passwd",
-            "//192.168.1.201",
-            "\\host",
-            "\\\\host",
-            "http:///192.168.1.201",
-            "https:///192.168.1.201",
-            "http://\\192.168.1.201",
-            "http:/192.168.1.201",
-            "http:/admin:hunter2@192.168.1.201",
-        ] {
-            let err = DeviceUrl::parse(input).expect_err("empty-authority input must be rejected");
-            assert!(
-                matches!(err, DeviceUrlError::Invalid { .. }),
-                "{input}: got {err:?}"
-            );
-            assert!(!err.to_string().contains("hunter2"), "{input}: {err}");
-        }
-    }
-
-    #[test]
-    fn builds_exact_current_measures_endpoint() {
-        let base = DeviceUrl::parse("http://192.168.1.201/foo?ignored=true#fragment")
-            .expect("URL should normalize");
-
-        assert_eq!(
-            base.measures_endpoint().as_str(),
-            "http://192.168.1.201/measures/current"
-        );
-    }
-
-    #[test]
-    fn parsing_is_idempotent_so_a_stored_url_survives_a_round_trip() {
-        // The config file holds the normalized form; reading it back and
-        // re-parsing must not change it, or a `config show` would disagree
-        // with what was written.
-        let once = DeviceUrl::parse("192.168.1.201/whatever?x=1").expect("URL should normalize");
-        let twice = DeviceUrl::parse(once.as_str()).expect("normalized URL should re-parse");
-
-        assert_eq!(once, twice);
-    }
-
-    #[test]
-    fn blank_and_absent_addresses_both_read_as_unset() {
-        // Not an error: the user simply has no device configured yet, and each
-        // caller turns this into its own guidance.
-        for blank in [None, Some(""), Some("   "), Some("\t\n ")] {
-            assert_eq!(
-                DeviceUrl::parse_optional(blank).expect("blank is not an error"),
-                None,
-                "{blank:?} should read as unset"
-            );
-        }
-    }
-
-    #[test]
-    fn a_padded_address_is_accepted_rather_than_rejected() {
-        // A stored value with stray whitespace is a real address that happens
-        // to have been pasted with spaces, not a malformed one.
-        let padded = DeviceUrl::parse_optional(Some("  192.168.1.201  "))
-            .expect("padding should not make an address invalid")
-            .expect("a padded address is still an address");
-
-        assert_eq!(padded, DeviceUrl::parse("192.168.1.201").unwrap());
-    }
-
-    #[test]
-    fn a_genuinely_bad_address_is_still_an_error() {
-        assert!(DeviceUrl::parse_optional(Some("http://user:pass@host")).is_err());
-    }
 }

@@ -258,3 +258,100 @@ fn plain_icons_are_single_width_non_pua_non_emoji_bmp_characters() {
         );
     }
 }
+
+#[test]
+fn metric_id_from_key_from_index_and_metrics_slice_index_round_trip() {
+    let snapshot = SensorSnapshot {
+        aqi: Some(42.0),
+        co2: Some(612.0),
+        temperature_c: Some(21.5),
+        ..SensorSnapshot::default()
+    };
+    let built = metrics(&snapshot, None);
+
+    assert_eq!(built.as_slice().len(), Metrics::LEN);
+    for (index, id) in MetricId::ALL.into_iter().enumerate() {
+        assert_eq!(MetricId::from_index(index), Some(id));
+        assert_eq!(MetricId::from_key(id.key()), Some(id));
+        assert_eq!(&built[id], &built.as_slice()[index]);
+        assert_eq!(metric_for(&snapshot, None, id), built[id]);
+    }
+
+    assert_eq!(MetricId::from_index(Metrics::LEN), None);
+    assert_eq!(MetricId::from_key("unknown_metric"), None);
+
+    let via_into_iter: Vec<&str> = (&built).into_iter().map(|metric| metric.key).collect();
+    let via_slice: Vec<&str> = built.as_slice().iter().map(|metric| metric.key).collect();
+    assert_eq!(via_into_iter, via_slice);
+}
+
+#[test]
+fn series_for_and_presentation_enforce_domain_bounds_while_keeping_valid_high_values() {
+    let invalid = SensorSnapshot {
+        aqi: Some(-1.0),
+        co2: Some(-500.0),
+        pm25: Some(-10.0),
+        temperature_c: Some(-100.0),
+        humidity: Some(150.0),
+        ..SensorSnapshot::default()
+    };
+    let extreme_valid = SensorSnapshot {
+        co2: Some(3500.0),
+        temperature_c: Some(55.0),
+        ..SensorSnapshot::default()
+    };
+
+    let built_invalid = metrics(&invalid, None);
+    for id in [
+        MetricId::Aqi,
+        MetricId::Co2,
+        MetricId::Pm25,
+        MetricId::TemperatureC,
+        MetricId::Humidity,
+    ] {
+        assert_eq!(built_invalid[id].value, None);
+        assert_eq!(built_invalid[id].display_value(), MISSING_VALUE);
+        assert_eq!(built_invalid[id].status, Status::Unknown);
+    }
+
+    let built_valid = metrics(&extreme_valid, None);
+    assert_eq!(built_valid[MetricId::Co2].value, Some(3500.0));
+    assert_eq!(built_valid[MetricId::Co2].status, Status::VeryUnhealthy);
+    assert_eq!(built_valid[MetricId::TemperatureC].value, Some(55.0));
+    assert_eq!(built_valid[MetricId::TemperatureC].status, Status::Elevated);
+
+    assert_eq!(
+        series_for([&invalid, &extreme_valid], MetricId::Co2),
+        vec![None, Some(3500.0)]
+    );
+    assert_eq!(
+        series([&invalid, &extreme_valid], "temperature_c"),
+        vec![None, Some(55.0)]
+    );
+    assert_eq!(series([&invalid, &extreme_valid], "does_not_exist"), vec![]);
+}
+
+#[test]
+fn format_reading_guards_non_finite_and_normalizes_negative_zero() {
+    let snapshot = SensorSnapshot {
+        aqi: Some(-0.0),
+        temperature_c: Some(-0.04),
+        humidity: Some(-0.0),
+        ..SensorSnapshot::default()
+    };
+    let built = metrics(&snapshot, None);
+
+    assert_eq!(built[MetricId::Aqi].display_value(), "0");
+    assert_eq!(built[MetricId::TemperatureC].display_value(), "0.0");
+    assert_eq!(built[MetricId::Humidity].display_value(), "0.0");
+
+    let temp = &built[MetricId::TemperatureC];
+    for non_finite in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        assert_eq!(temp.format_reading(non_finite), MISSING_VALUE);
+    }
+    assert_eq!(temp.format_reading(-0.0), "0.0");
+    assert_eq!(temp.format_reading(-0.04), "0.0");
+    assert_eq!(temp.format_reading(-0.06), "-0.1");
+    assert_eq!(temp.format_reading(-40.0), "-40.0");
+    assert_eq!(built[MetricId::Aqi].format_reading(-0.4), "0");
+}

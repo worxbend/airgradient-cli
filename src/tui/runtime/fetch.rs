@@ -7,12 +7,11 @@
 
 use std::time::{Duration, Instant, SystemTime};
 
-use reqwest::Client;
 use serde_json::Value;
 use tokio::task::JoinHandle;
 
 use crate::{
-    device,
+    device::DeviceClient,
     device_url::DeviceUrl,
     history::Reading,
     sensors,
@@ -93,7 +92,20 @@ impl FetchScheduler {
 
         let mut applied_result = false;
 
-        while let Some(completion) = fetcher.recv_ready_fetch().await? {
+        loop {
+            let completion = match fetcher.recv_ready_fetch().await {
+                Ok(Some(completion)) => completion,
+                Ok(None) => break,
+                Err(error) => {
+                    // The worker has already observed/terminated the handle, so
+                    // drop local tracking before propagating the error.
+                    self.in_flight = None;
+                    self.follow_up_requested = false;
+                    app.is_fetching = false;
+                    return Err(error);
+                }
+            };
+
             let Some(active) = self.in_flight.as_ref() else {
                 continue;
             };
@@ -105,6 +117,7 @@ impl FetchScheduler {
             self.in_flight = None;
 
             if app.configured_url.as_ref() != Some(&expected_url) {
+                self.follow_up_requested = false;
                 app.is_fetching = false;
                 continue;
             }
@@ -185,12 +198,12 @@ pub(super) trait MeasureFetchWorker {
 }
 
 pub(super) struct BackgroundMeasureFetcher {
-    client: Client,
+    client: DeviceClient,
     active_handle: Option<JoinHandle<FetchCompletion>>,
 }
 
 impl BackgroundMeasureFetcher {
-    pub(super) fn new(client: Client) -> Self {
+    pub(super) fn new(client: DeviceClient) -> Self {
         Self {
             client,
             active_handle: None,
@@ -199,7 +212,7 @@ impl BackgroundMeasureFetcher {
 
     #[cfg(test)]
     pub(super) fn with_active_handle_for_test(
-        client: Client,
+        client: DeviceClient,
         handle: JoinHandle<FetchCompletion>,
     ) -> Self {
         Self {
@@ -227,7 +240,8 @@ impl MeasureFetchWorker for BackgroundMeasureFetcher {
 
         self.active_handle = Some(tokio::spawn(async move {
             let started = Instant::now();
-            let result = device::fetch_current_measures_with_client(&client, &base_url)
+            let result = client
+                .fetch_current_measures(&base_url)
                 .await
                 .map_err(|error| sanitize_terminal_text(&format_error_chain(&error)).into_owned());
             FetchCompletion {

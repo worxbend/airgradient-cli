@@ -447,3 +447,37 @@ fn opening_theme_picker_from_config_editor_starts_at_draft_theme() {
     app.close_theme_settings();
     assert_eq!(app.theme.id, theme::ALL[0].id);
 }
+
+#[test]
+fn config_editor_save_detects_concurrent_repair_after_initial_parse_error() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let (mut app, path) = app_with_config(temp_dir.path());
+    std::fs::write(&path, "{not valid json").unwrap();
+
+    app.open_config_editor();
+    assert!(app.config_editor_error.is_some());
+
+    // Another program fixes the config while the editor is open.
+    std::fs::write(
+        &path,
+        r#"{"server_url":"http://192.168.1.9/","refresh_interval_secs":60,"theme":"nord"}"#,
+    )
+    .unwrap();
+
+    app.config_editor_nav_last();
+    assert_eq!(app.config_editor_field(), ConfigField::SaveAndClose);
+    app.config_editor_confirm();
+
+    assert_eq!(app.view, View::ConfigEditor);
+    assert!(
+        app.config_editor_error
+            .as_deref()
+            .is_some_and(|msg| msg.contains("changed")),
+        "{:?}",
+        app.config_editor_error
+    );
+    assert_eq!(
+        config::read_config(&path).unwrap().server_url.as_deref(),
+        Some("http://192.168.1.9/")
+    );
+}

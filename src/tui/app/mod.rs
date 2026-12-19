@@ -37,7 +37,7 @@ use crate::{
     device_url::DeviceUrl,
     history::{self, Reading},
     refresh_interval::RefreshInterval,
-    sensors::{Metrics, SensorSnapshot, metrics, series},
+    sensors::{MetricId, Metrics, SensorSnapshot, metrics, series, series_for},
     tui::theme::{self, Theme},
 };
 
@@ -241,6 +241,30 @@ impl TuiApp {
         self.animation_frame = self.animation_frame.wrapping_add(1);
     }
 
+    /// Switches (or clears) the configured device URL.
+    ///
+    /// Changing monitors invalidates live state from the previous device so
+    /// stale readings, errors, trends, and alerts are never carried across
+    /// devices; re-applying the same URL is a no-op.
+    pub fn set_configured_url(&mut self, url: Option<DeviceUrl>) {
+        if self.configured_url == url {
+            return;
+        }
+        self.configured_url = url;
+        self.clear_live_device_state();
+    }
+
+    /// Drops live per-device state (snapshots, fetch metadata, error, and
+    /// queued alerts) while leaving session-level reading history intact.
+    pub(crate) fn clear_live_device_state(&mut self) {
+        self.current_snapshot = None;
+        self.previous_successful_snapshot = None;
+        self.last_fetch_duration = None;
+        self.last_success_at = None;
+        self.current_error = None;
+        self.air_alerts.clear();
+    }
+
     pub fn begin_fetch(&mut self) {
         self.is_fetching = self.configured_url.is_some();
     }
@@ -276,10 +300,19 @@ impl TuiApp {
         self.refresh_interval = self.refresh_interval.shorter();
     }
 
-    /// One metric's recent values, oldest first, for the trend sparkline.
+    /// One typed metric's recent values, oldest first, for charts and
+    /// sparklines.
     ///
     /// A reading the device did not report stays `None` so the graph can leave
     /// a gap rather than draw a drop to zero that never happened.
+    pub fn metric_history_for(&self, id: MetricId) -> Vec<Option<f64>> {
+        series_for(
+            self.reading_history.iter().map(|reading| &reading.snapshot),
+            id,
+        )
+    }
+
+    /// One metric's recent values by wire key, oldest first.
     pub fn metric_history(&self, key: &str) -> Vec<Option<f64>> {
         series(
             self.reading_history.iter().map(|reading| &reading.snapshot),

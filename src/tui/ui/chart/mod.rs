@@ -30,7 +30,7 @@ use crate::{
         app::TuiApp,
         theme::{Theme, VisualState},
         ui::{
-            components::{key_hint, panel, section, status_badge},
+            components::{key_hints, panel, section, status_badge},
             hit::{HitMap, HitTarget, ScrollWindow},
             screen_inset, widget_gap,
         },
@@ -77,14 +77,12 @@ pub(super) fn render_history(
         Paragraph::new(section(theme, "TELEMETRY", "Recorded readings")),
         heading,
     );
-    let mut keys = key_hint(theme, "j/k", "metric");
-    if controls.width >= 56 {
-        keys.push(Span::raw("   "));
-        keys.extend(key_hint(theme, "gg/G", "ends"));
-    }
-    keys.push(Span::raw("   "));
-    keys.extend(key_hint(theme, "h/Esc", "close"));
-    frame.render_widget(Paragraph::new(Line::from(keys)), controls);
+    let keys: &[(&str, &str)] = if controls.width >= 56 {
+        &[("j/k", "metric"), ("gg/G", "ends"), ("h/Esc", "close")]
+    } else {
+        &[("j/k", "metric"), ("h/Esc", "close")]
+    };
+    frame.render_widget(Paragraph::new(Line::from(key_hints(theme, keys))), controls);
 
     // On a narrow terminal the plot is worth more than the list: the title bar
     // already names the metric, and j/k still change it.
@@ -249,6 +247,7 @@ fn render_summary(
     let range = points
         .iter()
         .map(|point| point.1)
+        .filter(|value| value.is_finite())
         .fold(None, |range, value| {
             Some(match range {
                 None => (value, value),

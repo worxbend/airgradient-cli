@@ -252,3 +252,194 @@ async fn clicking_a_chart_metric_selects_it() {
 
     assert_eq!(app.history_metric().key, "pm1");
 }
+
+#[tokio::test]
+async fn mouse_click_clears_pending_g_prefix() {
+    let mut terminal = HarnessTerminal::with_events([
+        RuntimeEvent::ToggleThemeSettings,
+        RuntimeEvent::NavDown,
+        RuntimeEvent::NavDown,
+        RuntimeEvent::GPrefix,
+        // Click on empty space still represents user input and breaks `gg`.
+        RuntimeEvent::MouseClick(0, 0),
+        RuntimeEvent::GPrefix,
+        RuntimeEvent::Quit,
+    ]);
+    let mut fetcher = HarnessFetcher::new([]);
+    let mut app = app(None);
+
+    run_with_adapters(&mut terminal, &mut app, &mut fetcher)
+        .await
+        .expect("loop should finish cleanly");
+
+    assert_eq!(
+        app.theme_cursor(),
+        2,
+        "MouseClick must clear pending_g so the following g only re-arms it"
+    );
+}
+
+#[tokio::test]
+async fn direct_handled_events_clear_pending_g_prefix() {
+    for direct in [
+        RuntimeEvent::Refresh,
+        RuntimeEvent::IncreaseRefreshInterval,
+        RuntimeEvent::DecreaseRefreshInterval,
+    ] {
+        let mut terminal = HarnessTerminal::with_events([
+            RuntimeEvent::ToggleThemeSettings,
+            RuntimeEvent::NavDown,
+            RuntimeEvent::NavDown,
+            RuntimeEvent::GPrefix,
+            direct,
+            RuntimeEvent::GPrefix,
+            RuntimeEvent::Quit,
+        ]);
+        let mut fetcher = HarnessFetcher::new([]);
+        let mut app = app(None);
+
+        run_with_adapters(&mut terminal, &mut app, &mut fetcher)
+            .await
+            .expect("loop should finish cleanly");
+
+        assert_eq!(
+            app.theme_cursor(),
+            2,
+            "{direct:?} must clear pending_g before the next g arrives"
+        );
+    }
+
+    let mut leader_terminal = HarnessTerminal::with_events([
+        RuntimeEvent::GPrefix,
+        RuntimeEvent::LeaderKey('z'), // LeaderAction::Dismiss
+        RuntimeEvent::Quit,
+    ]);
+    let mut fetcher = HarnessFetcher::new([]);
+    let mut app = app(None);
+    app.leader_pending = true;
+
+    run_with_adapters(&mut leader_terminal, &mut app, &mut fetcher)
+        .await
+        .expect("loop should finish cleanly");
+
+    assert!(!app.pending_g, "LeaderAction::Dismiss must clear pending_g");
+}
+
+#[tokio::test]
+async fn mouse_clicks_ignore_mismatched_views_and_skip_no_op_redraws() {
+    // Clicking a stale ThemeRow while on the Dashboard must neither mutate the
+    // theme cursor nor trigger an extra redraw.
+    let mut mismatch_terminal =
+        HarnessTerminal::with_events([RuntimeEvent::MouseClick(4, 9), RuntimeEvent::Quit])
+            .with_hit(HitTarget::ThemeRow(5));
+    let mut fetcher = HarnessFetcher::new([]);
+    let mut mismatch_app = app(None);
+
+    run_with_adapters(&mut mismatch_terminal, &mut mismatch_app, &mut fetcher)
+        .await
+        .expect("loop should finish cleanly");
+
+    assert_eq!(mismatch_app.theme_cursor(), 0);
+    assert_eq!(mismatch_app.theme, theme::Theme::default_theme());
+    assert_eq!(
+        mismatch_terminal
+            .calls
+            .iter()
+            .filter(|call| **call == RuntimeCall::Draw)
+            .count(),
+        1,
+        "mismatched hit target must not trigger a redraw"
+    );
+
+    // Clicking the already-selected row in ThemeSettings is a no-op redraw.
+    let mut noop_terminal = HarnessTerminal::with_events([
+        RuntimeEvent::ToggleThemeSettings,
+        RuntimeEvent::MouseClick(4, 4),
+        RuntimeEvent::Quit,
+    ])
+    .with_hit(HitTarget::ThemeRow(0));
+    let mut noop_app = app(None);
+
+    run_with_adapters(&mut noop_terminal, &mut noop_app, &mut fetcher)
+        .await
+        .expect("loop should finish cleanly");
+
+    assert_eq!(
+        noop_terminal
+            .calls
+            .iter()
+            .filter(|call| **call == RuntimeCall::Draw)
+            .count(),
+        2,
+        "initial draw plus open-picker draw only; no-op click must not redraw"
+    );
+
+    // Clicking a ConfigRow while mid-edit in ConfigEditor is ignored and does
+    // not redraw.
+    let mut editing_terminal = HarnessTerminal::with_events([
+        RuntimeEvent::ToggleConfigEditor,
+        RuntimeEvent::Confirm, // begin editing ServerUrl (row 0)
+        RuntimeEvent::MouseClick(4, 7),
+        RuntimeEvent::Quit,
+    ])
+    .with_hit(HitTarget::ConfigRow(3));
+    let mut editing_app = app(None);
+
+    run_with_adapters(&mut editing_terminal, &mut editing_app, &mut fetcher)
+        .await
+        .expect("loop should finish cleanly");
+
+    assert_eq!(editing_app.config_field_cursor(), 0);
+    assert_eq!(
+        editing_terminal
+            .calls
+            .iter()
+            .filter(|call| **call == RuntimeCall::Draw)
+            .count(),
+        3,
+        "initial draw, open config editor, begin edit — click while editing must not redraw"
+    );
+}
+
+#[tokio::test]
+async fn idle_resize_redraws_without_mutating_state_or_clearing_pending_g() {
+    let mut idle_terminal =
+        HarnessTerminal::with_events([RuntimeEvent::Resize, RuntimeEvent::Quit]);
+    let mut fetcher = HarnessFetcher::new([]);
+    let mut idle_app = app(None);
+
+    run_with_adapters(&mut idle_terminal, &mut idle_app, &mut fetcher)
+        .await
+        .expect("idle resize loop should finish cleanly");
+
+    let idle_draws = idle_terminal
+        .calls
+        .iter()
+        .filter(|call| **call == RuntimeCall::Draw)
+        .count();
+    assert_eq!(idle_draws, 2, "initial draw plus resize redraw");
+    assert_eq!(idle_app.view, View::Dashboard);
+
+    // A resize between the two `g` presses of `gg` must redraw without
+    // cancelling the pending `g` prefix.
+    let mut prefix_terminal = HarnessTerminal::with_events([
+        RuntimeEvent::ToggleThemeSettings,
+        RuntimeEvent::NavDown,
+        RuntimeEvent::NavDown,
+        RuntimeEvent::GPrefix,
+        RuntimeEvent::Resize,
+        RuntimeEvent::GPrefix,
+        RuntimeEvent::Quit,
+    ]);
+    let mut prefix_app = app(None);
+
+    run_with_adapters(&mut prefix_terminal, &mut prefix_app, &mut fetcher)
+        .await
+        .expect("resize during gg should finish cleanly");
+
+    assert_eq!(
+        prefix_app.theme_cursor(),
+        0,
+        "Resize must not clear pending_g before the second g arrives"
+    );
+}

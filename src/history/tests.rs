@@ -94,6 +94,108 @@ fn oversized_lines_are_skipped_without_dropping_following_readings() {
 }
 
 #[test]
+fn oversized_lines_at_eof_without_newline_are_skipped_cleanly() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("history.jsonl");
+
+    append(&path, &reading(10, 40.0)).unwrap();
+    let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+    file.write_all(&vec![b'x'; MAX_HISTORY_LINE_BYTES + 128])
+        .unwrap();
+    drop(file);
+
+    let loaded = load(&path).unwrap();
+    assert_eq!(loaded.len(), 1);
+    assert_eq!(loaded[0].at_unix_secs, 10);
+
+    let oversized_eof = vec![b'x'; MAX_HISTORY_LINE_BYTES + 128];
+    let mut cursor = io::Cursor::new(oversized_eof);
+    let mut buf = Vec::new();
+    assert!(matches!(
+        read_bounded_line(&mut cursor, &mut buf).unwrap(),
+        LineRead::TooLong
+    ));
+    assert!(matches!(
+        read_bounded_line(&mut cursor, &mut buf).unwrap(),
+        LineRead::Eof
+    ));
+}
+
+#[test]
+fn bare_relative_path_does_not_fail_parent_directory_creation() {
+    ensure_parent_dir(Path::new("history.jsonl")).unwrap();
+
+    // `.` has an empty `parent()` just like a bare relative filename; `append`
+    // must skip `create_dir_all` and reach the open step (`Write`) rather than
+    // failing with `CreateDir` on `""`.
+    let result = append(Path::new("."), &reading(10, 40.0));
+    assert!(
+        matches!(result, Err(HistoryError::Write { .. })),
+        "{result:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn append_creates_0600_file_and_preserves_mode_across_trim() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("history.jsonl");
+
+    append(&path, &reading(10, 40.0)).unwrap();
+    assert_eq!(
+        fs::symlink_metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+
+    trim(&path).unwrap();
+    assert_eq!(
+        fs::symlink_metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn append_refuses_live_and_dangling_symlinks_without_modifying_targets() {
+    use std::os::unix::fs::symlink;
+
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("target.txt");
+    fs::write(&target, b"untouched").unwrap();
+
+    let live_link = dir.path().join("live-history.jsonl");
+    symlink(&target, &live_link).unwrap();
+    let live_err = append(&live_link, &reading(10, 40.0))
+        .expect_err("appending through a live symlink must be refused");
+    assert!(
+        matches!(
+            live_err,
+            HistoryError::Write { ref source, .. }
+                if source.kind() == io::ErrorKind::InvalidInput
+        ),
+        "{live_err:?}"
+    );
+    assert_eq!(fs::read_to_string(&target).unwrap(), "untouched");
+
+    let missing_target = dir.path().join("never-created.txt");
+    let dangling_link = dir.path().join("dangling-history.jsonl");
+    symlink(&missing_target, &dangling_link).unwrap();
+    let dangling_err = append(&dangling_link, &reading(10, 40.0))
+        .expect_err("appending through a dangling symlink must be refused");
+    assert!(
+        matches!(
+            dangling_err,
+            HistoryError::Write { ref source, .. }
+                if source.kind() == io::ErrorKind::InvalidInput
+        ),
+        "{dangling_err:?}"
+    );
+    assert!(!missing_target.exists());
+}
+
+#[test]
 fn appending_creates_the_directory() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir
@@ -188,13 +290,121 @@ fn trimming_keeps_the_most_recent_readings() {
 }
 
 #[test]
-fn history_path_prefers_xdg_data_home_then_home() {
+fn append_auto_trims_only_strictly_above_threshold_without_temp_leftovers() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("history.jsonl");
+
+    // Seed past MAX_STORED_READINGS using a single write after initial append
+    // so the file starts with the production creation mode on Unix.
+    append(&path, &reading(0, 42.0)).unwrap();
+    let mut seeded = String::new();
+    for index in 1..(MAX_STORED_READINGS as u64 + 5) {
+        seeded.push_str(&serde_json::to_string(&reading(index, 42.0)).unwrap());
+        seeded.push('\n');
+    }
+    let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+    file.write_all(seeded.as_bytes()).unwrap();
+    drop(file);
+
+    let at_threshold_reading = reading(MAX_STORED_READINGS as u64 + 5, 43.0);
+    let next_line_len = (serde_json::to_string(&at_threshold_reading).unwrap().len() + 1) as u64;
+    let exact_threshold = fs::metadata(&path).unwrap().len() + next_line_len;
+
+    // Equal to threshold must NOT trigger a trim.
+    append_with_trim_threshold(&path, &at_threshold_reading, exact_threshold).unwrap();
+    assert_eq!(load(&path).unwrap().len(), MAX_STORED_READINGS + 6);
+
+    // Strictly above threshold MUST trigger a trim.
+    let over_threshold_reading = reading(MAX_STORED_READINGS as u64 + 6, 44.0);
+    append_with_trim_threshold(&path, &over_threshold_reading, exact_threshold).unwrap();
+
+    let readings = load(&path).unwrap();
+    assert_eq!(readings.len(), MAX_STORED_READINGS);
+    assert_eq!(readings[0].at_unix_secs, 7);
+    assert_eq!(
+        readings[readings.len() - 1].at_unix_secs,
+        MAX_STORED_READINGS as u64 + 6
+    );
+
+    let leftovers: Vec<_> = fs::read_dir(dir.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .filter(|name| name != "history.jsonl")
+        .collect();
+    assert!(leftovers.is_empty(), "{leftovers:?}");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::symlink_metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+}
+
+#[test]
+fn history_path_prefers_explicit_then_xdg_data_home_then_home() {
     let explicit = PathBuf::from("/tmp/explicit.jsonl");
     assert_eq!(
         resolve_history_path(Some(&explicit)).unwrap(),
         explicit,
-        "an explicit path wins outright"
+        "public wrapper passes explicit path through"
     );
+    assert_eq!(
+        resolve_history_path_from(
+            Some(&explicit),
+            Some(OsStr::new("/tmp/xdg")),
+            Some(OsStr::new("/tmp/home")),
+        )
+        .unwrap(),
+        explicit
+    );
+    assert_eq!(
+        resolve_history_path_from(Some(&explicit), None, None).unwrap(),
+        explicit
+    );
+
+    assert_eq!(
+        resolve_history_path_from(
+            None,
+            Some(OsStr::new("/tmp/xdg")),
+            Some(OsStr::new("/tmp/home")),
+        )
+        .unwrap(),
+        PathBuf::from("/tmp/xdg/airgradient-cli/history.jsonl")
+    );
+
+    // Empty XDG_DATA_HOME is treated as unset and falls back to HOME.
+    assert_eq!(
+        resolve_history_path_from(None, Some(OsStr::new("")), Some(OsStr::new("/tmp/home")))
+            .unwrap(),
+        PathBuf::from("/tmp/home/.local/share/airgradient-cli/history.jsonl")
+    );
+    assert_eq!(
+        resolve_history_path_from(None, None, Some(OsStr::new("/tmp/home"))).unwrap(),
+        PathBuf::from("/tmp/home/.local/share/airgradient-cli/history.jsonl")
+    );
+
+    assert!(matches!(
+        resolve_history_path_from(None, None, None),
+        Err(HistoryError::DirectoryUnavailable)
+    ));
+    assert!(matches!(
+        resolve_history_path_from(None, Some(OsStr::new("")), Some(OsStr::new(""))),
+        Err(HistoryError::DirectoryUnavailable)
+    ));
+}
+
+#[test]
+fn a_pre_epoch_timestamp_clamps_to_unix_epoch() {
+    let before_epoch = UNIX_EPOCH
+        .checked_sub(Duration::from_secs(60))
+        .expect("platform SystemTime represents 1969");
+    let recorded = Reading::new(before_epoch, snapshot(35.0));
+
+    assert_eq!(recorded.at_unix_secs, 0);
+    assert_eq!(recorded.at(), UNIX_EPOCH);
 }
 
 #[test]
@@ -217,4 +427,41 @@ fn an_out_of_range_timestamp_loads_instead_of_panicking() {
         UNIX_EPOCH,
         "clamped to the oldest instant"
     );
+}
+
+#[test]
+fn load_sanitizes_out_of_range_floats_and_negative_zero_from_jsonl() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("history.jsonl");
+    fs::write(
+        &path,
+        concat!(
+            r#"{"at_unix_secs":10,"snapshot":{"aqi":-10.0,"co2":50000.0,"pm25":-0.0,"pm1":-1.0,"pm10":12.5,"temperature_c":-100.0,"humidity":150.0}}"#,
+            "\n",
+            r#"{"at_unix_secs":20,"snapshot":{"co2":3500.0,"temperature_c":55.0,"humidity":0.0}}"#,
+            "\n"
+        ),
+    )
+    .unwrap();
+
+    let loaded = load(&path).unwrap();
+    assert_eq!(loaded.len(), 2);
+
+    let first = &loaded[0].snapshot;
+    assert_eq!(first.aqi, None);
+    assert_eq!(first.co2, None);
+    assert_eq!(first.pm25, Some(0.0));
+    assert!(first.pm25.unwrap().is_sign_positive());
+    assert_eq!(first.pm1, None);
+    assert_eq!(first.pm10, Some(12.5));
+    assert_eq!(first.temperature_c, None);
+    assert_eq!(first.humidity, None);
+
+    let second = &loaded[1].snapshot;
+    assert_eq!(second.co2, Some(3500.0));
+    assert_eq!(second.temperature_c, Some(55.0));
+    assert_eq!(second.humidity, Some(0.0));
+
+    let recent = load_recent(&path, 2).unwrap();
+    assert_eq!(recent, loaded);
 }

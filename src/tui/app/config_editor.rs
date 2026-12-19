@@ -7,7 +7,7 @@
 use super::ListCursor;
 use crate::{
     config::{self, Config},
-    device_url::DeviceUrl,
+    device_url::{DeviceUrl, redact_userinfo},
     refresh_interval::RefreshInterval,
     tui::theme,
 };
@@ -17,30 +17,38 @@ use super::{ConfigField, TuiApp, View, format_error_chain, palette::delete_word_
 impl TuiApp {
     /// Loads the draft from disk and opens the editor.
     ///
-    /// The read is tolerant ([`config::read_display_config`]), not strict. A
-    /// strict read fails on the *first* malformed field, which used to leave
-    /// this building a draft out of live session state plus `Config::default()`
-    /// — silently resetting `notifications_enabled` and `start_minimized` to
-    /// their defaults, and then writing those defaults over the desktop app's
-    /// real values on Save & Close. Falling back per field instead means one
-    /// bad value costs that one value, and says so in the error line.
+    /// The read is tolerant ([`config::read_display_config_with_version`]),
+    /// not strict. A strict read fails on the *first* malformed field, which
+    /// used to leave this building a draft out of live session state plus
+    /// `Config::default()` — silently resetting `notifications_enabled` and
+    /// `start_minimized` to their defaults, and then writing those defaults
+    /// over the desktop app's real values on Save & Close. Falling back per
+    /// field instead means one bad value costs that one value, and says so in
+    /// the error line. Reading the version from the same open file descriptor
+    /// also closes the reader-side TOCTOU window before saving.
     pub fn open_config_editor(&mut self) {
         self.config_editor_theme_origin = Some(self.theme);
-        // Fingerprint before reading, so the window a save checks covers the
-        // read as well as however long the user spends editing.
-        self.config_draft_version = self.config_path.as_deref().map(config::config_version);
 
-        let (draft, error) = match self.config_path.as_deref() {
-            Some(path) => match config::read_display_config(path) {
-                Ok(display) => (
+        let (version, draft, error) = match self.config_path.as_deref() {
+            Some(path) => match config::read_display_config_with_version(path) {
+                Ok((version, display)) => (
+                    Some(version),
                     display.config,
                     (!display.warnings.is_empty()).then(|| display.warnings.join("; ")),
                 ),
-                Err(error) => (self.config_from_session(), Some(format_error_chain(&error))),
+                Err(error) => (
+                    // Capture the broken file's version so if another program
+                    // repairs or replaces it while the editor is open, Save
+                    // still detects the concurrent edit instead of clobbering it.
+                    Some(config::config_version(path)),
+                    self.config_from_session(),
+                    Some(format_error_chain(&error)),
+                ),
             },
-            None => (self.config_from_session(), None),
+            None => (None, self.config_from_session(), None),
         };
 
+        self.config_draft_version = version;
         self.config_draft = draft;
         self.config_editor_cursor.set(0, ConfigField::ALL.len());
         self.config_editor_editing = None;
@@ -174,8 +182,13 @@ impl TuiApp {
 
         match self.config_editor_field() {
             ConfigField::ServerUrl => {
-                self.config_editor_editing =
-                    Some(self.config_draft.server_url.clone().unwrap_or_default());
+                self.config_editor_editing = Some(
+                    self.config_draft
+                        .server_url
+                        .as_deref()
+                        .map(redact_userinfo)
+                        .unwrap_or_default(),
+                );
             }
             ConfigField::RefreshInterval => {
                 self.config_editor_editing =
@@ -295,7 +308,7 @@ impl TuiApp {
         // may already be polling a good address from the session, and blanking
         // it because the *file* is wrong would stop a working dashboard.
         if let Ok(url) = self.config_draft.device_url() {
-            self.configured_url = url;
+            self.set_configured_url(url);
         }
         self.refresh_interval = self.config_draft.refresh_interval;
         self.theme = theme::Theme::by_id(&self.config_draft.theme);

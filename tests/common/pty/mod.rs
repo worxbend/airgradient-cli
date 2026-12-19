@@ -1,3 +1,13 @@
+//! Shared PTY harness for interactive TUI integration tests.
+//!
+//! Spawns the compiled `airgradient-cli` binary inside a pseudo-terminal,
+//! streams output without blocking the child, waits on rendered markers, and
+//! verifies alternate-screen/mouse/cursor teardown sequences. Unit tests for
+//! [`error_classification`] live in `tests/tui_pty.rs` so they execute once
+//! rather than once per integration-test crate that includes `mod common`.
+
+pub mod error_classification;
+
 use std::{
     fmt, fs,
     io::{self, Read, Write},
@@ -9,7 +19,20 @@ use std::{
 
 use portable_pty::{Child, CommandBuilder, ExitStatus, PtySize, native_pty_system};
 
+use self::error_classification::is_closed_pty_error;
+
 const OUTPUT_DRAIN_TIMEOUT: Duration = Duration::from_millis(100);
+pub const ENTER_ALT_SCREEN: &[u8] = b"\x1b[?1049h";
+const LEAVE_ALT_SCREEN: &[u8] = b"\x1b[?1049l";
+const SHOW_CURSOR: &[u8] = b"\x1b[?25h";
+const DISABLE_MOUSE_CAPTURE: &[u8] = b"\x1b[?1000l";
+
+/// Byte offsets bounding the alternate-screen session inside captured PTY output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AltScreenBounds {
+    pub enter: usize,
+    pub leave: usize,
+}
 
 pub enum PtyRunResult {
     Skipped(PtyUnavailable),
@@ -65,11 +88,6 @@ pub struct PtyTui {
 }
 
 impl PtyTui {
-    #[allow(dead_code)]
-    pub fn spawn(args: &[&str]) -> Result<Self, PtySpawnError> {
-        Self::spawn_with_env(args, &[])
-    }
-
     pub fn spawn_with_env(args: &[&str], env_vars: &[(&str, &str)]) -> Result<Self, PtySpawnError> {
         let binary = compiled_binary_path()?;
 
@@ -132,7 +150,6 @@ impl PtyTui {
         })
     }
 
-    #[allow(dead_code)]
     pub fn spawn_or_skip(args: &[&str], context: &str) -> Result<Self, PtyUnavailable> {
         Self::spawn_or_skip_with_env(args, &[], context)
     }
@@ -151,19 +168,8 @@ impl PtyTui {
         }
     }
 
-    #[allow(dead_code)]
     pub fn press_q(&mut self) {
         self.write_all(b"q");
-    }
-
-    #[allow(dead_code)]
-    pub fn press_escape(&mut self) {
-        self.write_all(b"\x1b");
-    }
-
-    #[allow(dead_code)]
-    pub fn press_refresh(&mut self) {
-        self.write_all(b"r");
     }
 
     pub fn write_all(&mut self, bytes: &[u8]) {
@@ -173,10 +179,20 @@ impl PtyTui {
         self.writer.flush().expect("input should be flushed to PTY");
     }
 
-    /// Waits until `needle` appears in the captured PTY output, or returns
-    /// `false` if `timeout` elapses or the PTY reader closes first.
-    #[allow(dead_code)]
+    /// Waits until `needle` appears anywhere in the captured PTY output.
     pub fn wait_for_output(&mut self, needle: &[u8], timeout: Duration) -> bool {
+        self.wait_for_output_since(0, needle, timeout)
+    }
+
+    /// Waits until `needle` appears in the captured PTY output at or after
+    /// `start_offset`, returning `false` if `timeout` elapses or the reader
+    /// closes first.
+    pub fn wait_for_output_since(
+        &mut self,
+        start_offset: usize,
+        needle: &[u8],
+        timeout: Duration,
+    ) -> bool {
         let deadline = Instant::now() + timeout;
 
         loop {
@@ -184,7 +200,7 @@ impl PtyTui {
             if self.output_read_error.is_some() {
                 self.panic_on_output_read_error(None);
             }
-            if find_subslice(&self.output, needle).is_some() {
+            if has_subslice_since(&self.output, start_offset, needle) {
                 return true;
             }
 
@@ -199,13 +215,12 @@ impl PtyTui {
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
                     self.drain_output();
-                    return find_subslice(&self.output, needle).is_some();
+                    return has_subslice_since(&self.output, start_offset, needle);
                 }
             }
         }
     }
 
-    #[allow(dead_code)]
     pub fn output(&self) -> &[u8] {
         &self.output
     }
@@ -322,12 +337,52 @@ impl Drop for PtyTui {
     }
 }
 
+pub fn assert_terminal_lifecycle_sequences(output: &[u8]) -> AltScreenBounds {
+    let enter_pos = find_subslice(output, ENTER_ALT_SCREEN).unwrap_or_else(|| {
+        panic!(
+            "TUI output missing EnterAlternateScreen sequence; output:\n{}",
+            String::from_utf8_lossy(output)
+        )
+    });
+    let disable_mouse_pos = find_subslice(output, DISABLE_MOUSE_CAPTURE).unwrap_or_else(|| {
+        panic!(
+            "TUI output missing DisableMouseCapture sequence; output:\n{}",
+            String::from_utf8_lossy(output)
+        )
+    });
+    let leave_pos = find_subslice(output, LEAVE_ALT_SCREEN).unwrap_or_else(|| {
+        panic!(
+            "TUI output missing LeaveAlternateScreen sequence; output:\n{}",
+            String::from_utf8_lossy(output)
+        )
+    });
+    assert!(
+        enter_pos < disable_mouse_pos && disable_mouse_pos < leave_pos,
+        "expected EnterAlternateScreen ({enter_pos}) < DisableMouseCapture ({disable_mouse_pos}) < LeaveAlternateScreen ({leave_pos})"
+    );
+    assert!(
+        find_subslice(&output[leave_pos..], SHOW_CURSOR).is_some(),
+        "TUI output missing ShowCursor sequence after LeaveAlternateScreen; output:\n{}",
+        String::from_utf8_lossy(output)
+    );
+
+    AltScreenBounds {
+        enter: enter_pos,
+        leave: leave_pos,
+    }
+}
+
 pub fn report_conditional_skip(prefix: &str, reason: &dyn fmt::Display, coverage: &str) {
     eprintln!("{prefix}: {reason}. {coverage}");
 }
 
-#[allow(dead_code)]
-pub fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+fn has_subslice_since(haystack: &[u8], start_offset: usize, needle: &[u8]) -> bool {
+    haystack
+        .get(start_offset..)
+        .is_some_and(|tail| find_subslice(tail, needle).is_some())
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.is_empty() {
         return Some(0);
     }
@@ -433,230 +488,5 @@ fn format_cleanup_child_status(child_status: Result<&ExitStatus, &io::Error>) ->
     match child_status {
         Ok(status) => status.to_string(),
         Err(error) => format!("unavailable after cleanup failed: {error}"),
-    }
-}
-
-fn is_closed_pty_error(error: &io::Error) -> bool {
-    matches!(
-        error.kind(),
-        io::ErrorKind::UnexpectedEof | io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
-    ) || is_closed_pty_raw_os_error(error.raw_os_error())
-}
-
-fn is_closed_pty_raw_os_error(raw_os_error: Option<i32>) -> bool {
-    // Reading from a PTY master after the slave closes can report EIO on
-    // supported Unix targets. Keep this target-scoped: on Windows, raw OS
-    // error 5 means ERROR_ACCESS_DENIED and must not be classified as an
-    // expected PTY close.
-    is_closed_pty_raw_os_error_with_mapping(raw_os_error, closed_pty_eio_raw_os_error())
-}
-
-fn is_closed_pty_raw_os_error_with_mapping(
-    raw_os_error: Option<i32>,
-    closed_pty_eio: Option<i32>,
-) -> bool {
-    raw_os_error.is_some() && raw_os_error == closed_pty_eio
-}
-
-#[cfg(any(
-    target_os = "linux",
-    target_os = "android",
-    target_os = "macos",
-    target_os = "ios",
-    target_os = "tvos",
-    target_os = "watchos",
-    target_os = "freebsd",
-    target_os = "netbsd",
-    target_os = "openbsd",
-    target_os = "dragonfly",
-    target_os = "illumos",
-    target_os = "solaris"
-))]
-fn closed_pty_eio_raw_os_error() -> Option<i32> {
-    Some(libc::EIO)
-}
-
-#[cfg(not(any(
-    target_os = "linux",
-    target_os = "android",
-    target_os = "macos",
-    target_os = "ios",
-    target_os = "tvos",
-    target_os = "watchos",
-    target_os = "freebsd",
-    target_os = "netbsd",
-    target_os = "openbsd",
-    target_os = "dragonfly",
-    target_os = "illumos",
-    target_os = "solaris"
-)))]
-fn closed_pty_eio_raw_os_error() -> Option<i32> {
-    None
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn closed_pty_error_classification_accepts_expected_terminal_close_errors() {
-        for kind in [
-            io::ErrorKind::UnexpectedEof,
-            io::ErrorKind::BrokenPipe,
-            io::ErrorKind::ConnectionReset,
-        ] {
-            let error = io::Error::new(kind, "terminal closed");
-
-            assert!(
-                is_closed_pty_error(&error),
-                "{kind:?} should be treated as an expected closed-PTY read"
-            );
-        }
-    }
-
-    #[test]
-    #[cfg(any(
-        target_os = "linux",
-        target_os = "android",
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "tvos",
-        target_os = "watchos",
-        target_os = "freebsd",
-        target_os = "netbsd",
-        target_os = "openbsd",
-        target_os = "dragonfly",
-        target_os = "illumos",
-        target_os = "solaris"
-    ))]
-    fn closed_pty_eio_mapping_is_available_for_supported_targets() {
-        let mapped_error = closed_pty_eio_raw_os_error()
-            .expect("supported Unix-like targets should expose libc::EIO");
-
-        assert_eq!(mapped_error, libc::EIO);
-        assert_eq!(
-            io::Error::from_raw_os_error(libc::EIO).raw_os_error(),
-            Some(libc::EIO)
-        );
-    }
-
-    #[test]
-    #[cfg(any(
-        target_os = "linux",
-        target_os = "android",
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "tvos",
-        target_os = "watchos",
-        target_os = "freebsd",
-        target_os = "netbsd",
-        target_os = "openbsd",
-        target_os = "dragonfly",
-        target_os = "illumos",
-        target_os = "solaris"
-    ))]
-    fn closed_pty_error_classification_accepts_supported_unix_eio() {
-        let error = io::Error::from_raw_os_error(libc::EIO);
-
-        assert!(
-            is_closed_pty_error(&error),
-            "supported Unix libc::EIO should be treated as an expected closed-PTY read"
-        );
-    }
-
-    #[test]
-    fn closed_pty_error_classification_rejects_windows_access_denied_semantics() {
-        const WINDOWS_ERROR_ACCESS_DENIED_RAW_OS_ERROR: i32 = 5;
-
-        assert!(
-            !is_closed_pty_raw_os_error_with_mapping(
-                Some(WINDOWS_ERROR_ACCESS_DENIED_RAW_OS_ERROR),
-                None
-            ),
-            "raw OS error 5 should not be suppressed without a supported PTY EIO mapping"
-        );
-    }
-
-    #[test]
-    #[cfg(not(any(
-        target_os = "linux",
-        target_os = "android",
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "tvos",
-        target_os = "watchos",
-        target_os = "freebsd",
-        target_os = "netbsd",
-        target_os = "openbsd",
-        target_os = "dragonfly",
-        target_os = "illumos",
-        target_os = "solaris"
-    )))]
-    fn closed_pty_error_classification_rejects_raw_error_5_without_supported_mapping() {
-        const WINDOWS_ERROR_ACCESS_DENIED_RAW_OS_ERROR: i32 = 5;
-
-        let error = io::Error::from_raw_os_error(WINDOWS_ERROR_ACCESS_DENIED_RAW_OS_ERROR);
-
-        assert!(
-            !is_closed_pty_error(&error),
-            "raw OS error 5 should not be suppressed without a supported PTY EIO mapping"
-        );
-    }
-
-    #[test]
-    fn closed_pty_error_classification_rejects_unexpected_read_errors() {
-        for kind in [
-            io::ErrorKind::PermissionDenied,
-            io::ErrorKind::InvalidData,
-            io::ErrorKind::TimedOut,
-        ] {
-            let error = io::Error::new(kind, "unexpected reader failure");
-
-            assert!(
-                !is_closed_pty_error(&error),
-                "{kind:?} should be retained as an unexpected PTY read error"
-            );
-        }
-    }
-
-    #[test]
-    fn spawn_error_display_distinguishes_unavailable_from_infrastructure() {
-        let unavailable = PtySpawnError::Unavailable(PtyUnavailable::new("openpty failed"));
-        let infrastructure = PtySpawnError::Infrastructure("missing binary path".to_string());
-
-        assert_eq!(
-            unavailable.to_string(),
-            "PTY support unavailable: openpty failed"
-        );
-        assert_eq!(
-            infrastructure.to_string(),
-            "PTY test infrastructure error: missing binary path"
-        );
-    }
-
-    #[test]
-    fn spawn_error_variants_support_branching_without_string_matching() {
-        let unavailable = PtySpawnError::Unavailable(PtyUnavailable::new("openpty failed"));
-        let infrastructure = PtySpawnError::Infrastructure("missing binary path".to_string());
-
-        assert!(matches!(unavailable, PtySpawnError::Unavailable(_)));
-        assert!(matches!(infrastructure, PtySpawnError::Infrastructure(_)));
-    }
-
-    #[test]
-    fn skipped_run_result_only_carries_unavailable_pty_support() {
-        let result = PtyRunResult::Skipped(PtyUnavailable::new("openpty failed"));
-
-        match result {
-            PtyRunResult::Skipped(reason) => {
-                assert_eq!(
-                    reason.to_string(),
-                    "PTY support unavailable: openpty failed"
-                );
-            }
-            PtyRunResult::Completed { .. } => {
-                panic!("test constructed a skipped PTY result");
-            }
-        }
     }
 }

@@ -171,17 +171,20 @@ verify_checksum() {
 	dir=$1
 	file=$2
 	(
-		cd "$dir"
+		cd -- "$dir"
 		cr=$(printf '\r')
 		matched_line=""
 		match_count=0
 		while IFS= read -r line || [ -n "$line" ]; do
 			line=${line%"$cr"}
 			case "$line" in
-			*"  $file" | *" *$file")
+			*"  $file" | *" *$file" | *"  ./$file" | *" *./$file")
 				hash=${line%%[[:space:]]*}
 				if printf '%s\n' "$hash" | grep -Eq '^[0-9A-Fa-f]{64}$' &&
-					{ [ "$line" = "$hash  $file" ] || [ "$line" = "$hash *$file" ]; }; then
+					{ [ "$line" = "$hash  $file" ] ||
+						[ "$line" = "$hash *$file" ] ||
+						[ "$line" = "$hash  ./$file" ] ||
+						[ "$line" = "$hash *./$file" ]; }; then
 					matched_line=$line
 					match_count=$((match_count + 1))
 				fi
@@ -207,7 +210,7 @@ verify_checksum() {
 
 tmp_dir=$(mktemp -d "${TMPDIR:-/tmp}/airgradient-cli-install.XXXXXX")
 cleanup() {
-	rm -rf "$tmp_dir"
+	rm -rf -- "$tmp_dir"
 }
 trap cleanup EXIT HUP INT TERM
 
@@ -219,9 +222,14 @@ echo "verifying checksum..." >&2
 verify_checksum "$tmp_dir" "$asset"
 
 echo "extracting..." >&2
-tar --no-same-owner -C "$tmp_dir" -xzf "$tmp_dir/$asset"
+tar --no-same-owner --no-same-permissions -C "$tmp_dir" -xz -- "$bin_name" <"$tmp_dir/$asset"
+if [ ! -f "$tmp_dir/$bin_name" ] || [ -L "$tmp_dir/$bin_name" ]; then
+	echo "expected regular file $bin_name in $asset" >&2
+	exit 1
+fi
 
 mkdir -p -- "$install_dir"
+install_dir=$(cd -- "$install_dir" && pwd)
 install -m 0755 -- "$tmp_dir/$bin_name" "$install_dir/$bin_name"
 printf 'installed %s to %s/%s\n' "$bin_name" "$install_dir" "$bin_name" >&2
 

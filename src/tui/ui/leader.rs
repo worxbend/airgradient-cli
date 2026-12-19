@@ -59,7 +59,11 @@ fn render_commands(frame: &mut Frame<'_>, area: Rect, theme: Theme) {
         frame.render_widget(Paragraph::new(lines).style(theme.raised_style()), popup);
         return;
     }
-    let inner = components::dialog(frame, popup, theme, "<space> / COMMANDS");
+    let inner = components::dialog(
+        frame,
+        popup,
+        components::Dialog::focused(theme, "<space> / COMMANDS"),
+    );
     frame.render_widget(Paragraph::new(lines).style(theme.raised_style()), inner);
 }
 

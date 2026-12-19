@@ -272,6 +272,161 @@ fn escapes_shell_metacharacters_in_install_dir_without_executing_them() {
 }
 
 #[test]
+fn installs_release_with_dot_slash_prefixed_sha256sums() {
+    // `.github/workflows/release.yml` runs `sha256sum ./*.tar.gz`, emitting
+    // `<hash>  ./<asset>`. Both text (`  ./`) and binary (` *./`) forms must
+    // verify cleanly.
+    let harness = InstallHarness::new();
+    harness.stage_release_with_dot_slash_sums(TAG, STUB_BINARY_SCRIPT);
+    let install_dir = harness.home.join("dot-slash-bin");
+
+    let text_mode = harness.run(&["--version", TAG, "--dir", path_str(&install_dir)]);
+    assert_success(&text_mode);
+    assert!(install_dir.join(BIN_NAME).is_file());
+
+    let sums_path = harness.download_dir(TAG).join("SHA256SUMS");
+    let text_line = fs::read_to_string(&sums_path).unwrap();
+    let binary_line = text_line.replacen("  ./", " *./", 1);
+    assert_ne!(text_line, binary_line);
+    fs::write(&sums_path, binary_line).unwrap();
+
+    let binary_dir = harness.home.join("dot-slash-binary-mode-bin");
+    let binary_mode = harness.run(&["--version", TAG, "--dir", path_str(&binary_dir)]);
+    assert_success(&binary_mode);
+    assert!(binary_dir.join(BIN_NAME).is_file());
+}
+
+#[test]
+fn rejects_traversal_subdir_and_mixed_bare_dot_slash_duplicate_checksums() {
+    let harness = InstallHarness::new();
+    harness.stage_release(TAG, STUB_BINARY_SCRIPT);
+    let sums_path = harness.download_dir(TAG).join("SHA256SUMS");
+    let bare_line = fs::read_to_string(&sums_path).expect("SHA256SUMS should exist");
+    let asset = asset_name(TAG);
+    let hash = bare_line
+        .split_whitespace()
+        .next()
+        .expect("checksum line should start with hash");
+    let install_dir = harness.home.join("bad-path-sums-bin");
+
+    for (label, contents) in [
+        ("parent traversal", format!("{hash}  ../{asset}\n")),
+        ("subdirectory path", format!("{hash}  subdir/{asset}\n")),
+        (
+            "bare and ./ duplicate",
+            format!("{hash}  {asset}\n{hash}  ./{asset}\n"),
+        ),
+    ] {
+        fs::write(&sums_path, contents).unwrap();
+        let output = harness.run(&["--version", TAG, "--dir", path_str(&install_dir)]);
+        assert!(
+            !output.status.success(),
+            "{label} SHA256SUMS entry must be rejected"
+        );
+        assert!(
+            !install_dir.join(BIN_NAME).exists(),
+            "{label} must not install binary"
+        );
+    }
+}
+
+#[test]
+fn rejects_symlinked_binary_member_in_archive() {
+    let harness = InstallHarness::new();
+    let stage = harness.root.path().join("stage-symlink");
+    let download_dir = harness.download_dir(TAG);
+    fs::create_dir_all(&stage).unwrap();
+    fs::create_dir_all(&download_dir).unwrap();
+    symlink("/bin/sh", stage.join(BIN_NAME)).unwrap();
+
+    let asset = asset_name(TAG);
+    let archive_path = download_dir.join(&asset);
+    let tar = Command::new("tar")
+        .args([
+            "-C",
+            path_str(&stage),
+            "-czf",
+            path_str(&archive_path),
+            BIN_NAME,
+        ])
+        .output()
+        .expect("tar should build symlink fixture archive");
+    assert_success(&tar);
+
+    let sha = Command::new("sha256sum")
+        .arg(format!("./{asset}"))
+        .current_dir(&download_dir)
+        .output()
+        .expect("sha256sum should hash symlink fixture archive");
+    assert_success(&sha);
+    fs::write(download_dir.join("SHA256SUMS"), &sha.stdout).unwrap();
+
+    let install_dir = harness.home.join("symlink-bin");
+    let output = harness.run(&["--version", TAG, "--dir", path_str(&install_dir)]);
+    assert!(
+        !output.status.success(),
+        "archive containing a symlinked binary must be rejected"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("expected regular file"),
+        "expected regular-file error on stderr; got:\n{stderr}"
+    );
+    assert!(
+        !install_dir.join(BIN_NAME).exists(),
+        "symlinked archive member must not be installed"
+    );
+}
+
+#[test]
+fn installs_cleanly_when_tmpdir_contains_colon() {
+    let harness = InstallHarness::new();
+    harness.stage_release_with_dot_slash_sums(TAG, STUB_BINARY_SCRIPT);
+    let colon_tmp = harness.root.path().join("tmp:with:colon");
+    fs::create_dir_all(&colon_tmp).unwrap();
+    let install_dir = harness.home.join("colon-tmp-bin");
+
+    let output = harness.run_in_with_env(
+        &["--version", TAG, "--dir", path_str(&install_dir)],
+        None,
+        &[("TMPDIR", path_str(&colon_tmp))],
+    );
+    assert_success(&output);
+    assert!(install_dir.join(BIN_NAME).is_file());
+}
+
+#[test]
+fn canonicalizes_relative_install_dir_before_updating_shell_rc() {
+    let harness = InstallHarness::new();
+    harness.stage_release_with_dot_slash_sums(TAG, STUB_BINARY_SCRIPT);
+    let work_dir = harness.root.path().join("work");
+    fs::create_dir_all(&work_dir).unwrap();
+
+    let output = harness.run_in_with_env(
+        &["--version", TAG, "--dir", "rel-bin"],
+        Some(&work_dir),
+        &[],
+    );
+    assert_success(&output);
+
+    let canonical_dir = work_dir.join("rel-bin");
+    assert!(canonical_dir.join(BIN_NAME).is_file());
+
+    let expected_export = format!("export PATH='{}':\"$PATH\"", canonical_dir.display());
+    for rc in [".bashrc", ".zshrc"] {
+        let contents = fs::read_to_string(harness.home.join(rc)).expect("rc file should exist");
+        assert!(
+            contents.contains(&expected_export),
+            "{rc} should contain canonicalized PATH export {expected_export:?}:\n{contents}"
+        );
+        assert!(
+            !contents.contains("export PATH='rel-bin'"),
+            "{rc} must not write uncanonicalized relative --dir:\n{contents}"
+        );
+    }
+}
+
+#[test]
 fn wget_fallback_enforces_https_only_and_tls1_2() {
     let harness = InstallHarness::new();
     harness.stage_release(TAG, STUB_BINARY_SCRIPT);
@@ -320,6 +475,14 @@ impl InstallHarness {
     }
 
     fn stage_release(&self, tag: &str, binary_script: &str) {
+        self.stage_release_inner(tag, binary_script, false);
+    }
+
+    fn stage_release_with_dot_slash_sums(&self, tag: &str, binary_script: &str) {
+        self.stage_release_inner(tag, binary_script, true);
+    }
+
+    fn stage_release_inner(&self, tag: &str, binary_script: &str, dot_slash_prefix: bool) {
         let stage = self.root.path().join(format!("stage-{tag}"));
         let download_dir = self.download_dir(tag);
         fs::create_dir_all(&stage).unwrap();
@@ -341,8 +504,13 @@ impl InstallHarness {
             .expect("tar should build fixture archive");
         assert_success(&tar);
 
+        let sha_arg = if dot_slash_prefix {
+            format!("./{asset}")
+        } else {
+            asset
+        };
         let sha = Command::new("sha256sum")
-            .arg(&asset)
+            .arg(&sha_arg)
             .current_dir(&download_dir)
             .output()
             .expect("sha256sum should hash fixture archive");
@@ -356,7 +524,17 @@ impl InstallHarness {
     }
 
     fn run(&self, args: &[&str]) -> Output {
-        Command::new("sh")
+        self.run_in_with_env(args, None, &[])
+    }
+
+    fn run_in_with_env(
+        &self,
+        args: &[&str],
+        cwd: Option<&Path>,
+        extra_env: &[(&str, &str)],
+    ) -> Output {
+        let mut command = Command::new("sh");
+        command
             .arg(repo_root().join("scripts/install.sh"))
             .args(args)
             .env("HOME", &self.home)
@@ -364,9 +542,14 @@ impl InstallHarness {
             .env("STUB_FIXTURES_DIR", &self.fixtures)
             .env("STUB_CURL_LOG", &self.curl_log)
             .env_remove("AIRGRADIENT_CLI_INSTALL_VERSION")
-            .env_remove("AIRGRADIENT_CLI_INSTALL_DIR")
-            .output()
-            .expect("install.sh should execute")
+            .env_remove("AIRGRADIENT_CLI_INSTALL_DIR");
+        if let Some(dir) = cwd {
+            command.current_dir(dir);
+        }
+        for (key, value) in extra_env {
+            command.env(key, value);
+        }
+        command.output().expect("install.sh should execute")
     }
 
     fn run_with_wget_only(&self, args: &[&str]) -> (Output, String) {

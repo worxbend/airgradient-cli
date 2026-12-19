@@ -1,8 +1,8 @@
 //! Process environment reads for CLI runtime settings.
 //!
-//! Keeps environment variable access behind pure helpers ([`recording_path_from`]
-//! and [`fetch_settings_from`]) so unit tests exercise the exact decision logic
-//! without mutating process-wide environment variables.
+//! Keeps environment variable access behind pure helpers ([`recording_path_from`],
+//! [`fetch_settings_from`], and [`no_color_env_from`]) so unit tests exercise
+//! the exact decision logic without mutating process-wide environment variables.
 
 use std::{env, ffi::OsStr, path::PathBuf, time::Duration};
 
@@ -15,6 +15,10 @@ const NO_HISTORY_ENV: &str = "AIRGRADIENT_CLI_NO_HISTORY";
 
 /// Optional HTTP request timeout override in milliseconds.
 const FETCH_TIMEOUT_ENV: &str = "AIRGRADIENT_CLI_FETCH_TIMEOUT_MS";
+
+/// Standard `NO_COLOR` convention (`https://no-color.org/`): any non-empty
+/// value disables ANSI color; an unset or empty variable has no effect.
+const NO_COLOR_ENV: &str = "NO_COLOR";
 
 /// Where the reading history lives, for *reading* it.
 ///
@@ -66,4 +70,12 @@ pub(super) fn fetch_settings_from(
         })?;
 
     Ok(device::FetchSettings::new(Duration::from_millis(millis)))
+}
+
+pub(super) fn no_color_env() -> bool {
+    no_color_env_from(env::var_os(NO_COLOR_ENV).as_deref())
+}
+
+pub(super) fn no_color_env_from(value: Option<&OsStr>) -> bool {
+    value.is_some_and(|v| !v.is_empty())
 }

@@ -103,15 +103,8 @@ impl Theme {
             self.highlight_bg,
         ]
         .contains(&color)
-            || [
-                Status::Unknown,
-                Status::Good,
-                Status::Moderate,
-                Status::Elevated,
-                Status::Unhealthy,
-                Status::VeryUnhealthy,
-            ]
-            .into_iter()
-            .any(|status| self.card_surface(status).bg == Some(color))
+            || Status::ALL
+                .into_iter()
+                .any(|status| self.card_surface(status).bg == Some(color))
     }
 }

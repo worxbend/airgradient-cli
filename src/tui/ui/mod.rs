@@ -1,15 +1,18 @@
 //! Frame rendering for the TUI.
 //!
 //! This module owns only the top-level dispatch: which screen the current
-//! [`TuiApp`] state maps to, and how the dashboard screen's vertical bands are
-//! sized. Every band delegates to a sibling module that owns one surface:
+//! [`TuiApp`] state maps to, shared layout spacing, and how the dashboard
+//! screen's vertical bands are sized. Every surface delegates to a sibling
+//! module:
 //!
-//! - [`status_line`] — the top bar
-//! - [`dashboard`] / [`air_monitor`] — the compact and wide metric layouts
-//! - [`chrome`] — error panel, footer, command-palette bar
+//! - [`status_line`] — the top bar and fetch spinner
+//! - [`dashboard`] / [`air_monitor`] / [`air_monitor_card`] — compact and wide metric layouts
+//! - [`chrome`] — error panel and footer
+//! - [`command_palette`] / [`leader`] / [`toast`] — floating overlays and alerts
+//! - [`chart`] / [`gauge`] / [`history`] — history plot, banded gauge, and sparkline
 //! - [`settings`] — the full-screen theme picker and config editor
 //! - [`splash`] — the startup animation
-//! - [`format`] — value/trend/duration formatting shared by all of the above
+//! - [`components`] / [`format`] / [`gradient`] / [`hit`] — shared visual primitives, copy, and hit-testing
 
 mod air_monitor;
 mod air_monitor_card;
@@ -36,9 +39,8 @@ use std::time::SystemTime;
 use ratatui::{
     Frame,
     layout::{Constraint, Direction, Layout, Rect},
-    symbols,
     text::{Line, Span},
-    widgets::{Block, Borders, Paragraph, Wrap},
+    widgets::{Paragraph, Wrap},
 };
 
 use crate::tui::{
@@ -104,19 +106,6 @@ pub(super) fn screen_inset(area: Rect) -> Rect {
         width: area.width.saturating_sub(horizontal * 2),
         height: area.height.saturating_sub(vertical * 2),
     }
-}
-
-/// The frame every dashboard widget is drawn inside.
-///
-/// One definition so the whole screen agrees on a corner style — the top bar
-/// used rounded corners while the panels below it used square ones, which read
-/// as two different applications stacked on top of each other.
-pub(super) fn widget_block(theme: Theme) -> Block<'static> {
-    Block::default()
-        .borders(Borders::ALL)
-        .border_set(symbols::border::ROUNDED)
-        .border_style(theme.border_style())
-        .style(theme.panel_style())
 }
 
 const GAP_MIN_WIDTH: u16 = 60;
@@ -188,40 +177,28 @@ pub fn draw_with_hits_at(frame: &mut Frame<'_>, app: &TuiApp, hits: &mut HitMap,
         return;
     }
 
+    match app.view {
+        View::ThemeSettings => settings::render_theme_settings(frame, area, app, hits),
+        View::ConfigEditor => settings::render_config_editor(frame, area, app, hits),
+        View::History => chart::render_history(frame, area, app, hits, now),
+        View::CommandPalette | View::Dashboard => {
+            if area.width < theme::MIN_TERMINAL_WIDTH || area.height < theme::MIN_TERMINAL_HEIGHT {
+                render_terminal_too_small(frame, area, theme);
+                return;
+            }
+
+            render_dashboard_screen(frame, area, app, now);
+
+            // Drawn last so the which-key popup sits above the dashboard.
+            if app.leader_pending {
+                leader::render_leader_popup(frame, area, app);
+            }
+        }
+    }
+
     // The alert reaches every screen, because the point of it is that it finds
     // you while you are looking at something else — including the theme picker
     // or the chart.
-    match app.view {
-        View::ThemeSettings => {
-            settings::render_theme_settings(frame, area, app, hits);
-            toast::render_alert(frame, area, app, hits);
-            return;
-        }
-        View::ConfigEditor => {
-            settings::render_config_editor(frame, area, app, hits);
-            toast::render_alert(frame, area, app, hits);
-            return;
-        }
-        View::History => {
-            chart::render_history(frame, area, app, hits, now);
-            toast::render_alert(frame, area, app, hits);
-            return;
-        }
-        View::CommandPalette | View::Dashboard => {}
-    }
-
-    if area.width < theme::MIN_TERMINAL_WIDTH || area.height < theme::MIN_TERMINAL_HEIGHT {
-        render_terminal_too_small(frame, area, theme);
-        return;
-    }
-
-    render_dashboard_screen(frame, area, app, now);
-
-    // Drawn last so the which-key popup sits above the dashboard.
-    if app.leader_pending {
-        leader::render_leader_popup(frame, area, app);
-    }
-
     toast::render_alert(frame, area, app, hits);
 }
 

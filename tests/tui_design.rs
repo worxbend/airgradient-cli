@@ -217,8 +217,42 @@ fn is_pua(ch: char) -> bool {
     matches!(ch, '\u{e000}'..='\u{f8ff}' | '\u{f0000}'..='\u{fffff}' | '\u{100000}'..='\u{10ffff}')
 }
 
+fn is_block_element(ch: char) -> bool {
+    ('\u{2580}'..='\u{259f}').contains(&ch)
+}
+
+fn is_braille(ch: char) -> bool {
+    ('\u{2800}'..='\u{28ff}').contains(&ch)
+}
+
+fn assert_mono_tty_safe(buffer: &Buffer, label: &str) {
+    for y in 0..buffer.area.height {
+        for x in 0..buffer.area.width {
+            let symbol = buffer[(x, y)].symbol();
+            assert!(
+                !symbol.chars().any(is_pua),
+                "mono / {label} / {}x{} / ({x},{y}) emitted PUA glyph {symbol:?}",
+                buffer.area.width,
+                buffer.area.height
+            );
+            assert!(
+                !symbol.chars().any(is_block_element),
+                "mono / {label} / {}x{} / ({x},{y}) emitted Block Element {symbol:?}",
+                buffer.area.width,
+                buffer.area.height
+            );
+            assert!(
+                !symbol.chars().any(is_braille),
+                "mono / {label} / {}x{} / ({x},{y}) emitted Braille glyph {symbol:?}",
+                buffer.area.width,
+                buffer.area.height
+            );
+        }
+    }
+}
+
 #[test]
-fn mono_theme_emits_zero_pua_codepoints_across_all_scenes_and_sizes() {
+fn mono_theme_emits_zero_pua_block_or_braille_glyphs_across_all_scenes_and_sizes() {
     let mono = theme::Theme::by_id("mono");
     assert_eq!(preview::SCENES.len(), 12);
 
@@ -226,15 +260,18 @@ fn mono_theme_emits_zero_pua_codepoints_across_all_scenes_and_sizes() {
         let app = preview::fixture(mono, scene);
         for (width, height) in [(36, 20), (60, 24), (100, 40), (144, 46)] {
             let (buffer, _) = preview::render(&app, width, height).unwrap();
-            for y in 0..height {
-                for x in 0..width {
-                    let symbol = buffer[(x, y)].symbol();
-                    assert!(
-                        !symbol.chars().any(is_pua),
-                        "mono / {scene} / {width}x{height} / ({x},{y}) emitted PUA glyph {symbol:?}"
-                    );
-                }
-            }
+            assert_mono_tty_safe(&buffer, scene);
+        }
+    }
+
+    // Active fetch spinner must also stay TTY-safe across animation frames.
+    for frame_no in 0..4 {
+        let mut fetching = preview::fixture(mono, "compact");
+        fetching.is_fetching = true;
+        fetching.animation_frame = frame_no;
+        for (width, height) in [(36, 20), (60, 24), (144, 46)] {
+            let (buffer, _) = preview::render(&fetching, width, height).unwrap();
+            assert_mono_tty_safe(&buffer, &format!("fetching frame {frame_no}"));
         }
     }
 }

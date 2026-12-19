@@ -158,3 +158,29 @@ fn a_session_without_a_history_path_never_touches_the_filesystem() {
     // Still kept in memory for the current session's chart.
     assert_eq!(app.reading_history().count(), 1);
 }
+
+#[test]
+fn typed_history_metric_id_and_series_match_cursor_selection() {
+    use crate::sensors::MetricId;
+
+    let mut app = app_with_refresh(refresh(30));
+    app.restore_history([reading(10, 40.0, 600.0), reading(20, 45.0, 650.0)]);
+
+    assert_eq!(app.history_metric_id(), MetricId::Aqi);
+    assert_eq!(
+        app.metric_history_for(MetricId::Aqi),
+        vec![Some(40.0), Some(45.0)]
+    );
+
+    app.history_next_metric();
+    assert_eq!(app.history_metric_id(), MetricId::Co2);
+    assert_eq!(app.history_metric().key, "co2");
+    assert_eq!(
+        app.metric_history_for(MetricId::Co2),
+        vec![Some(600.0), Some(650.0)]
+    );
+
+    app.history_last_metric();
+    assert_eq!(app.history_metric_id(), MetricId::Humidity);
+    assert_eq!(app.metric_history_for(MetricId::Humidity), vec![None, None]);
+}

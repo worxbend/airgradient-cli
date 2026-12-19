@@ -1,10 +1,11 @@
-//! Argument parsing and top-level command dispatch.
+//! Argument parsing, diagnostic error reporting, and top-level command dispatch.
 //!
 //! This module owns the CLI grammar ([`Cli`], [`Command`], [`ConfigCommand`],
-//! [`FetchArgs`]), the [`CliError`] surface, and dispatching a resolved action
-//! to its handler. Flag conflict resolution lives in [`resolve`], process
-//! environment reads in [`env`], local subcommands in [`commands`], and
-//! one-shot network fetches plus Waybar fallback in [`fetch`].
+//! [`FetchArgs`]), the [`CliError`] surface, shared stderr error formatting
+//! ([`print_error`]), and dispatching a resolved action to its handler. Flag
+//! conflict resolution lives in `resolve`, process environment reads in `env`,
+//! local subcommands in `commands`, and one-shot network fetches plus Waybar
+//! fallback in `fetch`.
 
 mod commands;
 mod env;
@@ -14,31 +15,43 @@ mod resolve;
 #[cfg(test)]
 mod tests;
 
-use std::path::PathBuf;
+use std::{
+    error::Error,
+    io::{self, Write},
+    path::PathBuf,
+};
 
 use clap::{Args, Parser, Subcommand};
 use thiserror::Error;
 
-use crate::{config, device, device_url::DeviceUrlError, tui};
+use crate::{
+    config, device, device_url::DeviceUrlError, terminal_text::sanitize_terminal_text, tui,
+};
 
 #[derive(Debug, Parser)]
 #[command(version, about = "Fetch and render AirGradient sensor readings")]
 pub struct Cli {
+    /// Device URL for this run; does not save it.
     #[arg(long, value_name = "URL")]
     pub url: Option<String>,
 
+    /// TUI refresh interval in seconds for this run; does not save it.
     #[arg(long, value_name = "SECONDS")]
     pub refresh: Option<u64>,
 
+    /// TUI theme id for this run; does not save it.
     #[arg(long, value_name = "ID")]
     pub theme: Option<String>,
 
+    /// Path to the shared config file.
     #[arg(long, value_name = "PATH")]
     pub config: Option<PathBuf>,
 
+    /// Emit JSON instead of the one-shot table.
     #[arg(long)]
     pub json: bool,
 
+    /// Emit one compact Waybar JSON object instead of the one-shot table.
     #[arg(long)]
     pub waybar: bool,
 
@@ -46,12 +59,15 @@ pub struct Cli {
     #[arg(long, value_name = "TEMPLATE")]
     pub waybar_format: Option<String>,
 
+    /// Disable ANSI color in one-shot output and verbose diagnostics.
     #[arg(long)]
     pub no_color: bool,
 
-    #[arg(short, long, action = clap::ArgAction::Count)]
+    /// Increase diagnostic verbosity (-v for error causes, -vv for debug/trace).
+    #[arg(short, long, global = true, action = clap::ArgAction::Count)]
     pub verbose: u8,
 
+    /// Open the live interactive TUI dashboard.
     #[arg(short = 't', long)]
     pub tui: bool,
 
@@ -61,10 +77,12 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand, PartialEq, Eq)]
 pub enum Command {
+    /// Inspect or update the shared config file.
     Config {
         #[command(subcommand)]
         command: ConfigCommand,
     },
+    /// Fetch current readings once and print them.
     Fetch(FetchArgs),
     /// List built-in TUI theme ids and labels.
     Themes,
@@ -72,18 +90,34 @@ pub enum Command {
 
 #[derive(Debug, Subcommand, PartialEq, Eq)]
 pub enum ConfigCommand {
+    /// Print the resolved config file path.
     Path,
+    /// Print the effective config as JSON.
     Show,
-    SetUrl { url: String },
-    SetRefresh { seconds: u64 },
-    SetTheme { id: String },
+    /// Save a device base URL.
+    SetUrl {
+        /// Device hostname or http(s) URL.
+        url: String,
+    },
+    /// Save a TUI refresh interval (5-3600 seconds).
+    SetRefresh {
+        /// Refresh interval in seconds (5-3600).
+        seconds: u64,
+    },
+    /// Save a TUI theme id.
+    SetTheme {
+        /// Built-in or custom theme id.
+        id: String,
+    },
 }
 
 #[derive(Debug, Args, PartialEq, Eq)]
 pub struct FetchArgs {
+    /// Emit JSON instead of the one-shot table.
     #[arg(long)]
     pub json: bool,
 
+    /// Emit one compact Waybar JSON object instead of the one-shot table.
     #[arg(long)]
     pub waybar: bool,
 
@@ -116,6 +150,9 @@ pub enum CliError {
 
     #[error("`--refresh` is only supported with `--tui`.")]
     RefreshRequiresTui,
+
+    #[error("`--theme` is only supported with `--tui`.")]
+    ThemeRequiresTui,
 
     #[error("`--tui` starts the dashboard and cannot be combined with a subcommand.")]
     SubcommandUnsupportedWithTui,
@@ -156,6 +193,58 @@ pub enum CliError {
         #[source]
         source: std::num::ParseIntError,
     },
+}
+
+/// Returns `true` when the standard `NO_COLOR` environment variable is set to a
+/// non-empty value.
+pub fn no_color_env() -> bool {
+    env::no_color_env()
+}
+
+/// Prints a formatted CLI error to stderr, honoring `-v` (`caused by:` chain)
+/// and `-vv` (`debug:` details) while stripping terminal control sequences.
+pub fn print_error(error: &dyn Error, verbose: u8) {
+    let mut stderr = io::stderr().lock();
+    let _ = write_error(&mut stderr, error, verbose);
+}
+
+pub(super) fn write_error(
+    writer: &mut impl Write,
+    error: &dyn Error,
+    verbose: u8,
+) -> io::Result<()> {
+    writeln!(
+        writer,
+        "error: {}",
+        sanitize_terminal_text(&error.to_string())
+    )?;
+
+    if verbose > 0 && error.source().is_some() {
+        writeln!(writer)?;
+        writeln!(writer, "caused by:")?;
+        let mut source = error.source();
+        let mut index = 1;
+        while let Some(source_error) = source {
+            writeln!(
+                writer,
+                "  {index}: {}",
+                sanitize_terminal_text(&source_error.to_string())
+            )?;
+            source = source_error.source();
+            index += 1;
+        }
+    }
+
+    if verbose > 1 {
+        writeln!(writer)?;
+        writeln!(
+            writer,
+            "debug: {}",
+            sanitize_terminal_text(&format!("{error:?}"))
+        )?;
+    }
+
+    Ok(())
 }
 
 pub async fn run(cli: Cli) -> Result<(), CliError> {

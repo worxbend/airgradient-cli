@@ -1,7 +1,10 @@
-//! Tests for config defaults, path precedence, refresh bounds, the
-//! read/write round trip, and tolerant parsing.
+//! Tests for config defaults, path precedence, refresh bounds, typed
+//! persistence helpers, and the read/write round trip.
 
-use std::fs;
+mod concurrency;
+mod lossy;
+
+use std::{ffi::OsStr, fs};
 
 use super::*;
 
@@ -24,8 +27,8 @@ fn path_resolution_prefers_explicit_override() {
     let override_path = Path::new("/tmp/custom-airgradient.json");
     let resolved = resolve_config_path_from(
         Some(override_path),
-        Some(Path::new("/tmp/xdg")),
-        Some(Path::new("/tmp/home")),
+        Some(OsStr::new("/tmp/xdg")),
+        Some(OsStr::new("/tmp/home")),
     )
     .unwrap();
 
@@ -36,8 +39,8 @@ fn path_resolution_prefers_explicit_override() {
 fn path_resolution_uses_xdg_config_home() {
     let resolved = resolve_config_path_from(
         None,
-        Some(Path::new("/tmp/xdg")),
-        Some(Path::new("/tmp/home")),
+        Some(OsStr::new("/tmp/xdg")),
+        Some(OsStr::new("/tmp/home")),
     )
     .unwrap();
 
@@ -49,12 +52,64 @@ fn path_resolution_uses_xdg_config_home() {
 
 #[test]
 fn path_resolution_falls_back_to_home_config() {
-    let resolved = resolve_config_path_from(None, None, Some(Path::new("/tmp/home"))).unwrap();
+    let resolved = resolve_config_path_from(None, None, Some(OsStr::new("/tmp/home"))).unwrap();
 
     assert_eq!(
         resolved,
         PathBuf::from("/tmp/home/.config/airgradient-desktop/config.json")
     );
+}
+
+#[test]
+fn path_resolution_filters_empty_env_vars_and_errors_when_unavailable() {
+    let fallback_to_home =
+        resolve_config_path_from(None, Some(OsStr::new("")), Some(OsStr::new("/tmp/home")))
+            .unwrap();
+    assert_eq!(
+        fallback_to_home,
+        PathBuf::from("/tmp/home/.config/airgradient-desktop/config.json")
+    );
+
+    let both_empty = resolve_config_path_from(None, Some(OsStr::new("")), Some(OsStr::new("")));
+    assert!(
+        matches!(both_empty, Err(ConfigError::ConfigDirectoryUnavailable)),
+        "{both_empty:?}"
+    );
+
+    let both_missing = resolve_config_path_from(None, None, None);
+    assert!(
+        matches!(both_missing, Err(ConfigError::ConfigDirectoryUnavailable)),
+        "{both_missing:?}"
+    );
+}
+
+#[test]
+fn config_device_url_parses_optional_and_rejects_invalid_values() {
+    let empty_cases = [None, Some(""), Some("   \t\n")];
+    for raw in empty_cases {
+        let cfg = Config {
+            server_url: raw.map(str::to_owned),
+            ..Config::default()
+        };
+        assert_eq!(cfg.device_url().unwrap(), None, "raw={raw:?}");
+    }
+
+    let valid = Config {
+        server_url: Some("192.168.1.201/measures/current".to_owned()),
+        ..Config::default()
+    };
+    assert_eq!(
+        valid.device_url().unwrap().as_ref().map(DeviceUrl::as_str),
+        Some("http://192.168.1.201/")
+    );
+
+    for bad in ["ftp://192.168.1.201", "http://user:pass@192.168.1.201"] {
+        let cfg = Config {
+            server_url: Some(bad.to_owned()),
+            ..Config::default()
+        };
+        assert!(cfg.device_url().is_err(), "expected error for {bad}");
+    }
 }
 
 #[test]
@@ -151,6 +206,39 @@ fn set_url_normalizes_with_device_boundary_before_persisting() {
 }
 
 #[test]
+fn typed_persistence_helpers_store_validated_values_and_preserve_unknown_keys() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let path = temp_dir.path().join("config.json");
+    fs::write(
+        &path,
+        r#"{"desktop_only": "kept", "start_minimized": true}"#,
+    )
+    .unwrap();
+
+    let url = DeviceUrl::parse("192.168.1.202/extra").unwrap();
+    let interval = RefreshInterval::from_secs(75).unwrap();
+
+    set_device_url(&path, &url).unwrap();
+    set_refresh(&path, interval).unwrap();
+
+    let saved = read_config(&path).unwrap();
+    assert_eq!(saved.server_url.as_deref(), Some("http://192.168.1.202/"));
+    assert_eq!(saved.refresh_interval, interval);
+    assert!(saved.start_minimized);
+
+    let new_url = DeviceUrl::parse("https://monitor.local:8443").unwrap();
+    let new_interval = RefreshInterval::from_secs(45).unwrap();
+    set_session_settings(&path, Some(&new_url), new_interval, "dracula").unwrap();
+
+    let raw: serde_json::Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(raw["desktop_only"], "kept");
+    assert_eq!(raw["server_url"], "https://monitor.local:8443/");
+    assert_eq!(raw["refresh_interval_secs"], 45);
+    assert_eq!(raw["theme"], "dracula");
+    assert_eq!(raw["start_minimized"], true);
+}
+
+#[test]
 fn set_refresh_interval_persists_valid_value() {
     let temp_dir = tempfile::tempdir().unwrap();
     let path = temp_dir.path().join("config.json");
@@ -185,18 +273,6 @@ fn set_theme_preserves_other_fields() {
 }
 
 #[test]
-fn unknown_theme_value_type_warns_and_falls_back_to_default() {
-    let temp_dir = tempfile::tempdir().unwrap();
-    let path = temp_dir.path().join("config.json");
-    fs::write(&path, r#"{"theme": 42}"#).unwrap();
-
-    let display = read_display_config(&path).unwrap();
-
-    assert_eq!(display.config.theme, "default");
-    assert!(display.warnings.iter().any(|w| w.contains("theme")));
-}
-
-#[test]
 fn write_leaves_no_temporary_file_behind() {
     let temp_dir = tempfile::tempdir().unwrap();
     let path = temp_dir.path().join("config.json");
@@ -209,43 +285,6 @@ fn write_leaves_no_temporary_file_behind() {
         .filter(|name| name != "config.json")
         .collect();
     assert!(leftovers.is_empty(), "{leftovers:?}");
-}
-
-// -- Concurrent writers -------------------------------------------------
-
-#[test]
-fn a_read_modify_write_refuses_to_overwrite_a_concurrent_change() {
-    let temp_dir = tempfile::tempdir().unwrap();
-    let path = temp_dir.path().join("config.json");
-    set_url(&path, "192.168.1.10").unwrap();
-
-    // The window this guards is between `update_config`'s read and its write,
-    // so the stand-in for the desktop app writes from inside the modify step —
-    // which is the only way to land in that window deterministically.
-    let concurrent =
-        r#"{"server_url":"http://192.168.1.99/","desktop_only":"set by the other app"}"#;
-    let result = update_config(&path, |config| {
-        config.theme = "nord".to_string();
-        fs::write(&path, concurrent).unwrap();
-    });
-
-    assert!(
-        matches!(result, Err(ConfigError::ConcurrentModification { .. })),
-        "{result:?}"
-    );
-    // Nothing was written, so the other program's change is still intact.
-    assert_eq!(fs::read_to_string(&path).unwrap(), concurrent);
-}
-
-#[test]
-fn an_uncontended_read_modify_write_still_goes_through() {
-    let temp_dir = tempfile::tempdir().unwrap();
-    let path = temp_dir.path().join("config.json");
-    set_url(&path, "192.168.1.10").unwrap();
-
-    set_theme(&path, "nord").expect("an uncontended write should succeed");
-
-    assert_eq!(read_config(&path).unwrap().theme, "nord");
 }
 
 #[test]
@@ -266,14 +305,14 @@ fn saving_a_session_without_a_url_leaves_the_stored_one_alone() {
 }
 
 #[test]
-fn saving_a_session_with_a_url_stores_it() {
+fn saving_a_session_with_a_url_normalizes_and_stores_it() {
     let temp_dir = tempfile::tempdir().unwrap();
     let path = temp_dir.path().join("config.json");
     set_url(&path, "192.168.1.10").unwrap();
 
     set_session(
         &path,
-        Some("http://192.168.1.55/"),
+        Some("192.168.1.55/ignored?debug=1"),
         RefreshInterval::from_secs(60).unwrap(),
         "nord",
     )
@@ -286,104 +325,116 @@ fn saving_a_session_with_a_url_stores_it() {
 }
 
 #[test]
-fn stored_url_with_credentials_is_redacted_in_display_warnings() {
+fn set_session_rejects_credentials_and_invalid_urls_without_modifying_disk() {
     let temp_dir = tempfile::tempdir().unwrap();
+    let existing = temp_dir.path().join("existing.json");
+    set_url(&existing, "192.168.1.10").unwrap();
+    let before = fs::read_to_string(&existing).unwrap();
 
-    for (raw_url, secret, expected_masked) in [
-        (
-            "http://admin:hunter2@192.168.1.201",
-            "hunter2",
-            "***@192.168.1.201",
-        ),
-        ("http://admin:p/ass@:::", "p/ass", "***@:::"),
+    let missing = temp_dir.path().join("missing.json");
+
+    for bad_url in [
+        "http://admin:hunter2@192.168.1.55",
+        "ftp://192.168.1.55",
+        "http://192.168.1.55:99999",
+        "   ",
     ] {
-        let path = temp_dir.path().join("config.json");
-        fs::write(&path, format!(r#"{{"server_url": "{raw_url}"}}"#)).unwrap();
-
-        let display = read_display_config(&path).unwrap();
-
-        assert_eq!(display.config.server_url.as_deref(), Some(raw_url));
-        assert_eq!(display.warnings.len(), 1, "{:?}", display.warnings);
-        assert!(
-            !display.warnings[0].contains(secret),
-            "warning leaked credential: {}",
-            display.warnings[0]
+        let existing_err = set_session(
+            &existing,
+            Some(bad_url),
+            RefreshInterval::from_secs(60).unwrap(),
+            "nord",
         );
         assert!(
-            display.warnings[0].contains(expected_masked),
-            "warning missing masked host: {}",
-            display.warnings[0]
+            matches!(existing_err, Err(ConfigError::UrlNormalization(_))),
+            "bad_url={bad_url}: {existing_err:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(&existing).unwrap(),
+            before,
+            "failed set_session must not modify existing config"
+        );
+
+        let missing_err = set_session(
+            &missing,
+            Some(bad_url),
+            RefreshInterval::from_secs(60).unwrap(),
+            "nord",
+        );
+        assert!(
+            matches!(missing_err, Err(ConfigError::UrlNormalization(_))),
+            "bad_url={bad_url}: {missing_err:?}"
+        );
+        assert!(
+            !missing.exists(),
+            "failed set_session must not create a missing config file"
         );
     }
 }
 
 #[test]
-fn same_length_atomic_overwrite_triggers_concurrent_modification() {
+fn read_server_url_tolerates_unrelated_field_drift_and_rejects_corrupt_config() {
     let temp_dir = tempfile::tempdir().unwrap();
-    let path = temp_dir.path().join("config.json");
-    set_theme(&path, "nord").unwrap();
 
-    // Atomic replacement with an identical byte count (`"nord"` -> `"mono"`)
-    // often completes within the same filesystem mtime tick; Unix `(dev, ino)`
-    // in `ConfigVersion` still catches the new inode.
-    let result = update_config(&path, |config| {
-        config.refresh_interval = RefreshInterval::from_secs(60).unwrap();
-        set_theme(&path, "mono").unwrap();
-    });
-
-    assert!(
-        matches!(result, Err(ConfigError::ConcurrentModification { .. })),
-        "{result:?}"
+    // Missing file and absent/null `server_url` return `Ok(None)`.
+    assert_eq!(
+        read_server_url(&temp_dir.path().join("missing.json")).unwrap(),
+        None
     );
-    assert_eq!(read_config(&path).unwrap().theme, "mono");
 
-    let expected = config_version(&path);
-    set_theme(&path, "nord").unwrap();
-    let unchanged_result = write_config_if_unchanged(&path, &Config::default(), &expected);
-    assert!(
-        matches!(
-            unchanged_result,
-            Err(ConfigError::ConcurrentModification { .. })
-        ),
-        "{unchanged_result:?}"
+    let drifted = temp_dir.path().join("drifted.json");
+    fs::write(
+        &drifted,
+        r#"{
+            "server_url": "http://192.168.1.201/",
+            "theme": null,
+            "refresh_interval_secs": 1,
+            "notifications_enabled": "yes",
+            "start_minimized": []
+        }"#,
+    )
+    .unwrap();
+    assert_eq!(
+        read_server_url(&drifted).unwrap().as_deref(),
+        Some("http://192.168.1.201/")
     );
-}
+    // Strict `read_config` still rejects the drifted fields.
+    assert!(matches!(
+        read_config(&drifted),
+        Err(ConfigError::Parse { .. })
+    ));
 
-#[cfg(unix)]
-#[test]
-fn read_config_propagates_permission_denied_instead_of_defaults() {
-    use std::os::unix::fs::PermissionsExt;
+    let null_url = temp_dir.path().join("null-url.json");
+    fs::write(&null_url, r#"{"server_url": null, "theme": 42}"#).unwrap();
+    assert_eq!(read_server_url(&null_url).unwrap(), None);
 
-    // Root bypasses DAC permission checks on Unix, so skip when run as root.
-    if unsafe { libc::geteuid() } == 0 {
-        return;
-    }
+    let absent_url = temp_dir.path().join("absent-url.json");
+    fs::write(&absent_url, r#"{"refresh_interval_secs": "fast"}"#).unwrap();
+    assert_eq!(read_server_url(&absent_url).unwrap(), None);
 
-    let temp_dir = tempfile::tempdir().unwrap();
-    let locked_dir = temp_dir.path().join("locked");
-    fs::create_dir(&locked_dir).unwrap();
-    let path = locked_dir.join("config.json");
-    fs::write(&path, r#"{"theme": "nord"}"#).unwrap();
+    let wrong_type = temp_dir.path().join("wrong-type.json");
+    fs::write(&wrong_type, r#"{"server_url": 42}"#).unwrap();
+    assert!(matches!(
+        read_server_url(&wrong_type),
+        Err(ConfigError::Parse { .. })
+    ));
 
-    fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o000)).unwrap();
-    let strict_result = read_config(&path);
-    let display_result = read_display_config(&path);
-    fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let invalid_json = temp_dir.path().join("invalid.json");
+    fs::write(&invalid_json, "{ not json").unwrap();
+    assert!(matches!(
+        read_server_url(&invalid_json),
+        Err(ConfigError::Parse { .. })
+    ));
 
-    assert!(
-        matches!(
-            strict_result,
-            Err(ConfigError::Read { ref source, .. })
-                if source.kind() == std::io::ErrorKind::PermissionDenied
-        ),
-        "{strict_result:?}"
-    );
-    assert!(
-        matches!(
-            display_result,
-            Err(ConfigError::Read { ref source, .. })
-                if source.kind() == std::io::ErrorKind::PermissionDenied
-        ),
-        "{display_result:?}"
-    );
+    let non_object = temp_dir.path().join("array.json");
+    fs::write(&non_object, "[]").unwrap();
+    assert!(matches!(
+        read_server_url(&non_object),
+        Err(ConfigError::TopLevelNotObject { .. })
+    ));
+
+    assert!(matches!(
+        read_server_url(temp_dir.path()),
+        Err(ConfigError::Read { .. })
+    ));
 }

@@ -38,11 +38,44 @@ pub fn read_config(path: &Path) -> Result<Config, ConfigError> {
     })
 }
 
+/// Reads only `server_url` from the config object without validating unrelated
+/// desktop or TUI fields.
+///
+/// Missing files, absent keys, and `"server_url": null` return `Ok(None)`.
+/// File read errors, invalid JSON, non-object top-level JSON, and non-string
+/// `server_url` values still fail so genuine config corruption is not hidden.
+pub fn read_server_url(path: &Path) -> Result<Option<String>, ConfigError> {
+    let Some(mut file) = open_config_file(path)? else {
+        return Ok(None);
+    };
+
+    let contents = read_open_file_to_string(&mut file, path)?;
+    let mut object = parse_config_object(&contents, path)?;
+    let Some(value) = object.remove("server_url") else {
+        return Ok(None);
+    };
+
+    serde_json::from_value::<Option<String>>(value).map_err(|source| ConfigError::Parse {
+        path: path.to_path_buf(),
+        source,
+    })
+}
+
+/// Reads the config tolerantly alongside the open file descriptor's
+/// [`ConfigVersion`], so a caller that edits and later calls
+/// [`write_config_if_unchanged`] guards the exact file contents it loaded
+/// without a separate pre-read `stat` TOCTOU window.
+pub fn read_display_config_with_version(
+    path: &Path,
+) -> Result<(ConfigVersion, DisplayConfig), ConfigError> {
+    let (version, object) = read_config_object_with_version(path)?;
+    Ok((version, display_config_from_object(&object)))
+}
+
 /// Reads the config tolerantly: unparseable fields fall back to defaults and
 /// are reported as warnings rather than failing the read.
 pub fn read_display_config(path: &Path) -> Result<DisplayConfig, ConfigError> {
-    let (_, object) = read_config_object_with_version(path)?;
-    Ok(display_config_from_object(&object))
+    read_display_config_with_version(path).map(|(_, display)| display)
 }
 
 /// Writes `config`, preserving every key already in the file that this CLI
@@ -151,18 +184,31 @@ fn merge_and_write_config(
     })
 }
 
+/// Persists an already-validated [`DeviceUrl`] without re-parsing it.
+pub fn set_device_url(path: &Path, url: &DeviceUrl) -> Result<ConfigUpdate, ConfigError> {
+    update_config(path, |config| {
+        config.server_url = Some(url.as_str().to_owned());
+    })
+}
+
 /// Normalizes `url` through the device boundary before storing it, so the
 /// file only ever holds URLs the fetch path can actually use.
 pub fn set_url(path: &Path, url: &str) -> Result<ConfigUpdate, ConfigError> {
     let normalized_url = DeviceUrl::parse(url)?;
-    update_config(path, |config| {
-        config.server_url = Some(normalized_url.as_str().to_owned());
-    })
+    set_device_url(path, &normalized_url)
+}
+
+/// Persists an already-validated [`RefreshInterval`].
+pub fn set_refresh(
+    path: &Path,
+    refresh_interval: RefreshInterval,
+) -> Result<ConfigUpdate, ConfigError> {
+    update_config(path, |config| config.refresh_interval = refresh_interval)
 }
 
 pub fn set_refresh_interval(path: &Path, seconds: u64) -> Result<ConfigUpdate, ConfigError> {
     let refresh_interval = RefreshInterval::from_secs(seconds)?;
-    update_config(path, |config| config.refresh_interval = refresh_interval)
+    set_refresh(path, refresh_interval)
 }
 
 /// Stores a theme id without validating it. Ids are not validated here on
@@ -172,12 +218,12 @@ pub fn set_theme(path: &Path, id: &str) -> Result<ConfigUpdate, ConfigError> {
     update_config(path, |config| config.theme = id.to_owned())
 }
 
-/// Stores the settings a running TUI session can change, in one write.
+/// Stores the settings a running TUI session can change, in one write, using
+/// an already-validated [`DeviceUrl`].
 ///
 /// Used by the palette's `:save`, which persists what the session currently
-/// looks like. `url` is passed already normalized, because the session only
-/// ever holds a URL that came through [`DeviceUrl`]. Fields this CLI does not
-/// model, and the two the TUI never touches, are left as the file has them.
+/// looks like. Fields this CLI does not model, and the two the TUI never
+/// touches, are left as the file has them.
 ///
 /// A session with no URL leaves the stored one alone rather than writing null
 /// over it. `:save` means "keep what I have", and a TUI started without a URL
@@ -185,19 +231,35 @@ pub fn set_theme(path: &Path, id: &str) -> Result<ConfigUpdate, ConfigError> {
 /// writing the absence would erase a URL the desktop app set in the meantime.
 /// That is a different thing from clearing the URL, which the config editor's
 /// empty-field path still does explicitly.
+pub fn set_session_settings(
+    path: &Path,
+    url: Option<&DeviceUrl>,
+    refresh_interval: RefreshInterval,
+    theme: &str,
+) -> Result<ConfigUpdate, ConfigError> {
+    update_config(path, |config| {
+        if let Some(url) = url {
+            config.server_url = Some(url.as_str().to_owned());
+        }
+        config.refresh_interval = refresh_interval;
+        config.theme = theme.to_owned();
+    })
+}
+
+/// Stores session settings in one write, validating and normalizing `url`
+/// through [`DeviceUrl::parse`] before touching disk so credentials or invalid
+/// schemes can never enter `config.json`.
+///
+/// Prefer [`set_session_settings`] when the caller already holds a
+/// [`DeviceUrl`].
 pub fn set_session(
     path: &Path,
     url: Option<&str>,
     refresh_interval: RefreshInterval,
     theme: &str,
 ) -> Result<ConfigUpdate, ConfigError> {
-    update_config(path, |config| {
-        if let Some(url) = url {
-            config.server_url = Some(url.to_owned());
-        }
-        config.refresh_interval = refresh_interval;
-        config.theme = theme.to_owned();
-    })
+    let normalized_url = url.map(DeviceUrl::parse).transpose()?;
+    set_session_settings(path, normalized_url.as_ref(), refresh_interval, theme)
 }
 
 /// Read-modify-write for a single field.

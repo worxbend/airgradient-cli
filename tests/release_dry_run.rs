@@ -1,7 +1,7 @@
 use std::{
-    fs,
+    fs::{self, File},
     path::{Path, PathBuf},
-    process::{Command, Output},
+    process::{Command, Output, Stdio},
 };
 
 use tempfile::tempdir;
@@ -230,6 +230,110 @@ fn stale_output_directory_is_refused() {
     );
 }
 
+#[test]
+fn colon_containing_output_dir_stages_archive_and_checksums() {
+    let tempdir = tempdir().expect("tempdir should be created");
+    let output_dir = tempdir.path().join("dist:colon");
+    let binary_path = tempdir.path().join(BIN_NAME);
+    write_executable_fixture(&binary_path);
+
+    let output = release_dry_run()
+        .args([
+            "--skip-build",
+            "--binary",
+            path_str(&binary_path),
+            "--output-dir",
+            path_str(&output_dir),
+            "--target",
+            AMD64_TARGET,
+        ])
+        .output()
+        .expect("release dry-run script should execute");
+
+    assert_success(&output);
+
+    let version = package_version();
+    let artifact_name = format!("{BIN_NAME}-v{version}-{AMD64_TARGET}.tar.gz");
+    let artifact_path = output_dir.join(&artifact_name);
+    let checksums_path = output_dir.join("SHA256SUMS");
+
+    assert!(
+        artifact_path.is_file(),
+        "archive should be created in colon dir"
+    );
+    assert_eq!(checksum_entries(&checksums_path), vec![artifact_name]);
+    let entries = archive_entries(&artifact_path);
+    assert!(entries.iter().any(|entry| entry == BIN_NAME));
+    assert!(entries.iter().any(|entry| entry == "LICENSE"));
+}
+
+#[test]
+fn hyphen_prefixed_non_empty_output_dir_is_refused_and_empty_one_succeeds() {
+    // Stage a minimal temporary copy of the repo root so relative `-`-prefixed
+    // output directories can be tested without touching the real working tree.
+    let fake_repo = tempdir().expect("tempdir should be created");
+    let scripts_dir = fake_repo.path().join("scripts");
+    fs::create_dir(&scripts_dir).unwrap();
+    let script_copy = scripts_dir.join("release-dry-run.sh");
+    fs::copy(repo_root().join("scripts/release-dry-run.sh"), &script_copy).unwrap();
+    fs::copy(
+        repo_root().join("Cargo.toml"),
+        fake_repo.path().join("Cargo.toml"),
+    )
+    .unwrap();
+    fs::copy(
+        repo_root().join("LICENSE"),
+        fake_repo.path().join("LICENSE"),
+    )
+    .unwrap();
+
+    let binary_path = fake_repo.path().join(BIN_NAME);
+    write_executable_fixture(&binary_path);
+
+    // `-name` is a real GNU `find` predicate, so without `./` normalization
+    // `find "-name" ...` fails and bypasses the non-empty guard.
+    let stale_dir = fake_repo.path().join("-name");
+    fs::create_dir(&stale_dir).unwrap();
+    let stale_file = stale_dir.join("old.tar.gz");
+    fs::write(&stale_file, b"stale").unwrap();
+
+    let refused = Command::new("bash")
+        .arg(&script_copy)
+        .current_dir(fake_repo.path())
+        .args([
+            "--skip-build",
+            "--binary",
+            path_str(&binary_path),
+            "--output-dir",
+            "-name",
+        ])
+        .output()
+        .expect("release dry-run script should execute");
+    assert_failure_contains(
+        &refused,
+        "release dry run failed: output directory must be absent or empty before release dry run: -name",
+    );
+    assert!(stale_file.is_file(), "stale file must remain untouched");
+
+    // An empty `-`-prefixed directory should succeed cleanly.
+    let empty_dir = fake_repo.path().join("-empty");
+    fs::create_dir(&empty_dir).unwrap();
+    let ok = Command::new("bash")
+        .arg(&script_copy)
+        .current_dir(fake_repo.path())
+        .args([
+            "--skip-build",
+            "--binary",
+            path_str(&binary_path),
+            "--output-dir",
+            "-empty",
+        ])
+        .output()
+        .expect("release dry-run script should execute");
+    assert_success(&ok);
+    assert!(empty_dir.join("SHA256SUMS").is_file());
+}
+
 #[cfg(unix)]
 #[test]
 fn skip_build_rejects_non_executable_binary_on_unix() {
@@ -322,9 +426,12 @@ fn package_version() -> String {
 }
 
 fn archive_entries(artifact_path: &Path) -> Vec<String> {
+    // Feed via stdin so GNU tar does not interpret `:` in `artifact_path` as a
+    // remote host prefix.
+    let archive = File::open(artifact_path).expect("archive should be readable");
     let output = Command::new("tar")
-        .args(["-tzf"])
-        .arg(artifact_path)
+        .args(["-tz"])
+        .stdin(Stdio::from(archive))
         .output()
         .expect("tar should list archive contents");
     assert_success(&output);

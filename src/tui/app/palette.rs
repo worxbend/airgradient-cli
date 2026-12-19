@@ -123,10 +123,10 @@ impl TuiApp {
     fn apply_palette_url(&mut self, url: &str) -> PaletteMessage {
         match DeviceUrl::parse(url) {
             Ok(normalized) => {
-                self.configured_url = Some(normalized.clone());
+                self.set_configured_url(Some(normalized.clone()));
                 persistence_outcome_message(
                     format!("url set: {normalized}"),
-                    self.persist_url(normalized.as_str()),
+                    self.persist_url(&normalized),
                 )
             }
             Err(error) => PaletteMessage::error(format_error_chain(&error)),
@@ -139,7 +139,7 @@ impl TuiApp {
                 self.refresh_interval = interval;
                 persistence_outcome_message(
                     format!("refresh interval set: {interval}"),
-                    self.persist_refresh(seconds),
+                    self.persist_refresh(interval),
                 )
             }
             Err(error) => PaletteMessage::error(format_error_chain(&error)),
@@ -175,8 +175,12 @@ impl TuiApp {
             return PaletteMessage::error("no config file to save to");
         };
 
-        let url = self.configured_url.as_ref().map(DeviceUrl::as_str);
-        match config::set_session(path, url, self.refresh_interval, self.theme.id) {
+        match config::set_session_settings(
+            path,
+            self.configured_url.as_ref(),
+            self.refresh_interval,
+            self.theme.id,
+        ) {
             Ok(_) => PaletteMessage::success(format!("config saved: {}", path.display())),
             Err(error) => PaletteMessage::error(format!(
                 "could not save config: {}",
@@ -188,19 +192,19 @@ impl TuiApp {
     /// Any repairs the write had to make are dropped on purpose: the TUI owns
     /// the alternate screen, so there is nowhere to print them to, and the
     /// config editor shows the repaired values anyway.
-    fn persist_url(&self, url: &str) -> Result<(), config::ConfigError> {
+    fn persist_url(&self, url: &DeviceUrl) -> Result<(), config::ConfigError> {
         let Some(path) = &self.config_path else {
             return Ok(());
         };
-        config::set_url(path, url).map(|_| ())
+        config::set_device_url(path, url).map(|_| ())
     }
 
-    fn persist_refresh(&self, seconds: u64) -> Result<(), config::ConfigError> {
+    fn persist_refresh(&self, interval: RefreshInterval) -> Result<(), config::ConfigError> {
         let Some(path) = &self.config_path else {
             return Ok(());
         };
         // Repairs dropped on purpose -- see `persist_url`.
-        config::set_refresh_interval(path, seconds).map(|_| ())
+        config::set_refresh(path, interval).map(|_| ())
     }
 }
 

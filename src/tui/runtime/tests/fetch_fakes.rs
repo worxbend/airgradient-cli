@@ -131,17 +131,19 @@ pub(super) struct YieldingFetcher {
     pub(super) sender: Sender<FetchCompletion>,
     pub(super) receiver: Receiver<FetchCompletion>,
     pub(super) completed: Arc<AtomicBool>,
+    pub(super) signal_tx: Sender<()>,
     pub(super) active_handle: Option<JoinHandle<()>>,
     pub(super) calls: Vec<DeviceUrl>,
 }
 
 impl YieldingFetcher {
-    pub(super) fn new(completed: Arc<AtomicBool>) -> Self {
+    pub(super) fn new(completed: Arc<AtomicBool>, signal_tx: Sender<()>) -> Self {
         let (sender, receiver) = mpsc::channel();
         Self {
             sender,
             receiver,
             completed,
+            signal_tx,
             active_handle: None,
             calls: Vec::new(),
         }
@@ -158,6 +160,7 @@ impl MeasureFetchWorker for YieldingFetcher {
 
         let sender = self.sender.clone();
         let completed = self.completed.clone();
+        let signal_tx = self.signal_tx.clone();
         self.active_handle = Some(tokio::spawn(async move {
             tokio::task::yield_now().await;
             completed.store(true, Ordering::SeqCst);
@@ -167,6 +170,7 @@ impl MeasureFetchWorker for YieldingFetcher {
                 duration: Duration::from_millis(1),
                 completed_at: SystemTime::UNIX_EPOCH + Duration::from_secs(60),
             });
+            let _ = signal_tx.send(());
         }));
     }
 

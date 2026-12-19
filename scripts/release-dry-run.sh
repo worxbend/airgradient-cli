@@ -84,10 +84,14 @@ cd "$REPO_ROOT"
 [[ -f "LICENSE" ]] || fail "missing checked-in LICENSE at $REPO_ROOT/LICENSE"
 [[ -f "Cargo.toml" ]] || fail "missing Cargo.toml at $REPO_ROOT/Cargo.toml"
 
-if [[ -e "$OUTPUT_DIR" && ! -d "$OUTPUT_DIR" ]]; then
+find_dir="$OUTPUT_DIR"
+if [[ "$find_dir" != /* ]]; then
+  find_dir="./$find_dir"
+fi
+if [[ -e "$find_dir" && ! -d "$find_dir" ]]; then
   fail "output path exists but is not a directory: $OUTPUT_DIR"
 fi
-if [[ -d "$OUTPUT_DIR" ]] && find "$OUTPUT_DIR" -mindepth 1 -print -quit | grep -q .; then
+if [[ -d "$find_dir" && -n "$(find "$find_dir" -mindepth 1 -print -quit)" ]]; then
   fail "output directory must be absent or empty before release dry run: $OUTPUT_DIR"
 fi
 
@@ -120,7 +124,7 @@ if [[ "$SKIP_BUILD" == true ]]; then
   [[ -f "$BINARY_PATH" ]] || fail "missing binary for --skip-build: $BINARY_PATH"
   [[ -x "$BINARY_PATH" ]] || fail "binary for --skip-build is not executable: $BINARY_PATH"
 else
-  cargo build --release --target "$TARGET"
+  cargo build --locked --release --target "$TARGET"
   BINARY_PATH="target/$TARGET/release/$BIN_NAME"
   [[ -f "$BINARY_PATH" ]] || fail "missing built binary after build: $BINARY_PATH"
 fi
@@ -134,12 +138,12 @@ STAGING_DIR="$(mktemp -d)"
 cleanup() {
   rm -rf -- "$STAGING_DIR"
 }
-trap cleanup EXIT
+trap cleanup EXIT HUP INT TERM
 
 cp -- "$BINARY_PATH" "$STAGING_DIR/$BIN_NAME"
 cp -- "LICENSE" "$STAGING_DIR/LICENSE"
 
-tar -C "$STAGING_DIR" -czf "$ARTIFACT_PATH" "$BIN_NAME" "LICENSE"
+tar -C "$STAGING_DIR" -cz -- "$BIN_NAME" "LICENSE" >"$ARTIFACT_PATH"
 
 (
   cd "$OUTPUT_DIR_ABS"

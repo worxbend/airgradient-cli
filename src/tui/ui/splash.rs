@@ -24,7 +24,11 @@ pub(super) fn render_splash(frame: &mut Frame<'_>, area: Rect, theme: Theme, fra
     frame.render_widget(Paragraph::new("").style(theme.page_style()), area);
     let panel = centered_splash_box(area);
     let inner = if panel.width >= 16 && panel.height >= 5 {
-        components::dialog(frame, panel, theme, "AIR QUALITY / COCKPIT")
+        components::dialog(
+            frame,
+            panel,
+            components::Dialog::focused(theme, "AIR QUALITY / COCKPIT"),
+        )
     } else {
         frame.render_widget(Paragraph::new("").style(theme.raised_style()), panel);
         panel
@@ -38,7 +42,6 @@ pub(super) fn render_splash(frame: &mut Frame<'_>, area: Rect, theme: Theme, fra
         theme.accent_alt,
         theme.accent,
         frame_no,
-        true,
     ));
     let progress = components::meter(
         theme,

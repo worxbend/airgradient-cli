@@ -28,7 +28,7 @@ const STEP_SECS: u64 = 5;
 
 /// A whole-second refresh interval guaranteed to be between [`MIN_SECS`] and
 /// [`MAX_SECS`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct RefreshInterval(u64);
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -44,8 +44,8 @@ impl RefreshInterval {
     /// person — a command argument, a config file, a typed field — so they are
     /// told their value was not accepted rather than left guessing why the
     /// dashboard is refreshing at some other rate.
-    pub fn from_secs(seconds: u64) -> Result<Self, OutOfRange> {
-        if (MIN_SECS..=MAX_SECS).contains(&seconds) {
+    pub const fn from_secs(seconds: u64) -> Result<Self, OutOfRange> {
+        if seconds >= MIN_SECS && seconds <= MAX_SECS {
             Ok(Self(seconds))
         } else {
             Err(OutOfRange(seconds))
@@ -59,8 +59,8 @@ impl RefreshInterval {
     /// Only for values that are already the program's own — the `+`/`-` keys
     /// walking off the end of the range, or a duration reconstructed from an
     /// interval that was validated earlier. Never for user input.
-    pub fn clamping(interval: Duration) -> Self {
-        Self(interval.as_secs().clamp(MIN_SECS, MAX_SECS))
+    pub const fn clamping(interval: Duration) -> Self {
+        Self(clamp_secs(interval.as_secs()))
     }
 
     pub const fn as_duration(self) -> Duration {
@@ -72,13 +72,23 @@ impl RefreshInterval {
     }
 
     /// One `+` press: a step longer, stopping at [`RefreshInterval::MAX`].
-    pub fn longer(self) -> Self {
-        Self(self.0.saturating_add(STEP_SECS).clamp(MIN_SECS, MAX_SECS))
+    pub const fn longer(self) -> Self {
+        Self(clamp_secs(self.0.saturating_add(STEP_SECS)))
     }
 
     /// One `-` press: a step shorter, stopping at [`RefreshInterval::MIN`].
-    pub fn shorter(self) -> Self {
-        Self(self.0.saturating_sub(STEP_SECS).clamp(MIN_SECS, MAX_SECS))
+    pub const fn shorter(self) -> Self {
+        Self(clamp_secs(self.0.saturating_sub(STEP_SECS)))
+    }
+}
+
+const fn clamp_secs(seconds: u64) -> u64 {
+    if seconds < MIN_SECS {
+        MIN_SECS
+    } else if seconds > MAX_SECS {
+        MAX_SECS
+    } else {
+        seconds
     }
 }
 
@@ -91,6 +101,26 @@ impl Default for RefreshInterval {
 impl fmt::Display for RefreshInterval {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}s", self.as_secs())
+    }
+}
+
+impl TryFrom<u64> for RefreshInterval {
+    type Error = OutOfRange;
+
+    fn try_from(seconds: u64) -> Result<Self, Self::Error> {
+        Self::from_secs(seconds)
+    }
+}
+
+impl From<RefreshInterval> for Duration {
+    fn from(interval: RefreshInterval) -> Self {
+        interval.as_duration()
+    }
+}
+
+impl From<RefreshInterval> for u64 {
+    fn from(interval: RefreshInterval) -> Self {
+        interval.as_secs()
     }
 }
 
@@ -216,5 +246,36 @@ mod tests {
             .expect_err("an out-of-range interval should not deserialize");
 
         assert!(error.to_string().contains("must be between"), "{error}");
+    }
+
+    #[test]
+    fn supports_standard_conversions_hashing_and_const_evaluation() {
+        use std::collections::HashSet;
+
+        const VALID: Result<RefreshInterval, OutOfRange> = RefreshInterval::from_secs(45);
+        const INVALID: Result<RefreshInterval, OutOfRange> = RefreshInterval::from_secs(1);
+        const CLAMPED: RefreshInterval = RefreshInterval::clamping(Duration::from_secs(2));
+        const LONGER: RefreshInterval = RefreshInterval::DEFAULT.longer();
+        const SHORTER: RefreshInterval = RefreshInterval::DEFAULT.shorter();
+
+        assert_eq!(VALID.map(RefreshInterval::as_secs), Ok(45));
+        assert_eq!(INVALID, Err(OutOfRange(1)));
+        assert_eq!(CLAMPED, RefreshInterval::MIN);
+        assert_eq!(LONGER.as_secs(), 35);
+        assert_eq!(SHORTER.as_secs(), 25);
+
+        let interval = RefreshInterval::try_from(60).expect("60s is in range");
+        assert_eq!(u64::from(interval), 60);
+        assert_eq!(Duration::from(interval), Duration::from_secs(60));
+        assert_eq!(
+            RefreshInterval::try_from(MAX_SECS + 1),
+            Err(OutOfRange(MAX_SECS + 1))
+        );
+
+        let mut set = HashSet::new();
+        set.insert(interval);
+        set.insert(RefreshInterval::from_secs(60).unwrap());
+        set.insert(RefreshInterval::DEFAULT);
+        assert_eq!(set.len(), 2);
     }
 }

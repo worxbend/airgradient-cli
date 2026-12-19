@@ -8,6 +8,7 @@ use owo_colors::{OwoColorize, colors::css::Orange};
 
 use crate::output::OutputMetadata;
 use crate::sensors::{Metric, Metrics, SensorSnapshot, Status, metrics};
+use crate::terminal_text::sanitize_terminal_text;
 
 pub fn render(
     snapshot: &SensorSnapshot,
@@ -31,11 +32,11 @@ fn render_header(metadata: OutputMetadata<'_>) -> String {
     let mut parts = Vec::new();
 
     if let Some(device_url) = metadata.device_url {
-        parts.push(format!("Device: {device_url}"));
+        parts.push(format!("Device: {}", sanitize_terminal_text(device_url)));
     }
 
     if let Some(last_update) = metadata.last_update {
-        parts.push(format!("Updated: {last_update}"));
+        parts.push(format!("Updated: {}", sanitize_terminal_text(last_update)));
     }
 
     if let Some(fetch_duration) = metadata.fetch_duration {
@@ -179,5 +180,42 @@ mod tests {
             );
             assert!(!output.contains("| down"), "{output}");
         }
+    }
+
+    #[test]
+    fn sanitizes_metadata_escapes_and_newlines_without_breaking_color_output() {
+        let snapshot = SensorSnapshot {
+            aqi: Some(42.0),
+            ..SensorSnapshot::default()
+        };
+        let metadata = OutputMetadata {
+            device_url: Some(
+                "http://192.168.1.201\x1b[31m/red\x1b[0m\x1b]52;c;SGVsbG8=\x07\r\ninjected",
+            ),
+            last_update: Some(
+                "2026-06-21T12:00:00Z\u{009b}2J\x1b]8;;https://evil.example\x1b\\link\x1b]8;;\x1b\\\nnext",
+            ),
+            fetch_duration: Some(std::time::Duration::from_millis(12)),
+        };
+
+        let plain = render(&snapshot, None, metadata, true);
+        let plain_header = plain.lines().next().expect("header line");
+        assert_eq!(
+            plain_header,
+            "Device: http://192.168.1.201/red injected | Updated: 2026-06-21T12:00:00Zlink next | Fetch: 12ms"
+        );
+        assert!(!plain.contains('\x1b'));
+        assert!(!plain.contains('\u{009b}'));
+        assert!(!plain.contains("SGVsbG8="));
+        assert!(!plain.contains("https://evil.example"));
+
+        let colored = render(&snapshot, None, metadata, false);
+        let colored_header = colored.lines().next().expect("header line");
+        assert_eq!(colored_header, plain_header);
+        assert!(!colored_header.contains('\x1b'));
+        assert!(!colored_header.contains('\u{009b}'));
+        assert!(colored.contains("\x1b["), "status styling must stay intact");
+        assert!(!colored.contains("SGVsbG8="));
+        assert!(!colored.contains("https://evil.example"));
     }
 }

@@ -83,55 +83,66 @@ pub(super) struct PlotBounds {
 }
 
 impl PlotBounds {
-    /// Computes axis bounds padded around `points`, clamping the lower y bound
-    /// at `floor` (`Scale::min()`) so non-negative metrics stay above zero
+    /// Computes axis bounds padded around finite `points`, clamping the lower y
+    /// bound at `floor` (`Scale::min()`) so non-negative metrics stay above zero
     /// while sub-zero temperature series plot accurately without inversion.
+    ///
+    /// Returns `None` if no finite points exist or if the resulting bounds
+    /// cannot form finite, strictly ascending ranges.
     pub(super) fn of(points: &[(f64, f64)], floor: f64) -> Option<Self> {
-        let first = points.first()?;
+        let mut finite = points
+            .iter()
+            .copied()
+            .filter(|(x, y)| x.is_finite() && y.is_finite());
+        let first = finite.next()?;
         let (mut x_min, mut x_max) = (first.0, first.0);
         let (mut y_min, mut y_max) = (first.1, first.1);
 
-        for &(x, y) in points {
+        for (x, y) in finite {
             x_min = x_min.min(x);
             x_max = x_max.max(x);
             y_min = y_min.min(y);
             y_max = y_max.max(y);
         }
 
-        // A flat reading has no range of its own, so one is invented around it
-        // — otherwise the line would sit exactly on an axis bound, and a zero
-        // span would make every point land in the same cell.
-        let span = y_max - y_min;
-        let padding = if span.abs() < f64::EPSILON {
-            (y_max.abs() * 0.1).max(1.0)
+        let (padded_min, padded_max) = padded_y_bounds(y_min, y_max, floor);
+
+        // A chart of one instant still needs a non-zero width to render into.
+        // Expanding backward keeps `x_max` anchored to the newest reading so
+        // live windows stay at "now" and stale windows never invent future ages.
+        let (x_min, x_max) = if x_max - x_min < 1.0 {
+            (x_max - 1.0, x_max)
         } else {
-            span * AXIS_PADDING
+            (x_min, x_max)
         };
 
-        // Never raise the floor above the lowest actual point, so out-of-range
-        // readings still produce valid ascending bounds (`y_min < y_max`).
-        let effective_floor = floor.min(y_min);
-        let padded_min = (y_min - padding).max(effective_floor);
-        let padded_max = (y_max + padding).max(padded_min + 1.0);
+        if !(x_min.is_finite()
+            && x_max.is_finite()
+            && padded_min.is_finite()
+            && padded_max.is_finite()
+            && x_min < x_max
+            && padded_min < padded_max)
+        {
+            return None;
+        }
 
         Some(Self {
             x_min,
-            // The newest point sits at 0; a chart of one instant still needs a
-            // non-zero width to render into.
-            x_max: if x_max - x_min < 1.0 {
-                x_min + 1.0
-            } else {
-                x_max
-            },
+            x_max,
             y_min: padded_min,
             y_max: padded_max,
         })
     }
 
-    /// Oldest and newest, as ages: "2h 15m ago" … "now".
+    /// Oldest, midpoint, and newest ages across `[x_min, x_max]`.
     pub(super) fn x_labels(&self, theme: Theme) -> Vec<Span<'static>> {
-        let oldest = Duration::from_secs_f64(self.x_min.abs());
-        let midpoint = Duration::from_secs_f64(self.x_min.abs() / 2.0);
+        let oldest = safe_age(self.x_min);
+        let midpoint = safe_age(self.x_min / 2.0 + self.x_max / 2.0);
+        let newest = if self.x_max.abs() < 1.0 {
+            "now".to_string()
+        } else {
+            format!("{} ago", format_duration(safe_age(self.x_max)))
+        };
 
         vec![
             Span::styled(
@@ -142,13 +153,13 @@ impl PlotBounds {
                 format!("{} ago", format_duration(midpoint)),
                 theme.muted_style(),
             ),
-            Span::styled("now".to_string(), theme.value_style()),
+            Span::styled(newest, theme.value_style()),
         ]
     }
 
     /// Low, middle, and high of the plotted range.
     pub(super) fn y_labels(&self, theme: Theme, metric: &Metric) -> Vec<Span<'static>> {
-        let middle = (self.y_min + self.y_max) / 2.0;
+        let middle = self.y_min / 2.0 + self.y_max / 2.0;
 
         vec![
             Span::styled(metric.format_reading(self.y_min), theme.muted_style()),
@@ -156,4 +167,33 @@ impl PlotBounds {
             Span::styled(metric.format_reading(self.y_max), theme.value_style()),
         ]
     }
+}
+
+fn padded_y_bounds(y_min: f64, y_max: f64, floor: f64) -> (f64, f64) {
+    // Half-span avoids `y_max - y_min` overflowing to infinity on extreme
+    // finite ranges such as -1e308..1e308.
+    let half_span = y_max / 2.0 - y_min / 2.0;
+    let padding = if half_span.abs() < f64::EPSILON {
+        // A flat reading has no range of its own, so one is invented around
+        // it — otherwise the line would sit exactly on an axis bound, and a
+        // zero span would make every point land in the same cell.
+        (y_max.abs() * 0.1).max(1.0)
+    } else {
+        half_span * (2.0 * AXIS_PADDING)
+    };
+
+    // Never raise the floor above the lowest actual point, so out-of-range
+    // readings still produce valid ascending bounds (`y_min < y_max`).
+    let effective_floor = if floor.is_finite() {
+        floor.min(y_min)
+    } else {
+        y_min
+    };
+    let padded_min = (y_min - padding).max(-f64::MAX).max(effective_floor);
+    let padded_max = (y_max + padding).min(f64::MAX).max(padded_min + 1.0);
+    (padded_min, padded_max)
+}
+
+fn safe_age(seconds_ago: f64) -> Duration {
+    Duration::try_from_secs_f64(seconds_ago.abs()).unwrap_or(Duration::MAX)
 }

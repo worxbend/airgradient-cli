@@ -48,11 +48,15 @@ fn mono_theme_does_not_override_terminal_background() {
 }
 
 #[test]
-fn blend_at_zero_returns_base_and_at_one_returns_tint() {
+fn blend_interpolates_endpoints_and_midpoint_accurately() {
     let base = Color::Rgb(10, 20, 30);
     let tint = Color::Rgb(200, 150, 100);
     assert_eq!(blend(base, tint, 0.0), base);
     assert_eq!(blend(base, tint, 1.0), tint);
+    assert_eq!(
+        blend(Color::Rgb(0, 0, 0), Color::Rgb(255, 255, 255), 0.5),
+        Color::Rgb(128, 128, 128)
+    );
 }
 
 #[test]
@@ -63,14 +67,7 @@ fn blend_passes_through_non_rgb_colors() {
 #[test]
 fn status_color_covers_every_status_distinctly_for_default_theme() {
     let theme = Theme::default_theme();
-    let colors = [
-        theme.status_color(Status::Unknown),
-        theme.status_color(Status::Good),
-        theme.status_color(Status::Moderate),
-        theme.status_color(Status::Elevated),
-        theme.status_color(Status::Unhealthy),
-        theme.status_color(Status::VeryUnhealthy),
-    ];
+    let colors = Status::ALL.map(|status| theme.status_color(status));
     for (i, a) in colors.iter().enumerate() {
         for (j, b) in colors.iter().enumerate() {
             if i != j {

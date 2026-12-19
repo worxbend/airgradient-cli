@@ -1,0 +1,353 @@
+//! Unit tests for CLI parsing, flag resolution, environment seams, help
+//! documentation, and shared stderr error formatting.
+
+mod fetch;
+
+use std::{ffi::OsStr, path::PathBuf, time::Duration};
+
+use clap::{CommandFactory, Parser};
+
+use crate::{
+    device::FetchSettings,
+    device_url::DeviceUrl,
+    output::waybar::{WaybarFormatError, WaybarTemplate},
+};
+
+use super::{
+    Cli, CliError, ConfigCommand,
+    env::{fetch_settings_from, no_color_env_from, recording_path_from},
+    fetch::should_disable_text_color,
+    resolve::{CliAction, FetchAction, OneShotFormat, TuiAction, resolve_action},
+    write_error,
+};
+
+fn parse_cli(args: &[&str]) -> Cli {
+    let mut argv = vec!["airgradient-cli"];
+    argv.extend_from_slice(args);
+    Cli::try_parse_from(argv).expect("test CLI args should parse")
+}
+
+#[test]
+fn recording_path_opt_out_stops_recording_even_when_empty_value() {
+    let path = PathBuf::from("/tmp/airgradient-cli/history.jsonl");
+
+    assert_eq!(recording_path_from(Some(path.clone()), None), Some(path));
+    assert_eq!(
+        recording_path_from(
+            Some(PathBuf::from("/tmp/airgradient-cli/history.jsonl")),
+            Some(OsStr::new("1")),
+        ),
+        None
+    );
+    assert_eq!(
+        recording_path_from(
+            Some(PathBuf::from("/tmp/airgradient-cli/history.jsonl")),
+            Some(OsStr::new("")),
+        ),
+        None
+    );
+    assert_eq!(recording_path_from(None, None), None);
+}
+
+#[test]
+fn no_color_env_follows_non_empty_convention_and_wires_into_text_color_policy() {
+    assert!(!no_color_env_from(None));
+    assert!(!no_color_env_from(Some(OsStr::new(""))));
+    assert!(no_color_env_from(Some(OsStr::new("1"))));
+    assert!(no_color_env_from(Some(OsStr::new("0"))));
+    assert!(no_color_env_from(Some(OsStr::new("true"))));
+
+    // Color is enabled only when `--no-color` is absent, stdout is a TTY, and
+    // `NO_COLOR` is unset/empty.
+    assert!(!should_disable_text_color(false, true, false));
+    assert!(should_disable_text_color(true, true, false));
+    assert!(should_disable_text_color(false, false, false));
+    assert!(should_disable_text_color(false, true, true));
+}
+
+#[test]
+fn fetch_settings_from_parses_default_valid_and_invalid_overrides() {
+    assert_eq!(
+        fetch_settings_from(None).expect("unset override should use default"),
+        FetchSettings::default()
+    );
+    assert_eq!(
+        fetch_settings_from(Some("250")).expect("numeric override should parse"),
+        FetchSettings::new(Duration::from_millis(250))
+    );
+
+    for invalid in ["", "abc", "-10"] {
+        let err = fetch_settings_from(Some(invalid)).expect_err("invalid timeout should fail");
+        assert!(
+            matches!(err, CliError::InvalidFetchTimeoutOverride { ref value, .. } if value == invalid),
+            "input={invalid:?}, got {err:?}"
+        );
+    }
+}
+
+#[test]
+fn verbose_flag_is_global_across_subcommands() {
+    assert_eq!(parse_cli(&["fetch", "-v"]).verbose, 1);
+    assert_eq!(parse_cli(&["fetch", "-vv"]).verbose, 2);
+    assert_eq!(parse_cli(&["fetch", "-v", "-v"]).verbose, 2);
+    assert_eq!(parse_cli(&["-vv", "fetch"]).verbose, 2);
+    assert_eq!(parse_cli(&["config", "show", "-v"]).verbose, 1);
+    assert_eq!(parse_cli(&["config", "show", "-vv"]).verbose, 2);
+    assert_eq!(parse_cli(&["themes", "-v"]).verbose, 1);
+}
+
+#[test]
+fn help_documents_all_cli_options_and_subcommands() {
+    Cli::command().debug_assert();
+    let mut cmd = Cli::command();
+
+    let top_help = cmd.render_help().to_string();
+    for phrase in [
+        "Device URL for this run",
+        "TUI refresh interval",
+        "TUI theme id",
+        "Path to the shared config file",
+        "Emit JSON",
+        "Waybar JSON",
+        "Disable ANSI color",
+        "Increase diagnostic verbosity",
+        "Open the live interactive TUI dashboard",
+        "Inspect or update the shared config file",
+        "Fetch current readings once",
+        "List built-in TUI theme ids",
+    ] {
+        assert!(
+            top_help.contains(phrase),
+            "top-level --help missing {phrase:?}:\n{top_help}"
+        );
+    }
+
+    let config_help = cmd
+        .find_subcommand_mut("config")
+        .expect("config subcommand")
+        .render_help()
+        .to_string();
+    for phrase in [
+        "Print the resolved config file path",
+        "Print the effective config as JSON",
+        "Save a device base URL",
+        "Save a TUI refresh interval",
+        "Save a TUI theme id",
+    ] {
+        assert!(
+            config_help.contains(phrase),
+            "config --help missing {phrase:?}:\n{config_help}"
+        );
+    }
+}
+
+#[test]
+fn resolve_action_builds_typed_actions_for_valid_invocations() {
+    assert_eq!(
+        resolve_action(parse_cli(&[])).expect("default fetch should resolve"),
+        CliAction::Fetch(FetchAction {
+            url_override: None,
+            config_path: None,
+            format: OneShotFormat::Text { no_color: false },
+            verbose: 0,
+        })
+    );
+
+    assert_eq!(
+        resolve_action(parse_cli(&["--no-color", "--url", "192.168.1.10"]))
+            .expect("text fetch should resolve"),
+        CliAction::Fetch(FetchAction {
+            url_override: Some("192.168.1.10".to_owned()),
+            config_path: None,
+            format: OneShotFormat::Text { no_color: true },
+            verbose: 0,
+        })
+    );
+
+    assert_eq!(
+        resolve_action(parse_cli(&["fetch", "--json", "-v"])).expect("json fetch should resolve"),
+        CliAction::Fetch(FetchAction {
+            url_override: None,
+            config_path: None,
+            format: OneShotFormat::Json,
+            verbose: 1,
+        })
+    );
+
+    let expected_template = WaybarTemplate::parse("{aqi}").expect("valid template");
+    assert_eq!(
+        resolve_action(parse_cli(&[
+            "-vv",
+            "--waybar",
+            "--waybar-format",
+            "{aqi}",
+            "fetch",
+            "--waybar-format",
+            "{aqi}",
+        ]))
+        .expect("matching duplicate templates should resolve"),
+        CliAction::Fetch(FetchAction {
+            url_override: None,
+            config_path: None,
+            format: OneShotFormat::Waybar {
+                template: Some(expected_template),
+            },
+            verbose: 2,
+        })
+    );
+
+    assert_eq!(
+        resolve_action(parse_cli(&[
+            "--tui",
+            "--refresh",
+            "15",
+            "--url",
+            "airgradient.local",
+            "--theme",
+            "nord",
+        ]))
+        .expect("tui action should resolve"),
+        CliAction::Tui(TuiAction {
+            config_path: None,
+            url_override: Some("airgradient.local".to_owned()),
+            refresh_override_secs: Some(15),
+            theme_override: Some("nord".to_owned()),
+        })
+    );
+
+    assert_eq!(
+        resolve_action(parse_cli(&["config", "path"])).expect("config path should resolve"),
+        CliAction::Config {
+            command: ConfigCommand::Path,
+            config_path: None,
+        }
+    );
+    assert_eq!(
+        resolve_action(parse_cli(&["themes"])).expect("themes should resolve"),
+        CliAction::Themes
+    );
+}
+
+#[test]
+fn resolve_action_rejects_theme_outside_tui() {
+    for args in [
+        vec!["--theme", "nord"],
+        vec!["--theme", "nord", "fetch"],
+        vec!["--theme", "nord", "config", "show"],
+        vec!["--theme", "nord", "themes"],
+        vec!["--theme", "nord", "--waybar-format", "{bad}"],
+    ] {
+        assert!(
+            matches!(
+                resolve_action(parse_cli(&args)),
+                Err(CliError::ThemeRequiresTui)
+            ),
+            "args={args:?}"
+        );
+    }
+}
+
+#[test]
+fn resolve_action_checks_mode_and_subcommand_conflicts_before_parsing_waybar_format() {
+    assert!(matches!(
+        resolve_action(parse_cli(&[
+            "--tui",
+            "--waybar",
+            "--waybar-format",
+            "{bad}"
+        ])),
+        Err(CliError::WaybarUnsupportedForTui)
+    ));
+    assert!(matches!(
+        resolve_action(parse_cli(&["--tui", "--waybar-format", "{bad}"])),
+        Err(CliError::WaybarFormatRequiresWaybar)
+    ));
+    assert!(matches!(
+        resolve_action(parse_cli(&["--tui", "fetch", "--waybar-format", "{bad}"])),
+        Err(CliError::SubcommandUnsupportedWithTui)
+    ));
+    assert!(matches!(
+        resolve_action(parse_cli(&[
+            "--waybar",
+            "--waybar-format",
+            "{bad}",
+            "config",
+            "show",
+        ])),
+        Err(CliError::WaybarUnsupportedForConfig)
+    ));
+    assert!(matches!(
+        resolve_action(parse_cli(&["--waybar-format", "{bad}", "config", "show"])),
+        Err(CliError::WaybarFormatRequiresWaybar)
+    ));
+    assert!(matches!(
+        resolve_action(parse_cli(&[
+            "--waybar",
+            "--waybar-format",
+            "{bad}",
+            "themes",
+        ])),
+        Err(CliError::WaybarUnsupportedForThemes)
+    ));
+    assert!(matches!(
+        resolve_action(parse_cli(&["--waybar-format", "{bad}", "themes"])),
+        Err(CliError::WaybarFormatRequiresWaybar)
+    ));
+    assert!(matches!(
+        resolve_action(parse_cli(&[
+            "--json",
+            "--waybar",
+            "--waybar-format",
+            "{bad}",
+        ])),
+        Err(CliError::WaybarConflictsWithJson)
+    ));
+    assert!(matches!(
+        resolve_action(parse_cli(&["--waybar-format", "{bad}"])),
+        Err(CliError::WaybarFormatRequiresWaybar)
+    ));
+    assert!(matches!(
+        resolve_action(parse_cli(&[
+            "--waybar",
+            "--waybar-format",
+            "{aqi}",
+            "fetch",
+            "--waybar-format",
+            "{co2}",
+        ])),
+        Err(CliError::WaybarFormatConflict)
+    ));
+    assert!(matches!(
+        resolve_action(parse_cli(&["--waybar", "--waybar-format", "{bad}"])),
+        Err(CliError::WaybarFormat(WaybarFormatError::UnknownPlaceholder(name))) if name == "bad"
+    ));
+}
+
+#[test]
+fn write_error_formats_verbosity_levels_and_sanitizes_control_sequences() {
+    let error = CliError::DeviceUrl(
+        DeviceUrl::parse("http://\x1b]52;c;SGVsbG8=\x07[::1").expect_err("invalid url"),
+    );
+
+    let render = |verbose| {
+        let mut buf = Vec::new();
+        write_error(&mut buf, &error, verbose).expect("write to Vec succeeds");
+        String::from_utf8(buf).expect("valid utf8")
+    };
+
+    let quiet = render(0);
+    assert!(quiet.starts_with("error: invalid device URL"), "{quiet}");
+    assert!(!quiet.contains("caused by:"), "{quiet}");
+    assert!(!quiet.contains("debug:"), "{quiet}");
+    assert!(!quiet.contains('\x1b') && !quiet.contains("SGVsbG8="));
+
+    let verbose = render(1);
+    assert!(verbose.contains("caused by:\n  1:"), "{verbose}");
+    assert!(!verbose.contains("debug:"), "{verbose}");
+    assert!(!verbose.contains('\x1b'));
+
+    let very_verbose = render(2);
+    assert!(very_verbose.contains("caused by:\n  1:"), "{very_verbose}");
+    assert!(very_verbose.contains("debug: DeviceUrl("), "{very_verbose}");
+    assert!(!very_verbose.contains('\x1b'));
+}

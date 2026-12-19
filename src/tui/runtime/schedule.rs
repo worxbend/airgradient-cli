@@ -1,11 +1,13 @@
 //! When the next automatic refresh is due, and the clock that decides.
 
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
-/// The loop's read of wall-clock time, injected so tests can drive refresh
-/// deadlines deterministically instead of sleeping.
+/// The loop's read of monotonic and wall-clock time, injected so tests can
+/// drive refresh, splash, animation, and alert deadlines deterministically
+/// instead of sleeping.
 pub(super) trait RuntimeClock {
     fn now(&mut self) -> Instant;
+    fn system_now(&mut self) -> SystemTime;
 }
 
 pub(super) struct SystemClock;
@@ -13,6 +15,10 @@ pub(super) struct SystemClock;
 impl RuntimeClock for SystemClock {
     fn now(&mut self) -> Instant {
         Instant::now()
+    }
+
+    fn system_now(&mut self) -> SystemTime {
+        SystemTime::now()
     }
 }
 

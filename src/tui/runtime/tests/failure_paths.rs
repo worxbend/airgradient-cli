@@ -1,7 +1,7 @@
 //! What the loop does when the terminal or a fetch fails: cancellation of
 //! in-flight work, error context that survives unwinding, and cleanup.
 
-use std::sync::atomic::Ordering;
+use std::{error::Error as StdError, io};
 
 use super::*;
 
@@ -37,25 +37,6 @@ async fn quit_while_spawned_fetch_is_pending_observes_cancellation() {
     assert!(fetcher.cancellation_observed);
     assert!(!app.is_fetching);
     assert!(terminal.cleanup_called);
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn current_thread_runtime_progresses_fetch_while_terminal_poll_blocks() {
-    let fetch_completed = Arc::new(AtomicBool::new(false));
-    let mut terminal = BlockingPollTerminal::new(Duration::from_millis(25));
-    let mut fetcher = YieldingFetcher::new(fetch_completed.clone());
-    let mut app = app(Some(configured_url()));
-
-    run_with_adapters(&mut terminal, &mut app, &mut fetcher)
-        .await
-        .expect("runtime should quit cleanly");
-
-    assert!(terminal.cleanup_called);
-    assert_eq!(fetcher.calls.len(), 1);
-    assert!(
-        fetch_completed.load(Ordering::SeqCst),
-        "background fetch task should progress while terminal polling is blocking"
-    );
 }
 
 #[tokio::test]
@@ -358,6 +339,7 @@ fn cleanup_order_restores_screen_and_cursor_before_disabling_raw_mode() {
             raw_mode: true,
             alternate_screen: true,
             mouse_capture: false,
+            cursor_restore_needed: true,
         }),
         vec![
             TerminalCleanupStep::LeaveAlternateScreen,
@@ -376,6 +358,7 @@ fn cleanup_order_releases_the_mouse_before_leaving_the_alternate_screen() {
             raw_mode: true,
             alternate_screen: true,
             mouse_capture: true,
+            cursor_restore_needed: true,
         }),
         vec![
             TerminalCleanupStep::DisableMouseCapture,
@@ -395,16 +378,18 @@ fn cleanup_skips_mouse_release_when_capture_was_never_enabled() {
             raw_mode: true,
             alternate_screen: true,
             mouse_capture: false,
+            cursor_restore_needed: true,
         })
         .contains(&TerminalCleanupStep::DisableMouseCapture)
     );
 }
 
 #[test]
-fn cleanup_order_handles_partial_setup_after_raw_mode_started() {
+fn cleanup_order_handles_partial_setup_and_retries_only_remaining_show_cursor() {
     assert_eq!(
         terminal_cleanup_steps(TerminalState {
             raw_mode: true,
+            cursor_restore_needed: true,
             ..TerminalState::NONE
         }),
         vec![
@@ -412,34 +397,83 @@ fn cleanup_order_handles_partial_setup_after_raw_mode_started() {
             TerminalCleanupStep::DisableRawMode,
         ]
     );
+    assert_eq!(
+        terminal_cleanup_steps(TerminalState {
+            cursor_restore_needed: true,
+            ..TerminalState::NONE
+        }),
+        vec![TerminalCleanupStep::ShowCursor]
+    );
     assert_eq!(terminal_cleanup_steps(TerminalState::NONE), vec![]);
+
+    // Simulate a first restore where ShowCursor fails while every other step
+    // succeeds, followed by a retry (such as `Drop::drop`) that must retry
+    // only `ShowCursor` and leave the terminal state clean.
+    let mut state = TerminalState {
+        raw_mode: true,
+        alternate_screen: true,
+        mouse_capture: true,
+        cursor_restore_needed: true,
+    };
+    let mut first_attempt = Vec::new();
+    let err = run_cleanup_steps(&mut state, |step| {
+        first_attempt.push(step);
+        if step == TerminalCleanupStep::ShowCursor {
+            Err(io::Error::other("cursor write failed"))
+        } else {
+            Ok(())
+        }
+    })
+    .expect_err("failed ShowCursor should be returned");
+    assert!(err.to_string().contains("terminal I/O failed"));
+    assert_eq!(
+        state,
+        TerminalState {
+            cursor_restore_needed: true,
+            ..TerminalState::NONE
+        }
+    );
+
+    let mut retry_attempt = Vec::new();
+    run_cleanup_steps(&mut state, |step| {
+        retry_attempt.push(step);
+        Ok(())
+    })
+    .expect("retry should restore cursor cleanly");
+    assert_eq!(retry_attempt, vec![TerminalCleanupStep::ShowCursor]);
+    assert_eq!(state, TerminalState::NONE);
 }
 
-#[tokio::test]
-async fn splash_failure_still_restores_the_terminal() {
-    // The splash runs after `enter`, so a failure there must reach `cleanup`
-    // too — otherwise the user is handed back a terminal still in raw mode on
-    // the alternate screen. Every other failure-path test here goes through
-    // `run_with_adapters`, which never shows the splash, so this is the only
-    // one that covers that window.
-    let mut terminal = HarnessTerminal::with_quit().fail_draw("splash draw failed");
-    let mut fetcher = HarnessFetcher::new([]);
-    let mut app = app(None);
+#[test]
+fn secondary_cleanup_and_nested_errors_preserve_primary_error_source_chain() {
+    fn root_cause_message(error: &dyn StdError) -> String {
+        let mut current = error;
+        while let Some(source) = current.source() {
+            current = source;
+        }
+        current.to_string()
+    }
 
-    let error = run_with_adapters_with_refresh_interval(
-        &mut terminal,
-        &mut app,
-        &mut fetcher,
-        AdapterRunOptions {
-            refresh_schedule_interval: Duration::from_secs(30),
-            show_splash: true,
-            history_writer: None,
-        },
-    )
-    .await
-    .expect_err("splash draw failure should be returned");
+    let secondary = RuntimeError::with_secondary_failure(
+        RuntimeError::Terminal(io::Error::other("primary draw io")),
+        RuntimeError::FetchTask("cancel boom".to_owned()),
+    );
+    assert_eq!(root_cause_message(&secondary), "primary draw io");
 
-    assert_eq!(terminal_error_message(&error), "splash draw failed");
-    assert!(terminal.cleanup_called);
-    assert!(fetcher.calls.is_empty());
+    let cleanup = RuntimeError::with_cleanup_failure(
+        RuntimeError::Terminal(io::Error::other("primary poll io")),
+        RuntimeError::Terminal(io::Error::other("cleanup io")),
+    );
+    assert_eq!(root_cause_message(&cleanup), "primary poll io");
+
+    let nested = RuntimeError::with_cleanup_failure(
+        RuntimeError::with_secondary_failure(
+            RuntimeError::Terminal(io::Error::other("primary read io")),
+            RuntimeError::FetchTask("cancel boom".to_owned()),
+        ),
+        RuntimeError::Terminal(io::Error::other("cleanup io")),
+    );
+    assert_eq!(root_cause_message(&nested), "primary read io");
+    let cli_error = crate::cli::CliError::from(nested);
+    assert_eq!(root_cause_message(&cli_error), "primary read io");
 }

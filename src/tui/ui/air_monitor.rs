@@ -61,7 +61,7 @@ pub(super) fn render_advanced_dashboard(frame: &mut Frame<'_>, area: Rect, app: 
         "OVERVIEW",
         "Air quality / indoor comfort",
     );
-    let aqi_history = app.metric_history(metrics.aqi().key);
+    let aqi_history = app.metric_history_for(MetricId::Aqi);
     render_air_monitor_hero_row(frame, hero, app, metrics.aqi(), &metrics, &aqi_history);
     render_section(
         frame,

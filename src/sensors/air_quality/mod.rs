@@ -77,18 +77,16 @@ const NOX_KEYS: &[&str] = &["noxIndex", "nox", "nox_index"];
 
 // Parser domain limits reject impossible transport/glitch values before they reach
 // shared presentation. The caps intentionally sit above normal threshold ranges.
-const MAX_AQI: f64 = 500.0;
-const MAX_CO2_PPM: f64 = 40_000.0;
-const MAX_TVOC_INDEX: f64 = 500.0;
-const MAX_NOX_INDEX: f64 = 500.0;
-const MAX_PM_MASS_UG_M3: f64 = 1_000.0;
-const MAX_PM03_COUNT_PER_DL: f64 = 1_000_000.0;
-const MIN_TEMPERATURE_C: f64 = -40.0;
-const MAX_TEMPERATURE_C: f64 = 85.0;
-const MIN_HUMIDITY_PERCENT: f64 = 0.0;
-const MAX_HUMIDITY_PERCENT: f64 = 100.0;
+pub(super) const AQI_BOUNDS: (f64, f64) = (0.0, 500.0);
+pub(super) const CO2_BOUNDS: (f64, f64) = (0.0, 40_000.0);
+pub(super) const TVOC_BOUNDS: (f64, f64) = (0.0, 500.0);
+pub(super) const NOX_BOUNDS: (f64, f64) = (0.0, 500.0);
+pub(super) const PM_MASS_BOUNDS: (f64, f64) = (0.0, 1_000.0);
+pub(super) const PM03_COUNT_BOUNDS: (f64, f64) = (0.0, 1_000_000.0);
+pub(super) const TEMPERATURE_BOUNDS: (f64, f64) = (-40.0, 85.0);
+pub(super) const HUMIDITY_BOUNDS: (f64, f64) = (0.0, 100.0);
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Serialize, Default)]
 pub struct SensorSnapshot {
     pub aqi: Option<f64>,
     pub co2: Option<f64>,
@@ -102,31 +100,87 @@ pub struct SensorSnapshot {
     pub humidity: Option<f64>,
 }
 
+/// Wire shape for [`SensorSnapshot`] deserialization so every persisted or
+/// externally supplied snapshot passes through [`SensorSnapshot::sanitized`].
+#[derive(Deserialize)]
+struct RawSensorSnapshot {
+    aqi: Option<f64>,
+    co2: Option<f64>,
+    pm25: Option<f64>,
+    pm1: Option<f64>,
+    pm10: Option<f64>,
+    pm03_count: Option<f64>,
+    tvoc: Option<f64>,
+    nox: Option<f64>,
+    temperature_c: Option<f64>,
+    humidity: Option<f64>,
+}
+
+impl<'de> Deserialize<'de> for SensorSnapshot {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = RawSensorSnapshot::deserialize(deserializer)?;
+        Ok(Self {
+            aqi: raw.aqi,
+            co2: raw.co2,
+            pm25: raw.pm25,
+            pm1: raw.pm1,
+            pm10: raw.pm10,
+            pm03_count: raw.pm03_count,
+            tvoc: raw.tvoc,
+            nox: raw.nox,
+            temperature_c: raw.temperature_c,
+            humidity: raw.humidity,
+        }
+        .sanitized())
+    }
+}
+
 impl SensorSnapshot {
+    /// Returns a copy with every field validated against the physical sensor
+    /// domain bounds: non-finite or out-of-range values become `None`, and
+    /// negative zero (`-0.0`) is canonicalized to `0.0`.
+    pub fn sanitized(&self) -> Self {
+        Self {
+            aqi: sanitize_bound(self.aqi, AQI_BOUNDS),
+            co2: sanitize_bound(self.co2, CO2_BOUNDS),
+            pm25: sanitize_bound(self.pm25, PM_MASS_BOUNDS),
+            pm1: sanitize_bound(self.pm1, PM_MASS_BOUNDS),
+            pm10: sanitize_bound(self.pm10, PM_MASS_BOUNDS),
+            pm03_count: sanitize_bound(self.pm03_count, PM03_COUNT_BOUNDS),
+            tvoc: sanitize_bound(self.tvoc, TVOC_BOUNDS),
+            nox: sanitize_bound(self.nox, NOX_BOUNDS),
+            temperature_c: sanitize_bound(self.temperature_c, TEMPERATURE_BOUNDS),
+            humidity: sanitize_bound(self.humidity, HUMIDITY_BOUNDS),
+        }
+    }
+
     pub fn from_airgradient_payload(payload: &Value) -> Self {
         let corrected_particulates = display_shows_compensated_particulates(payload);
         // The one reading whose source is a runtime choice, so the switch is
         // read here rather than passed down into a helper as a flag.
         let particulate = |compensated_keys, raw_keys| {
             if corrected_particulates {
-                preferred_value(payload, compensated_keys, raw_keys, 0.0, MAX_PM_MASS_UG_M3)
+                preferred_value(payload, compensated_keys, raw_keys, PM_MASS_BOUNDS)
             } else {
-                find_bounded_number(payload, raw_keys, 0.0, MAX_PM_MASS_UG_M3)
+                find_bounded_number(payload, raw_keys, PM_MASS_BOUNDS)
             }
         };
 
         let pm25 = particulate(PM25_COMPENSATED_KEYS, PM25_KEYS);
-        let explicit_aqi = find_bounded_number(payload, AQI_KEYS, 0.0, MAX_AQI);
+        let explicit_aqi = find_bounded_number(payload, AQI_KEYS, AQI_BOUNDS);
 
         Self {
             aqi: explicit_aqi.or_else(|| pm25.map(us_aqi_from_pm25)),
-            co2: find_bounded_number(payload, CO2_KEYS, 0.0, MAX_CO2_PPM),
+            co2: find_bounded_number(payload, CO2_KEYS, CO2_BOUNDS),
             pm25,
             pm1: particulate(PM1_COMPENSATED_KEYS, PM1_KEYS),
             pm10: particulate(PM10_COMPENSATED_KEYS, PM10_KEYS),
-            pm03_count: find_bounded_number(payload, PM03_COUNT_KEYS, 0.0, MAX_PM03_COUNT_PER_DL),
-            tvoc: find_bounded_number(payload, TVOC_KEYS, 0.0, MAX_TVOC_INDEX),
-            nox: find_bounded_number(payload, NOX_KEYS, 0.0, MAX_NOX_INDEX),
+            pm03_count: find_bounded_number(payload, PM03_COUNT_KEYS, PM03_COUNT_BOUNDS),
+            tvoc: find_bounded_number(payload, TVOC_KEYS, TVOC_BOUNDS),
+            nox: find_bounded_number(payload, NOX_KEYS, NOX_BOUNDS),
             // Temperature and humidity always prefer the corrected reading:
             // the firmware's display switch is documented as covering the
             // particulate values only.
@@ -134,18 +188,27 @@ impl SensorSnapshot {
                 payload,
                 TEMPERATURE_COMPENSATED_KEYS,
                 TEMPERATURE_KEYS,
-                MIN_TEMPERATURE_C,
-                MAX_TEMPERATURE_C,
+                TEMPERATURE_BOUNDS,
             ),
             humidity: preferred_value(
                 payload,
                 HUMIDITY_COMPENSATED_KEYS,
                 HUMIDITY_KEYS,
-                MIN_HUMIDITY_PERCENT,
-                MAX_HUMIDITY_PERCENT,
+                HUMIDITY_BOUNDS,
             ),
         }
     }
+}
+
+pub(super) fn sanitize_bound(value: Option<f64>, bounds: (f64, f64)) -> Option<f64> {
+    let (min, max) = bounds;
+    value
+        .filter(|v| v.is_finite() && (min..=max).contains(v))
+        .map(canonicalize_zero)
+}
+
+fn canonicalize_zero(value: f64) -> f64 {
+    if value == 0.0 { 0.0 } else { value }
 }
 
 /// Reads a measurement the firmware reports twice — raw and corrected —
@@ -162,11 +225,10 @@ fn preferred_value(
     payload: &Value,
     compensated_keys: &[&str],
     raw_keys: &[&str],
-    min: f64,
-    max: f64,
+    bounds: (f64, f64),
 ) -> Option<f64> {
-    find_bounded_number(payload, compensated_keys, min, max)
-        .or_else(|| find_bounded_number(payload, raw_keys, min, max))
+    find_bounded_number(payload, compensated_keys, bounds)
+        .or_else(|| find_bounded_number(payload, raw_keys, bounds))
 }
 
 /// Whether to report the corrected particulate readings, mirroring what the
@@ -186,13 +248,11 @@ fn display_shows_compensated_particulates(payload: &Value) -> bool {
 /// Finds a boolean anywhere in the payload, accepting the `"true"`/`"false"`
 /// strings some firmware revisions emit for the same field.
 fn find_bool(value: &Value, wanted: &str) -> Option<bool> {
-    let matcher = KeyMatcher::new(wanted);
-
     match value {
         Value::Object(map) => map
             .iter()
-            .find(|(key, _)| matcher.matches(key))
-            .and_then(|(_, found)| value_as_bool(found))
+            .filter(|(key, _)| keys_match(wanted, key))
+            .find_map(|(_, found)| value_as_bool(found))
             .or_else(|| {
                 map.values()
                     .filter(|child| matches!(child, Value::Object(_) | Value::Array(_)))
@@ -205,12 +265,17 @@ fn find_bool(value: &Value, wanted: &str) -> Option<bool> {
 
 fn value_as_bool(value: &Value) -> Option<bool> {
     match value {
-        Value::Bool(value) => Some(*value),
-        Value::String(text) => match text.trim().to_ascii_lowercase().as_str() {
-            "true" => Some(true),
-            "false" => Some(false),
-            _ => None,
-        },
+        Value::Bool(flag) => Some(*flag),
+        Value::String(text) => {
+            let trimmed = text.trim();
+            if trimmed.eq_ignore_ascii_case("true") {
+                Some(true)
+            } else if trimmed.eq_ignore_ascii_case("false") {
+                Some(false)
+            } else {
+                None
+            }
+        }
         _ => None,
     }
 }
@@ -244,25 +309,16 @@ pub fn us_aqi_from_pm25(pm25: f64) -> f64 {
 }
 
 /// Finds the first number in `value` reachable under any of `keys` and within
-/// `min..=max`, searching nested objects and arrays.
-fn find_bounded_number(value: &Value, keys: &[&str], min: f64, max: f64) -> Option<f64> {
-    // The comparison forms of the wanted keys are built once here rather than
-    // inside the match. They are derived from a `const` table, so recomputing
-    // them for every key of every nested object -- which is what happens when
-    // the derivation lives in the comparison itself -- allocates thousands of
-    // short-lived strings per payload, on every refresh tick.
-    let matchers: Vec<KeyMatcher> = keys.iter().map(|key| KeyMatcher::new(key)).collect();
+/// `bounds.0..=bounds.1`, searching nested objects and arrays.
+fn find_bounded_number(value: &Value, keys: &[&str], bounds: (f64, f64)) -> Option<f64> {
+    let (min, max) = bounds;
 
-    find_matching_number(value, &matchers, min, max)
-}
-
-fn find_matching_number(value: &Value, matchers: &[KeyMatcher], min: f64, max: f64) -> Option<f64> {
     match value {
         Value::Object(map) => {
-            for matcher in matchers {
+            for &wanted in keys {
                 if let Some(found) = map
                     .iter()
-                    .filter(|(key, _)| matcher.matches(key))
+                    .filter(|(key, _)| keys_match(wanted, key))
                     .filter_map(|(_, value)| value_as_number(value))
                     .find(|value| (min..=max).contains(value))
                 {
@@ -272,82 +328,69 @@ fn find_matching_number(value: &Value, matchers: &[KeyMatcher], min: f64, max: f
 
             map.values().find_map(|child| {
                 matches!(child, Value::Object(_) | Value::Array(_))
-                    .then(|| find_matching_number(child, matchers, min, max))
+                    .then(|| find_bounded_number(child, keys, bounds))
                     .flatten()
             })
         }
         Value::Array(items) => items
             .iter()
-            .find_map(|child| find_matching_number(child, matchers, min, max)),
+            .find_map(|child| find_bounded_number(child, keys, bounds)),
         _ => None,
     }
 }
 
 fn value_as_number(value: &Value) -> Option<f64> {
-    match value {
-        Value::Number(number) => number.as_f64().filter(|value| value.is_finite()),
-        Value::String(text) => text
-            .trim()
-            .parse::<f64>()
-            .ok()
-            .filter(|value| value.is_finite()),
+    let parsed = match value {
+        Value::Number(number) => number.as_f64(),
+        Value::String(text) => text.trim().parse::<f64>().ok(),
         _ => None,
+    };
+    parsed
+        .filter(|value| value.is_finite())
+        .map(canonicalize_zero)
+}
+
+/// Compares a wanted key against a payload key without heap allocation.
+///
+/// Both the ASCII-alphanumeric lowercase stream and the ordered digit runs
+/// must match, so `pm02` matches `pm_02` and `PM 02` without matching `pm2`
+/// or `pm025`.
+fn keys_match(expected: &str, actual: &str) -> bool {
+    actual.eq_ignore_ascii_case(expected)
+        || (normalized_bytes(expected).eq(normalized_bytes(actual))
+            && NumericRuns::new(expected).eq(NumericRuns::new(actual)))
+}
+
+fn normalized_bytes(key: &str) -> impl Iterator<Item = u8> + '_ {
+    key.bytes()
+        .filter(u8::is_ascii_alphanumeric)
+        .map(|byte| byte.to_ascii_lowercase())
+}
+
+/// Yields consecutive ASCII digit runs from a key slice with zero allocation.
+struct NumericRuns<'a> {
+    rest: &'a str,
+}
+
+impl<'a> NumericRuns<'a> {
+    fn new(key: &'a str) -> Self {
+        Self { rest: key }
     }
 }
 
-/// One wanted key, with the two derived forms a comparison needs already
-/// computed: the letters-and-digits-only lowercase form, and the runs of
-/// digits in order. Both are compared so that `pm02` matches `pm_02` and
-/// `PM 02` but not `pm2` or `pm025`.
-struct KeyMatcher<'a> {
-    expected: &'a str,
-    normalized: String,
-    numeric_runs: Vec<&'a str>,
-}
+impl<'a> Iterator for NumericRuns<'a> {
+    type Item = &'a str;
 
-impl<'a> KeyMatcher<'a> {
-    fn new(expected: &'a str) -> Self {
-        Self {
-            expected,
-            normalized: normalized_key(expected),
-            numeric_runs: numeric_runs(expected),
-        }
+    fn next(&mut self) -> Option<Self::Item> {
+        let bytes = self.rest.as_bytes();
+        let start = bytes.iter().position(u8::is_ascii_digit)?;
+        let after_start = &bytes[start..];
+        let len = after_start
+            .iter()
+            .position(|byte| !byte.is_ascii_digit())
+            .unwrap_or(after_start.len());
+        let run = &self.rest[start..start + len];
+        self.rest = &self.rest[start + len..];
+        Some(run)
     }
-
-    fn matches(&self, actual: &str) -> bool {
-        actual.eq_ignore_ascii_case(self.expected)
-            || (normalized_key(actual) == self.normalized
-                && numeric_runs(actual) == self.numeric_runs)
-    }
-}
-
-fn normalized_key(key: &str) -> String {
-    key.chars()
-        .filter(|character| character.is_ascii_alphanumeric())
-        .flat_map(char::to_lowercase)
-        .collect()
-}
-
-/// The runs of consecutive digits in `key`, in order, as slices of `key`
-/// itself so that no allocation per run is needed.
-fn numeric_runs(key: &str) -> Vec<&str> {
-    let mut runs = Vec::new();
-    let mut start = None;
-
-    for (index, character) in key.char_indices() {
-        match (character.is_ascii_digit(), start) {
-            (true, None) => start = Some(index),
-            (false, Some(begin)) => {
-                runs.push(&key[begin..index]);
-                start = None;
-            }
-            _ => {}
-        }
-    }
-
-    if let Some(begin) = start {
-        runs.push(&key[begin..]);
-    }
-
-    runs
 }

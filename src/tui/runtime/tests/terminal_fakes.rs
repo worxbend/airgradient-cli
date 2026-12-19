@@ -11,6 +11,7 @@ use std::{
     collections::VecDeque,
     io,
     rc::Rc,
+    sync::mpsc::Receiver,
     time::{Duration, Instant},
 };
 
@@ -47,6 +48,7 @@ pub(super) struct HarnessTerminal {
     pub(super) read_error: Option<io::Error>,
     pub(super) cleanup_error: Option<io::Error>,
     pub(super) calls: Vec<RuntimeCall>,
+    pub(super) read_modes: Vec<InputMode>,
     pub(super) drawn_errors: Vec<Option<String>>,
     pub(super) cleanup_called: bool,
     /// What `hit_test` should report, standing in for the geometry a real
@@ -67,6 +69,7 @@ impl HarnessTerminal {
             read_error: None,
             cleanup_error: None,
             calls: Vec::new(),
+            read_modes: Vec::new(),
             drawn_errors: Vec::new(),
             cleanup_called: false,
             hit: None,
@@ -149,8 +152,9 @@ impl TerminalRuntime for HarnessTerminal {
         Ok(!self.events.is_empty())
     }
 
-    async fn read_event(&mut self, _mode: InputMode) -> Result<RuntimeEvent, RuntimeError> {
+    async fn read_event(&mut self, mode: InputMode) -> Result<RuntimeEvent, RuntimeError> {
         self.calls.push(RuntimeCall::Read);
+        self.read_modes.push(mode);
         if let Some(duration) = self.read_advances.pop_front() {
             self.advance_clock(duration);
         }
@@ -176,14 +180,14 @@ impl TerminalRuntime for HarnessTerminal {
 
 #[derive(Debug)]
 pub(super) struct BlockingPollTerminal {
-    pub(super) poll_delay: Duration,
+    pub(super) signal_rx: Option<Receiver<()>>,
     pub(super) cleanup_called: bool,
 }
 
 impl BlockingPollTerminal {
-    pub(super) fn new(poll_delay: Duration) -> Self {
+    pub(super) fn new(signal_rx: Receiver<()>) -> Self {
         Self {
-            poll_delay,
+            signal_rx: Some(signal_rx),
             cleanup_called: false,
         }
     }
@@ -199,10 +203,19 @@ impl TerminalRuntime for BlockingPollTerminal {
     }
 
     async fn poll_event(&mut self, _timeout: Duration) -> Result<bool, RuntimeError> {
-        let poll_delay = self.poll_delay;
+        let Some(signal_rx) = self.signal_rx.take() else {
+            return Ok(true);
+        };
         blocking_terminal_call(move || {
-            std::thread::sleep(poll_delay);
-            Ok(true)
+            signal_rx
+                .recv_timeout(Duration::from_secs(5))
+                .map(|()| true)
+                .map_err(|error| {
+                    io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        format!("timed out waiting for background fetch signal: {error}"),
+                    )
+                })
         })
         .await
     }

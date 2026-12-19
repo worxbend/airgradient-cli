@@ -36,6 +36,7 @@ pub(super) struct FetchAction {
     pub url_override: Option<String>,
     pub config_path: Option<PathBuf>,
     pub format: OneShotFormat,
+    pub verbose: u8,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -68,21 +69,28 @@ pub(super) fn resolve_action(cli: Cli) -> Result<CliAction, CliError> {
         return resolve_tui(cli);
     }
 
-    // `--refresh` only means something to a loop that refreshes.
-    if cli.refresh.is_some() {
-        return Err(CliError::RefreshRequiresTui);
-    }
-
     let Cli {
         url,
+        refresh,
+        theme,
         config,
         json,
         waybar,
         waybar_format,
         no_color,
+        verbose,
+        tui: _,
         command,
-        ..
     } = cli;
+
+    // `--refresh` and `--theme` only apply to the live dashboard.
+    if refresh.is_some() {
+        return Err(CliError::RefreshRequiresTui);
+    }
+    if theme.is_some() {
+        return Err(CliError::ThemeRequiresTui);
+    }
+
     let top_flags = TopFormatFlags {
         json,
         waybar,
@@ -106,34 +114,50 @@ pub(super) fn resolve_action(cli: Cli) -> Result<CliAction, CliError> {
             url_override: url,
             config_path: config,
             format: resolve_fetch_format(top_flags, Some(args))?,
+            verbose,
         })),
         None => Ok(CliAction::Fetch(FetchAction {
             url_override: url,
             config_path: config,
             format: resolve_fetch_format(top_flags, None)?,
+            verbose,
         })),
     }
 }
 
 fn resolve_tui(cli: Cli) -> Result<CliAction, CliError> {
-    if cli.command.is_some() {
+    let Cli {
+        url,
+        refresh,
+        theme,
+        config,
+        json,
+        waybar,
+        waybar_format,
+        no_color: _,
+        verbose: _,
+        tui: _,
+        command,
+    } = cli;
+
+    if command.is_some() {
         return Err(CliError::SubcommandUnsupportedWithTui);
     }
-    if cli.json {
+    if json {
         return Err(CliError::JsonUnsupportedForTui);
     }
-    if cli.waybar {
+    if waybar {
         return Err(CliError::WaybarUnsupportedForTui);
     }
-    if cli.waybar_format.is_some() {
+    if waybar_format.is_some() {
         return Err(CliError::WaybarFormatRequiresWaybar);
     }
 
     Ok(CliAction::Tui(TuiAction {
-        config_path: cli.config,
-        url_override: cli.url,
-        refresh_override_secs: cli.refresh,
-        theme_override: cli.theme,
+        config_path: config,
+        url_override: url,
+        refresh_override_secs: refresh,
+        theme_override: theme,
     }))
 }
 

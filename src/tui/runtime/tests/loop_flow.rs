@@ -1,83 +1,11 @@
-//! The loop as it behaves when nothing goes wrong: splash handoff, the
-//! first fetch, and how refresh deadlines are honored and reset.
+//! The loop as it behaves when nothing goes wrong: the first fetch, and how
+//! refresh deadlines are honored and reset.
 //!
-//! Which key or click produces which state change is [`super::input_routing`].
+//! Splash handoff, alert expiry, and animation cadence live in
+//! [`super::splash_and_clock`]; which key or click produces which state change
+//! is [`super::input_routing`].
 
 use super::*;
-
-#[tokio::test]
-async fn run_splash_draws_every_frame_and_returns_none_when_no_key_arrives() {
-    let mut terminal = HarnessTerminal::with_events([]);
-    let mut app = app(None);
-
-    let priming = run_splash(&mut terminal, &mut app)
-        .await
-        .expect("splash should not error without a terminal failure");
-
-    assert_eq!(priming, None);
-    assert_eq!(app.splash_frame, None);
-    let draw_calls = terminal
-        .calls
-        .iter()
-        .filter(|call| **call == RuntimeCall::Draw)
-        .count();
-    assert_eq!(draw_calls as u64, theme::SPLASH_TOTAL_FRAMES);
-}
-
-#[tokio::test]
-async fn run_splash_skips_immediately_and_returns_the_triggering_key() {
-    let mut terminal = HarnessTerminal::with_events([RuntimeEvent::Quit]);
-    let mut app = app(None);
-
-    let priming = run_splash(&mut terminal, &mut app)
-        .await
-        .expect("splash should not error without a terminal failure");
-
-    assert_eq!(priming, Some(RuntimeEvent::Quit));
-    assert_eq!(app.splash_frame, None);
-    let draw_calls = terminal
-        .calls
-        .iter()
-        .filter(|call| **call == RuntimeCall::Draw)
-        .count();
-    assert_eq!(draw_calls, 1);
-}
-
-#[tokio::test]
-async fn splash_priming_event_is_honored_as_first_loop_event() {
-    // A key pressed during the splash should both skip it and take
-    // effect immediately in the main loop — e.g. `q` both dismisses the
-    // splash and quits in the same keystroke, rather than requiring a
-    // second press. The priming event must not be silently discarded.
-    let mut terminal = HarnessTerminal::with_events([RuntimeEvent::Quit]);
-    let mut fetcher = HarnessFetcher::new([]);
-    let mut app = app(None);
-    let refresh_interval = app.refresh_interval.as_duration();
-
-    run_with_adapters_with_refresh_interval(
-        &mut terminal,
-        &mut app,
-        &mut fetcher,
-        AdapterRunOptions {
-            refresh_schedule_interval: refresh_interval,
-            show_splash: true,
-            history_writer: None,
-        },
-    )
-    .await
-    .expect("runtime should quit cleanly via the priming event");
-
-    assert_eq!(app.splash_frame, None);
-    // One splash-frame draw, then run_loop's own pre-poll draw; the
-    // queued Quit event is consumed once by the splash and never
-    // reaches a second poll/read cycle.
-    let draw_calls = terminal
-        .calls
-        .iter()
-        .filter(|call| **call == RuntimeCall::Draw)
-        .count();
-    assert_eq!(draw_calls, 2);
-}
 
 #[tokio::test]
 async fn harness_drives_normal_quit_without_fetch() {
@@ -442,4 +370,26 @@ async fn failure_after_success_preserves_last_successful_snapshot() {
         Some(42.0)
     );
     assert_eq!(app.current_error.as_deref(), Some("refresh failed"));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn current_thread_runtime_progresses_fetch_while_terminal_poll_blocks() {
+    use std::sync::{atomic::Ordering, mpsc};
+
+    let fetch_completed = Arc::new(AtomicBool::new(false));
+    let (signal_tx, signal_rx) = mpsc::channel();
+    let mut terminal = BlockingPollTerminal::new(signal_rx);
+    let mut fetcher = YieldingFetcher::new(fetch_completed.clone(), signal_tx);
+    let mut app = app(Some(configured_url()));
+
+    run_with_adapters(&mut terminal, &mut app, &mut fetcher)
+        .await
+        .expect("runtime should quit cleanly");
+
+    assert!(terminal.cleanup_called);
+    assert_eq!(fetcher.calls.len(), 1);
+    assert!(
+        fetch_completed.load(Ordering::SeqCst),
+        "background fetch task should progress while terminal polling is blocking"
+    );
 }

@@ -93,12 +93,14 @@ pub enum RuntimeError {
     /// neither message is lost when diagnosing a shutdown.
     #[error("{primary} (secondary runtime error: {secondary})")]
     Secondary {
+        #[source]
         primary: Box<RuntimeError>,
         secondary: Box<RuntimeError>,
     },
 
     #[error("{primary} (terminal cleanup also failed: {cleanup})")]
     Cleanup {
+        #[source]
         primary: Box<RuntimeError>,
         cleanup: io::Error,
     },
@@ -133,7 +135,7 @@ pub async fn run(options: RuntimeOptions) -> Result<(), RuntimeError> {
     ensure_interactive_terminal()?;
 
     let (effective_config, restored_history) = load_startup_state(&options).await?;
-    let fetch_client = options.fetch_settings.client()?;
+    let fetch_client = options.fetch_settings.build_client()?;
     let mut app = TuiApp::new(
         effective_config.configured_url,
         effective_config.refresh_interval,
@@ -261,7 +263,7 @@ where
     // `cleanup` would hand the user back a terminal in that state.
     let mut clock = SystemClock;
     let splash_result: Result<Option<RuntimeEvent>, RuntimeError> = if options.show_splash {
-        run_splash(terminal, app).await
+        run_splash(terminal, app, &mut clock).await
     } else {
         Ok(None)
     };

@@ -24,7 +24,11 @@ pub(super) fn render(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         width,
         height,
     );
-    let inner = components::dialog(frame, popup, theme, "COMMAND / Type a command");
+    let inner = components::dialog(
+        frame,
+        popup,
+        components::Dialog::focused(theme, "COMMAND / Type a command"),
+    );
     let [input, _, reference, footer] = Layout::vertical([
         Constraint::Length(1),
         Constraint::Length(1),
@@ -75,14 +79,15 @@ pub(super) fn render(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
             reference,
         );
     }
-    let mut hints = components::key_hint(theme, "Enter", "run");
-    hints.push(Span::raw("   "));
-    hints.extend(components::key_hint(theme, "Esc", "cancel"));
-    if footer.width >= 47 {
-        hints.push(Span::raw("   "));
-        hints.extend(components::key_hint(theme, "Ctrl-u", "clear"));
-    }
-    frame.render_widget(Paragraph::new(Line::from(hints)), footer);
+    let hints: &[(&str, &str)] = if footer.width >= 47 {
+        &[("Enter", "run"), ("Esc", "cancel"), ("Ctrl-u", "clear")]
+    } else {
+        &[("Enter", "run"), ("Esc", "cancel")]
+    };
+    frame.render_widget(
+        Paragraph::new(Line::from(components::key_hints(theme, hints))),
+        footer,
+    );
 }
 
 #[cfg(test)]

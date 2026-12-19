@@ -125,16 +125,17 @@ impl CrosstermRuntime {
 /// Each flag is cleared only once its undo actually succeeded, so a partial
 /// teardown never claims to have restored more than it did.
 ///
-/// One named struct rather than three `bool` parameters in a row: the teardown
-/// steps depend on all three, and transposing two of them at a call site
+/// One named struct rather than four `bool` parameters in a row: the teardown
+/// steps depend on all four, and transposing two of them at a call site
 /// compiles cleanly while producing a restore that leaves the shell in raw
-/// mode, or writes mouse-capture escapes onto the user's shell after the
-/// alternate screen has already been left.
+/// mode, leaves the cursor hidden, or writes mouse-capture escapes onto the
+/// user's shell after the alternate screen has already been left.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(super) struct TerminalState {
     pub(super) raw_mode: bool,
     pub(super) alternate_screen: bool,
     pub(super) mouse_capture: bool,
+    pub(super) cursor_restore_needed: bool,
 }
 
 impl TerminalState {
@@ -143,6 +144,7 @@ impl TerminalState {
         raw_mode: false,
         alternate_screen: false,
         mouse_capture: false,
+        cursor_restore_needed: false,
     };
 }
 
@@ -166,6 +168,7 @@ impl TerminalSession {
         enable_raw_mode()?;
         let mut state = TerminalState {
             raw_mode: true,
+            cursor_restore_needed: true,
             ..TerminalState::NONE
         };
 
@@ -209,45 +212,45 @@ impl TerminalSession {
     /// reports the first error. Stopping at the first failure would strand the
     /// terminal in a worse state than finishing the teardown.
     fn restore(&mut self) -> Result<(), RuntimeError> {
-        let mut first_error = None;
-        let cleanup_steps = terminal_cleanup_steps(self.state);
-
-        for step in cleanup_steps {
-            match step {
-                TerminalCleanupStep::DisableMouseCapture => {
-                    if let Err(error) = execute!(self.terminal.backend_mut(), DisableMouseCapture) {
-                        first_error.get_or_insert(error);
-                    } else {
-                        self.state.mouse_capture = false;
-                    }
-                }
-                TerminalCleanupStep::LeaveAlternateScreen => {
-                    if let Err(error) = execute!(self.terminal.backend_mut(), LeaveAlternateScreen)
-                    {
-                        first_error.get_or_insert(error);
-                    } else {
-                        self.state.alternate_screen = false;
-                    }
-                }
-                TerminalCleanupStep::ShowCursor => {
-                    if let Err(error) = self.terminal.show_cursor() {
-                        first_error.get_or_insert(error);
-                    }
-                }
-                TerminalCleanupStep::DisableRawMode => {
-                    if let Err(error) = disable_raw_mode() {
-                        first_error.get_or_insert(error);
-                    } else {
-                        self.state.raw_mode = false;
-                    }
-                }
+        let terminal = &mut self.terminal;
+        run_cleanup_steps(&mut self.state, |step| match step {
+            TerminalCleanupStep::DisableMouseCapture => {
+                execute!(terminal.backend_mut(), DisableMouseCapture)
             }
-        }
+            TerminalCleanupStep::LeaveAlternateScreen => {
+                execute!(terminal.backend_mut(), LeaveAlternateScreen)
+            }
+            TerminalCleanupStep::ShowCursor => terminal.show_cursor(),
+            TerminalCleanupStep::DisableRawMode => disable_raw_mode(),
+        })
+    }
+}
 
-        match first_error {
-            Some(error) => Err(error.into()),
-            None => Ok(()),
+/// Runs each required teardown step against `state`, clearing each flag only
+/// when its undo succeeds so a follow-up restore (such as `Drop`) retries any
+/// step that failed.
+pub(super) fn run_cleanup_steps(
+    state: &mut TerminalState,
+    mut execute_step: impl FnMut(TerminalCleanupStep) -> io::Result<()>,
+) -> Result<(), RuntimeError> {
+    let mut first_error = None;
+
+    for step in terminal_cleanup_steps(*state) {
+        if let Err(error) = execute_step(step) {
+            first_error.get_or_insert(error);
+            continue;
         }
+        match step {
+            TerminalCleanupStep::DisableMouseCapture => state.mouse_capture = false,
+            TerminalCleanupStep::LeaveAlternateScreen => state.alternate_screen = false,
+            TerminalCleanupStep::ShowCursor => state.cursor_restore_needed = false,
+            TerminalCleanupStep::DisableRawMode => state.raw_mode = false,
+        }
+    }
+
+    match first_error {
+        Some(error) => Err(error.into()),
+        None => Ok(()),
     }
 }
 
@@ -276,7 +279,7 @@ pub(super) fn terminal_cleanup_steps(state: TerminalState) -> Vec<TerminalCleanu
         steps.push(TerminalCleanupStep::LeaveAlternateScreen);
     }
 
-    if state.raw_mode || state.alternate_screen {
+    if state.cursor_restore_needed {
         steps.push(TerminalCleanupStep::ShowCursor);
     }
 
@@ -326,6 +329,7 @@ mod tests {
     #[test]
     fn map_crossterm_event_maps_resize_to_redraw_in_every_mode() {
         for mode in [
+            InputMode::Splash,
             InputMode::Normal,
             InputMode::Leader,
             InputMode::ModalNav,
@@ -356,6 +360,18 @@ mod tests {
         );
         assert_eq!(
             map_crossterm_event(Event::FocusLost, InputMode::Normal),
+            RuntimeEvent::Ignored
+        );
+        assert_eq!(
+            map_crossterm_event(Event::Key(release), InputMode::Splash),
+            RuntimeEvent::Ignored
+        );
+        assert_eq!(
+            map_crossterm_event(Event::FocusGained, InputMode::Splash),
+            RuntimeEvent::Ignored
+        );
+        assert_eq!(
+            map_crossterm_event(Event::FocusLost, InputMode::Splash),
             RuntimeEvent::Ignored
         );
     }

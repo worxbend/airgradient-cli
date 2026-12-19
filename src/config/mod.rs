@@ -21,6 +21,7 @@ mod tests;
 
 use std::{
     env,
+    ffi::OsStr,
     path::{Path, PathBuf},
 };
 
@@ -29,7 +30,9 @@ use thiserror::Error;
 
 pub use store::{
     ConfigUpdate, ConfigVersion, config_version, read_config, read_display_config,
-    set_refresh_interval, set_session, set_theme, set_url, write_config, write_config_if_unchanged,
+    read_display_config_with_version, read_server_url, set_device_url, set_refresh,
+    set_refresh_interval, set_session, set_session_settings, set_theme, set_url, write_config,
+    write_config_if_unchanged,
 };
 
 #[cfg(test)]
@@ -147,34 +150,34 @@ pub enum ConfigError {
 /// Where the config file is: an explicit `--config` path if given, otherwise
 /// the XDG location, otherwise `~/.config`.
 pub fn resolve_config_path(config_path: Option<&Path>) -> Result<PathBuf, ConfigError> {
-    // Empty env vars are treated as unset — an exported-but-blank
-    // XDG_CONFIG_HOME would otherwise resolve the config to a relative path.
-    let xdg_config_home = env::var_os("XDG_CONFIG_HOME").filter(|value| !value.is_empty());
-    let home = env::var_os("HOME").filter(|value| !value.is_empty());
+    let xdg_config_home = env::var_os("XDG_CONFIG_HOME");
+    let home = env::var_os("HOME");
 
-    resolve_config_path_from(
-        config_path,
-        xdg_config_home.as_deref().map(Path::new),
-        home.as_deref().map(Path::new),
-    )
+    resolve_config_path_from(config_path, xdg_config_home.as_deref(), home.as_deref())
 }
 
-/// Path resolution with the environment passed in, so the precedence rules
-/// are testable without mutating process-wide env vars.
+fn non_empty_path(value: Option<&OsStr>) -> Option<&Path> {
+    value.filter(|v| !v.is_empty()).map(Path::new)
+}
+
+/// Path resolution with the environment passed in, so precedence and
+/// empty-variable filtering are testable without mutating process-wide env vars.
 fn resolve_config_path_from(
     config_path: Option<&Path>,
-    xdg_config_home: Option<&Path>,
-    home: Option<&Path>,
+    xdg_config_home: Option<&OsStr>,
+    home: Option<&OsStr>,
 ) -> Result<PathBuf, ConfigError> {
     if let Some(config_path) = config_path {
         return Ok(config_path.to_path_buf());
     }
 
-    if let Some(xdg_config_home) = xdg_config_home {
+    // Empty env vars are treated as unset — an exported-but-blank
+    // XDG_CONFIG_HOME would otherwise resolve the config to a relative path.
+    if let Some(xdg_config_home) = non_empty_path(xdg_config_home) {
         return Ok(xdg_config_home.join(CONFIG_DIR_NAME).join(CONFIG_FILE_NAME));
     }
 
-    if let Some(home) = home {
+    if let Some(home) = non_empty_path(home) {
         return Ok(home
             .join(".config")
             .join(CONFIG_DIR_NAME)

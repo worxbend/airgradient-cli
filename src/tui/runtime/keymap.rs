@@ -46,11 +46,12 @@ pub(super) fn key_event(key: KeyEvent, mode: InputMode) -> RuntimeEvent {
             KeyCode::Char('u') if ctrl && !alt => RuntimeEvent::NavHalfPage(-1),
             KeyCode::Char('c') if ctrl && !alt => RuntimeEvent::Escape,
             _ if ctrl || alt => RuntimeEvent::Ignored,
-            // `h` closes as well as `q`/`c`/Esc — it is vim's "back out"
-            // direction, and it is what opened the chart in the first place.
-            KeyCode::Esc | KeyCode::F(2) | KeyCode::Char('q' | 'c' | 'C' | 'h' | 'H') => {
-                RuntimeEvent::Escape
-            }
+            // `h` closes as well as `q`/`c`/`t`/Esc — `h` is vim's "back out"
+            // direction, and every modal toggle key (`F2`/`t`/`c`/`h`) closes
+            // its modal for parity.
+            KeyCode::Esc
+            | KeyCode::F(2)
+            | KeyCode::Char('q' | 'c' | 'C' | 'h' | 'H' | 't' | 'T') => RuntimeEvent::Escape,
             KeyCode::Up | KeyCode::Char('k') => RuntimeEvent::NavUp,
             KeyCode::Down | KeyCode::Char('j') => RuntimeEvent::NavDown,
             // `g` is a prefix; the event loop pairs it with the next one.
@@ -63,6 +64,10 @@ pub(super) fn key_event(key: KeyEvent, mode: InputMode) -> RuntimeEvent {
             // `l`/`Right` enters, matching vim tree/file pickers.
             KeyCode::Enter | KeyCode::Char('l') | KeyCode::Right => RuntimeEvent::Confirm,
             _ => RuntimeEvent::Ignored,
+        },
+        InputMode::Splash => match key_event(key, InputMode::Normal) {
+            RuntimeEvent::Ignored => RuntimeEvent::DismissSplash,
+            event => event,
         },
         InputMode::Normal => match key.code {
             KeyCode::Char('c') if ctrl && !alt => RuntimeEvent::Quit,
@@ -89,7 +94,7 @@ pub(super) fn key_event(key: KeyEvent, mode: InputMode) -> RuntimeEvent {
 /// surprising.
 pub(super) fn mouse_event(mouse: MouseEvent, mode: InputMode) -> RuntimeEvent {
     match mode {
-        InputMode::TextEntry | InputMode::Leader => RuntimeEvent::Ignored,
+        InputMode::Splash | InputMode::TextEntry | InputMode::Leader => RuntimeEvent::Ignored,
         InputMode::Normal | InputMode::ModalNav => match mouse.kind {
             MouseEventKind::ScrollUp => RuntimeEvent::NavUp,
             MouseEventKind::ScrollDown => RuntimeEvent::NavDown,
@@ -276,5 +281,102 @@ mod tests {
             ),
             RuntimeEvent::LeaderKey('t')
         );
+    }
+
+    #[test]
+    fn modal_nav_closes_on_t_and_uppercase_t_for_toggle_parity() {
+        for code in [
+            KeyCode::Char('t'),
+            KeyCode::Char('T'),
+            KeyCode::F(2),
+            KeyCode::Char('c'),
+            KeyCode::Char('h'),
+        ] {
+            assert_eq!(
+                key_event(press(code, KeyModifiers::NONE), InputMode::ModalNav),
+                RuntimeEvent::Escape,
+                "{code:?} should close active modal in ModalNav"
+            );
+        }
+        assert_eq!(
+            key_event(
+                press(KeyCode::Char('t'), KeyModifiers::CONTROL),
+                InputMode::ModalNav
+            ),
+            RuntimeEvent::Ignored
+        );
+    }
+
+    #[test]
+    fn splash_mode_preserves_normal_bindings_and_maps_other_keys_to_dismiss() {
+        for (key, expected) in [
+            (
+                press(KeyCode::Char('q'), KeyModifiers::NONE),
+                RuntimeEvent::Quit,
+            ),
+            (press(KeyCode::Esc, KeyModifiers::NONE), RuntimeEvent::Quit),
+            (
+                press(KeyCode::Char('c'), KeyModifiers::CONTROL),
+                RuntimeEvent::Quit,
+            ),
+            (
+                press(KeyCode::Char(':'), KeyModifiers::NONE),
+                RuntimeEvent::OpenPalette,
+            ),
+            (
+                press(KeyCode::Char('t'), KeyModifiers::NONE),
+                RuntimeEvent::ToggleThemeSettings,
+            ),
+            (
+                press(KeyCode::Char('c'), KeyModifiers::NONE),
+                RuntimeEvent::ToggleConfigEditor,
+            ),
+            (
+                press(KeyCode::Char('h'), KeyModifiers::NONE),
+                RuntimeEvent::ToggleHistory,
+            ),
+        ] {
+            assert_eq!(
+                key_event(key, InputMode::Splash),
+                expected,
+                "Normal binding {key:?} should prime main loop from splash"
+            );
+        }
+
+        for unbound in [
+            press(KeyCode::Enter, KeyModifiers::NONE),
+            press(KeyCode::Tab, KeyModifiers::NONE),
+            press(KeyCode::Left, KeyModifiers::NONE),
+            press(KeyCode::Char('a'), KeyModifiers::NONE),
+            press(KeyCode::Char('z'), KeyModifiers::NONE),
+        ] {
+            assert_eq!(
+                key_event(unbound, InputMode::Splash),
+                RuntimeEvent::DismissSplash,
+                "unbound key {unbound:?} should dismiss splash"
+            );
+        }
+    }
+
+    #[test]
+    fn splash_mode_ignores_mouse_scroll_and_clicks() {
+        for kind in [
+            MouseEventKind::ScrollUp,
+            MouseEventKind::ScrollDown,
+            MouseEventKind::Down(MouseButton::Left),
+            MouseEventKind::Moved,
+        ] {
+            let mouse = MouseEvent {
+                kind,
+                column: 5,
+                row: 5,
+                modifiers: KeyModifiers::NONE,
+            };
+            assert_eq!(
+                mouse_event(mouse, InputMode::Splash),
+                RuntimeEvent::Ignored,
+                "mouse {kind:?} must not abort splash"
+            );
+        }
     }
 }

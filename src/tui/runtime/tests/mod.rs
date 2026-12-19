@@ -18,6 +18,7 @@ mod input_routing;
 mod lifecycle;
 mod loop_flow;
 mod schedule;
+mod splash_and_clock;
 mod terminal_fakes;
 
 use fetch_fakes::*;
@@ -27,7 +28,7 @@ use std::{
     cell::Cell,
     rc::Rc,
     sync::{Arc, atomic::AtomicBool},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 use crate::{
@@ -41,8 +42,11 @@ use crate::tui::{app::TuiApp, theme};
 use super::{
     AdapterRunOptions, RuntimeError,
     effective_config::runtime_refresh_schedule_interval,
-    event::RuntimeEvent,
-    event_loop::{FETCH_RESULT_POLL_INTERVAL, LoopConfig, run_loop, run_splash},
+    event::{InputMode, RuntimeEvent},
+    event_loop::{
+        ANIMATION_FRAME_INTERVAL, FETCH_RESULT_POLL_INTERVAL, LoopConfig, SPLASH_FRAME_INTERVAL,
+        run_loop, run_splash,
+    },
     fetch::{
         BackgroundMeasureFetcher, FetchCompletion, FetchScheduler, MeasureFetchWorker,
         observe_fetch_handle,
@@ -50,23 +54,43 @@ use super::{
     history_writer::HistoryWriter,
     load_startup_state, run_with_adapters, run_with_adapters_with_refresh_interval,
     schedule::RuntimeClock,
-    terminal::{TerminalCleanupStep, TerminalRuntime, TerminalState, terminal_cleanup_steps},
+    terminal::{
+        TerminalCleanupStep, TerminalRuntime, TerminalState, run_cleanup_steps,
+        terminal_cleanup_steps,
+    },
 };
 
 #[derive(Debug)]
 struct FakeClock {
     now: Rc<Cell<Instant>>,
+    origin_instant: Instant,
+    origin_system: SystemTime,
 }
 
 impl FakeClock {
     fn new(now: Rc<Cell<Instant>>) -> Self {
-        Self { now }
+        let origin_instant = now.get();
+        Self {
+            now,
+            origin_instant,
+            // Matches `HarnessFetcher`'s default completion timestamp so alert
+            // lifetimes start cleanly at elapsed = 0 in harness tests.
+            origin_system: SystemTime::UNIX_EPOCH + Duration::from_secs(60),
+        }
     }
 }
 
 impl RuntimeClock for FakeClock {
     fn now(&mut self) -> Instant {
         self.now.get()
+    }
+
+    fn system_now(&mut self) -> SystemTime {
+        self.origin_system
+            + self
+                .now
+                .get()
+                .saturating_duration_since(self.origin_instant)
     }
 }
 

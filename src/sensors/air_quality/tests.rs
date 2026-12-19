@@ -374,3 +374,100 @@ fn does_not_mistake_neighboring_particulate_fields_for_the_reading() {
 
     assert_eq!(snapshot.pm25, Some(7.4));
 }
+
+#[test]
+fn find_bool_skips_null_or_invalid_sibling_key_variant_for_valid_sibling() {
+    let with_null_sibling = json!({
+        "monitor_display_compensated_values": null,
+        "monitorDisplayCompensatedValues": false,
+        "pm02": 7.4,
+        "pm02Compensated": 5.1
+    });
+    assert_eq!(parse_snapshot(&with_null_sibling).pm25, Some(7.4));
+
+    let with_invalid_string_sibling = json!({
+        "monitor_display_compensated_values": "maybe",
+        "monitorDisplayCompensatedValues": "FALSE",
+        "pm02": 7.4,
+        "pm02Compensated": 5.1
+    });
+    assert_eq!(parse_snapshot(&with_invalid_string_sibling).pm25, Some(7.4));
+}
+
+#[test]
+fn parses_and_canonicalizes_negative_zero_payloads_to_positive_zero() {
+    let snapshot = parse_snapshot(&json!({
+        "aqi": -0.0,
+        "co2": "-0.0",
+        "pm02": -0.0,
+        "atmp": "-0.0",
+        "rhum": -0.0
+    }));
+
+    for value in [
+        snapshot.aqi,
+        snapshot.co2,
+        snapshot.pm25,
+        snapshot.temperature_c,
+        snapshot.humidity,
+    ] {
+        let number = value.expect("zero reading is valid");
+        assert_eq!(number, 0.0);
+        assert!(number.is_sign_positive(), "expected +0.0, got {number:?}");
+    }
+}
+
+#[test]
+fn sanitized_and_deserialize_enforce_domain_bounds_and_canonicalize_negative_zero() {
+    let raw = SensorSnapshot {
+        aqi: Some(-1.0),
+        co2: Some(3500.0),
+        pm25: Some(-0.0),
+        pm1: Some(1_000.1),
+        pm10: Some(f64::NAN),
+        pm03_count: Some(-5.0),
+        tvoc: Some(501.0),
+        nox: Some(f64::INFINITY),
+        temperature_c: Some(55.0),
+        humidity: Some(100.1),
+    };
+
+    let clean = raw.sanitized();
+    assert_eq!(clean.aqi, None);
+    assert_eq!(clean.co2, Some(3500.0));
+    assert_eq!(clean.pm25, Some(0.0));
+    assert!(clean.pm25.unwrap().is_sign_positive());
+    assert_eq!(clean.pm1, None);
+    assert_eq!(clean.pm10, None);
+    assert_eq!(clean.pm03_count, None);
+    assert_eq!(clean.tvoc, None);
+    assert_eq!(clean.nox, None);
+    assert_eq!(clean.temperature_c, Some(55.0));
+    assert_eq!(clean.humidity, None);
+
+    let deserialized: SensorSnapshot = serde_json::from_value(json!({
+        "aqi": -50.0,
+        "co2": 3500.0,
+        "pm25": -0.0,
+        "pm1": 1001.0,
+        "pm10": 12.5,
+        "pm03_count": -1.0,
+        "tvoc": 500.0,
+        "nox": -0.5,
+        "temperature_c": -100.0,
+        "humidity": -20.0
+    }))
+    .expect("snapshot deserializes");
+
+    assert_eq!(deserialized.aqi, None);
+    assert_eq!(deserialized.co2, Some(3500.0));
+    assert_eq!(deserialized.pm25, Some(0.0));
+    assert!(deserialized.pm25.unwrap().is_sign_positive());
+    assert_eq!(deserialized.pm1, None);
+    assert_eq!(deserialized.pm10, Some(12.5));
+    assert_eq!(deserialized.pm03_count, None);
+    assert_eq!(deserialized.tvoc, Some(500.0));
+    assert_eq!(deserialized.nox, None);
+    assert_eq!(deserialized.temperature_c, None);
+    assert_eq!(deserialized.humidity, None);
+}

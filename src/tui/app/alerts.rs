@@ -106,11 +106,11 @@ impl TuiApp {
         let before = metrics(previous, None);
         let after = metrics(next, None);
 
-        let mut raised: Vec<AirAlert> = after
+        let mut raised: Vec<AirAlert> = before
             .iter()
-            .filter_map(|metric| {
-                let was = before.by_key(metric.key)?.status;
-                alert_for(metric, was, at)
+            .zip(after.iter())
+            .filter_map(|(previous_metric, current_metric)| {
+                alert_for(current_metric, previous_metric.status, at)
             })
             .collect();
 

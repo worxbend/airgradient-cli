@@ -162,3 +162,100 @@ fn failure_after_retry_replaces_previous_error_and_retains_last_success() {
     assert_eq!(app.last_fetch_duration, Some(Duration::from_millis(75)));
     assert!(!app.is_fetching);
 }
+
+#[test]
+fn set_configured_url_clears_stale_device_state_while_preserving_history() {
+    let mut app = app_with_url();
+    let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(10);
+    let t1 = SystemTime::UNIX_EPOCH + Duration::from_secs(40);
+    app.finish_fetch_success(snapshot(20.0, 500.0), Duration::from_millis(50), t0);
+    app.finish_fetch_success(snapshot(180.0, 2200.0), Duration::from_millis(60), t1);
+    app.finish_fetch_failure("stale timeout", Duration::from_millis(200));
+
+    assert!(app.current_alert().is_some());
+    assert_eq!(app.reading_history().len(), 2);
+
+    let next_url = DeviceUrl::parse("http://192.168.1.202/").expect("second url should parse");
+    app.set_configured_url(Some(next_url.clone()));
+
+    assert_eq!(app.configured_url, Some(next_url));
+    assert_eq!(app.current_snapshot, None);
+    assert_eq!(app.previous_successful_snapshot, None);
+    assert_eq!(app.last_fetch_duration, None);
+    assert_eq!(app.last_success_at, None);
+    assert_eq!(app.current_error, None);
+    assert_eq!(app.current_alert(), None);
+    assert_eq!(
+        app.reading_history().len(),
+        2,
+        "reading_history is preserved across device switches"
+    );
+}
+
+#[test]
+fn set_configured_url_with_unchanged_url_preserves_live_state() {
+    let mut app = app_with_url();
+    let same_url = app.configured_url.clone();
+    let reading = snapshot(42.0, 612.0);
+    let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(10);
+    app.finish_fetch_success(reading.clone(), Duration::from_millis(50), t0);
+
+    app.set_configured_url(same_url);
+
+    assert_eq!(app.current_snapshot, Some(reading));
+    assert_eq!(app.last_fetch_duration, Some(Duration::from_millis(50)));
+    assert_eq!(app.last_success_at, Some(t0));
+}
+
+#[test]
+fn palette_url_switch_resets_state_and_prevents_cross_device_trends_and_alerts() {
+    let mut app = app_with_url();
+    let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(10);
+    let t1 = SystemTime::UNIX_EPOCH + Duration::from_secs(40);
+    let t2 = SystemTime::UNIX_EPOCH + Duration::from_secs(70);
+    app.finish_fetch_success(snapshot(20.0, 500.0), Duration::from_millis(40), t0);
+    app.finish_fetch_success(snapshot(180.0, 2200.0), Duration::from_millis(45), t1);
+    assert!(app.current_alert().is_some());
+
+    app.open_command_palette();
+    for c in "url http://192.168.1.202".chars() {
+        app.palette_push_char(c);
+    }
+    assert_eq!(app.palette_submit(), PaletteOutcome::Continue);
+
+    assert_eq!(app.current_snapshot, None);
+    assert_eq!(app.previous_successful_snapshot, None);
+    assert_eq!(app.current_alert(), None);
+
+    // First reading from the new monitor must not compare against the old
+    // monitor to compute a Down trend or a Recovered alert.
+    app.finish_fetch_success(snapshot(25.0, 520.0), Duration::from_millis(30), t2);
+    assert_eq!(app.previous_successful_snapshot, None);
+    assert_eq!(app.metrics().aqi().trend, Trend::Unknown);
+    assert_eq!(app.current_alert(), None);
+}
+
+#[test]
+fn config_editor_clear_url_resets_stale_snapshot_error_and_alerts() {
+    let mut app = app_with_url();
+    let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(10);
+    let t1 = SystemTime::UNIX_EPOCH + Duration::from_secs(40);
+    app.finish_fetch_success(snapshot(20.0, 500.0), Duration::from_millis(40), t0);
+    app.finish_fetch_success(snapshot(180.0, 2200.0), Duration::from_millis(45), t1);
+    app.finish_fetch_failure("unreachable", Duration::from_millis(120));
+
+    app.open_config_editor();
+    app.config_editor_confirm(); // edit ServerUrl
+    app.config_editor_clear_line();
+    app.config_editor_confirm(); // commit None
+    app.config_editor_nav_last(); // Save & Close
+    app.config_editor_confirm();
+
+    assert_eq!(app.configured_url, None);
+    assert_eq!(app.current_snapshot, None);
+    assert_eq!(app.previous_successful_snapshot, None);
+    assert_eq!(app.last_fetch_duration, None);
+    assert_eq!(app.last_success_at, None);
+    assert_eq!(app.current_error, None);
+    assert_eq!(app.current_alert(), None);
+}

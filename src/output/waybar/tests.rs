@@ -373,3 +373,87 @@ fn reading_age_uses_one_coarse_unit_and_clamps_the_future() {
         "just now"
     );
 }
+
+#[test]
+fn signed_zero_and_out_of_range_sentinels_render_cleanly_in_waybar() {
+    let signed_zero = parse(&render_live(
+        &SensorSnapshot {
+            aqi: Some(-0.0),
+            temperature_c: Some(-0.04),
+            humidity: Some(-0.0),
+            ..SensorSnapshot::default()
+        },
+        OutputMetadata::default(),
+    ));
+    let text = signed_zero["text"].as_str().expect("text");
+    assert!(text.contains("AQI 0"), "{text}");
+    assert!(text.contains("Temperature 0.0 C"), "{text}");
+    assert!(text.contains("Humidity 0.0 %"), "{text}");
+    assert!(!text.contains("-0"), "{text}");
+    assert_eq!(signed_zero["percentage"], 0);
+    assert_eq!(signed_zero["class"], "good");
+
+    let sentinel = parse(&render_live(
+        &SensorSnapshot {
+            aqi: Some(-1.0),
+            co2: Some(-500.0),
+            pm25: Some(-10.0),
+            ..SensorSnapshot::default()
+        },
+        OutputMetadata::default(),
+    ));
+    let sentinel_text = sentinel["text"].as_str().expect("text");
+    assert!(sentinel_text.contains("AQI --"), "{sentinel_text}");
+    assert!(sentinel_text.contains("CO2 -- ppm"), "{sentinel_text}");
+    assert!(sentinel_text.contains("PM2.5 -- ug/m3"), "{sentinel_text}");
+    assert_eq!(sentinel["class"], "unknown");
+    assert!(sentinel.get("percentage").is_none());
+}
+
+#[test]
+fn out_of_domain_aqi_omits_percentage_renders_missing_and_classifies_unknown() {
+    for invalid_aqi in [-0.01, -1.0, -500.0, f64::MIN, 500.01, 501.0, 1e20, f64::MAX] {
+        let snapshot = SensorSnapshot {
+            aqi: Some(invalid_aqi),
+            ..SensorSnapshot::default()
+        };
+
+        let full = parse(&render_live(&snapshot, OutputMetadata::default()));
+        assert!(
+            full.get("percentage").is_none(),
+            "AQI {invalid_aqi} must omit percentage, got {full}"
+        );
+        assert!(
+            full["text"].as_str().expect("text").contains("AQI --"),
+            "AQI {invalid_aqi} must render missing token, got {full}"
+        );
+        assert_eq!(full["class"], "unknown", "for AQI {invalid_aqi}");
+
+        let templated = parse(
+            &render_live_formatted(&snapshot, OutputMetadata::default(), Some("{aqi}"))
+                .expect("aqi is a known placeholder"),
+        );
+        assert!(
+            templated.get("percentage").is_none(),
+            "for AQI {invalid_aqi}"
+        );
+        assert_eq!(templated["text"], "--", "for AQI {invalid_aqi}");
+        assert_eq!(templated["class"], "unknown", "for AQI {invalid_aqi}");
+    }
+
+    let max_valid = parse(&render_live(
+        &SensorSnapshot {
+            aqi: Some(500.0),
+            ..SensorSnapshot::default()
+        },
+        OutputMetadata::default(),
+    ));
+    assert_eq!(max_valid["percentage"], 500);
+    assert!(
+        max_valid["text"]
+            .as_str()
+            .expect("text")
+            .contains("AQI 500")
+    );
+    assert_eq!(max_valid["class"], "very_unhealthy");
+}

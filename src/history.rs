@@ -28,7 +28,9 @@
 
 use std::{
     collections::VecDeque,
-    env, fs,
+    env,
+    ffi::OsStr,
+    fs,
     io::{self, BufRead, BufReader, Write},
     path::{Path, PathBuf},
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -65,6 +67,12 @@ const MAX_HISTORY_LINE_BYTES: usize = 64 * 1024;
 
 const HISTORY_DIR_NAME: &str = "airgradient-cli";
 const HISTORY_FILE_NAME: &str = "history.jsonl";
+
+/// Mode for newly created history files on Unix, matching `atomic_file`'s
+/// default so neither initial appends nor post-trim rewrites create a
+/// world-readable file.
+#[cfg(unix)]
+const HISTORY_FILE_MODE: u32 = 0o600;
 
 /// One recorded reading: what the device reported, and when.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -132,21 +140,32 @@ pub enum HistoryError {
 /// else reads it, and a settings file the user might hand-edit should not have
 /// thousands of readings appended to it.
 pub fn resolve_history_path(explicit: Option<&Path>) -> Result<PathBuf, HistoryError> {
+    let xdg_data_home = env::var_os("XDG_DATA_HOME");
+    let home = env::var_os("HOME");
+    resolve_history_path_from(explicit, xdg_data_home.as_deref(), home.as_deref())
+}
+
+/// Path resolution with the environment passed in, so precedence, empty-var
+/// handling, and fallback rules are testable without mutating process-wide env
+/// vars.
+fn resolve_history_path_from(
+    explicit: Option<&Path>,
+    xdg_data_home: Option<&OsStr>,
+    home: Option<&OsStr>,
+) -> Result<PathBuf, HistoryError> {
     if let Some(path) = explicit {
         return Ok(path.to_path_buf());
     }
 
     // Empty env vars are treated as unset, matching `config::resolve_config_path`.
-    let data_home = env::var_os("XDG_DATA_HOME").filter(|value| !value.is_empty());
-    if let Some(data_home) = data_home {
-        return Ok(Path::new(&data_home)
+    if let Some(data_home) = xdg_data_home.filter(|value| !value.is_empty()) {
+        return Ok(Path::new(data_home)
             .join(HISTORY_DIR_NAME)
             .join(HISTORY_FILE_NAME));
     }
 
-    let home = env::var_os("HOME").filter(|value| !value.is_empty());
-    if let Some(home) = home {
-        return Ok(Path::new(&home)
+    if let Some(home) = home.filter(|value| !value.is_empty()) {
+        return Ok(Path::new(home)
             .join(".local")
             .join("share")
             .join(HISTORY_DIR_NAME)
@@ -158,35 +177,74 @@ pub fn resolve_history_path(explicit: Option<&Path>) -> Result<PathBuf, HistoryE
 
 /// Records one reading, creating the file and its directory if needed.
 pub fn append(path: &Path, reading: &Reading) -> Result<(), HistoryError> {
-    if let Some(parent) = path.parent() {
+    append_with_trim_threshold(path, reading, TRIM_THRESHOLD_BYTES)
+}
+
+fn append_with_trim_threshold(
+    path: &Path,
+    reading: &Reading,
+    trim_threshold_bytes: u64,
+) -> Result<(), HistoryError> {
+    ensure_parent_dir(path)?;
+
+    let mut line = serde_json::to_string(reading).map_err(HistoryError::Serialize)?;
+    line.push('\n');
+
+    let size = append_line(path, line.as_bytes()).map_err(|source| HistoryError::Write {
+        path: path.to_path_buf(),
+        source,
+    })?;
+
+    if size > trim_threshold_bytes {
+        trim(path)?;
+    }
+
+    Ok(())
+}
+
+fn ensure_parent_dir(path: &Path) -> Result<(), HistoryError> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
         fs::create_dir_all(parent).map_err(|source| HistoryError::CreateDir {
             path: parent.to_path_buf(),
             source,
         })?;
     }
-
-    let mut line = serde_json::to_string(reading).map_err(HistoryError::Serialize)?;
-    line.push('\n');
-
-    let write = |path: &Path| -> std::io::Result<u64> {
-        let mut file = fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)?;
-        file.write_all(line.as_bytes())?;
-        file.metadata().map(|metadata| metadata.len())
-    };
-
-    let size = write(path).map_err(|source| HistoryError::Write {
-        path: path.to_path_buf(),
-        source,
-    })?;
-
-    if size > TRIM_THRESHOLD_BYTES {
-        trim(path)?;
-    }
-
     Ok(())
+}
+
+fn append_line(path: &Path, line: &[u8]) -> io::Result<u64> {
+    let mut file = open_history_for_append(path)?;
+    file.write_all(line)?;
+    file.metadata().map(|metadata| metadata.len())
+}
+
+fn open_history_for_append(path: &Path) -> io::Result<fs::File> {
+    reject_symlink(path)?;
+
+    let mut options = fs::OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(HISTORY_FILE_MODE);
+    }
+    options.open(path)
+}
+
+/// Refuses symlinks at the destination so appending cannot follow a link onto
+/// an unrelated file.
+fn reject_symlink(path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("history path {} must not be a symlink", path.display()),
+        )),
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
 }
 
 /// Every recorded reading, oldest first.

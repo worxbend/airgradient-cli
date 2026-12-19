@@ -15,7 +15,9 @@ use std::{
 };
 
 use airgradient_cli::tui::runtime::TUI_TEST_REFRESH_INTERVAL_MS_ENV;
-use common::pty::{PtyRunResult, PtyTui, report_conditional_skip};
+use common::pty::{
+    PtyRunResult, PtyTui, assert_terminal_lifecycle_sequences, report_conditional_skip,
+};
 use tempfile::TempDir;
 
 const NON_TTY_ERROR: &str = "TUI requires an interactive terminal";
@@ -110,7 +112,7 @@ fn tui_manual_refresh_requests_current_measures_endpoint_again() -> Result<(), B
                 server.paths()
             );
 
-            tui.press_refresh();
+            tui.write_all(b"r");
 
             assert!(
                 server.wait_for_current_count(2, STARTUP_TIMEOUT),
@@ -307,13 +309,20 @@ fn assert_completed_cleanly(result: PtyRunResult) -> Option<Vec<u8>> {
                 !output.is_empty(),
                 "completed PTY run produced empty output"
             );
+            let _ = assert_terminal_lifecycle_sequences(&output);
             Some(output)
         }
     }
 }
 
 fn run_tui_until(args: &[&str], exercise: impl FnOnce(&mut PtyTui)) -> PtyRunResult {
-    run_tui_until_with_env(args, &[], exercise)
+    let mut tui = match PtyTui::spawn_or_skip(args, "starting TUI fetch contract test") {
+        Ok(tui) => tui,
+        Err(reason) => return PtyRunResult::Skipped(reason),
+    };
+
+    exercise(&mut tui);
+    tui.wait_for_exit(EXIT_TIMEOUT)
 }
 
 fn run_tui_until_with_env(

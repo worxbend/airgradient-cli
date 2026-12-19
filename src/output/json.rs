@@ -14,8 +14,8 @@ use crate::sensors::{Metric, SensorSnapshot, metrics};
 struct JsonOutput<'a> {
     device_url: Option<&'a str>,
     last_update: Option<&'a str>,
-    fetch_duration_ms: Option<u128>,
-    snapshot: &'a SensorSnapshot,
+    fetch_duration_ms: Option<u64>,
+    snapshot: SensorSnapshot,
     metrics: Vec<JsonMetric>,
 }
 
@@ -31,22 +31,31 @@ struct JsonMetric {
     trend: crate::sensors::Trend,
 }
 
+fn build_output<'a>(
+    snapshot: &SensorSnapshot,
+    previous: Option<&SensorSnapshot>,
+    metadata: OutputMetadata<'a>,
+) -> JsonOutput<'a> {
+    let sanitized = snapshot.sanitized();
+    let rows = metrics(&sanitized, previous);
+
+    JsonOutput {
+        device_url: metadata.device_url,
+        last_update: metadata.last_update,
+        fetch_duration_ms: metadata
+            .fetch_duration
+            .map(|duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)),
+        snapshot: sanitized,
+        metrics: rows.iter().map(JsonMetric::from).collect(),
+    }
+}
+
 pub fn render_value(
     snapshot: &SensorSnapshot,
     previous: Option<&SensorSnapshot>,
     metadata: OutputMetadata<'_>,
 ) -> Value {
-    let output = JsonOutput {
-        device_url: metadata.device_url,
-        last_update: metadata.last_update,
-        fetch_duration_ms: metadata.fetch_duration.map(|duration| duration.as_millis()),
-        snapshot,
-        metrics: metrics(snapshot, previous)
-            .iter()
-            .map(JsonMetric::from)
-            .collect(),
-    };
-
+    let output = build_output(snapshot, previous, metadata);
     serde_json::to_value(output).expect("normalized sensor output is serializable")
 }
 
@@ -55,7 +64,8 @@ pub fn render_pretty(
     previous: Option<&SensorSnapshot>,
     metadata: OutputMetadata<'_>,
 ) -> serde_json::Result<String> {
-    serde_json::to_string_pretty(&render_value(snapshot, previous, metadata))
+    let output = build_output(snapshot, previous, metadata);
+    serde_json::to_string_pretty(&output)
 }
 
 impl From<&Metric> for JsonMetric {
@@ -156,5 +166,74 @@ mod tests {
                 assert_eq!(output["metrics"][index]["trend"], "unknown");
             }
         }
+    }
+
+    #[test]
+    fn handles_duration_max_without_panicking_in_value_and_pretty_renderers() {
+        let metadata = OutputMetadata {
+            device_url: Some("http://192.168.1.201"),
+            last_update: Some("2026-06-21T12:00:00Z"),
+            fetch_duration: Some(std::time::Duration::MAX),
+        };
+        let snapshot = SensorSnapshot {
+            aqi: Some(42.0),
+            ..SensorSnapshot::default()
+        };
+
+        let value = render_value(&snapshot, None, metadata);
+        assert_eq!(value["fetch_duration_ms"], json!(u64::MAX));
+
+        let pretty = render_pretty(&snapshot, None, metadata).expect("pretty JSON should succeed");
+        let parsed: Value =
+            serde_json::from_str(&pretty).expect("pretty output must be valid JSON");
+        assert_eq!(parsed, value);
+    }
+
+    #[test]
+    fn snapshot_and_metrics_agree_on_non_finite_out_of_range_and_signed_zero_values() {
+        let raw = SensorSnapshot {
+            aqi: Some(-1.0),
+            co2: Some(50_000.0),
+            pm25: Some(f64::NAN),
+            pm1: Some(f64::INFINITY),
+            pm10: Some(f64::NEG_INFINITY),
+            pm03_count: Some(2_000_000.0),
+            tvoc: Some(501.0),
+            nox: Some(-0.0),
+            temperature_c: Some(120.0),
+            humidity: Some(45.5),
+        };
+
+        let value = render_value(&raw, None, OutputMetadata::default());
+        let pretty = render_pretty(&raw, None, OutputMetadata::default())
+            .expect("sanitized snapshot should serialize cleanly");
+        let parsed: Value =
+            serde_json::from_str(&pretty).expect("pretty output must be valid JSON");
+        assert_eq!(parsed, value);
+        assert!(!pretty.contains("-0.0"), "{pretty}");
+
+        let snapshot_obj = value["snapshot"].as_object().expect("snapshot object");
+        let metric_rows = value["metrics"].as_array().expect("metrics array");
+        assert_eq!(metric_rows.len(), snapshot_obj.len());
+
+        for row in metric_rows {
+            let key = row["key"].as_str().expect("metric key");
+            assert_eq!(
+                snapshot_obj.get(key),
+                Some(&row["value"]),
+                "snapshot.{key} must match metrics[{key}].value"
+            );
+        }
+
+        assert_eq!(value["snapshot"]["aqi"], Value::Null);
+        assert_eq!(value["snapshot"]["co2"], Value::Null);
+        assert_eq!(value["snapshot"]["pm25"], Value::Null);
+        assert_eq!(value["snapshot"]["pm1"], Value::Null);
+        assert_eq!(value["snapshot"]["pm10"], Value::Null);
+        assert_eq!(value["snapshot"]["pm03_count"], Value::Null);
+        assert_eq!(value["snapshot"]["tvoc"], Value::Null);
+        assert_eq!(value["snapshot"]["nox"], json!(0.0));
+        assert_eq!(value["snapshot"]["temperature_c"], Value::Null);
+        assert_eq!(value["snapshot"]["humidity"], json!(45.5));
     }
 }

@@ -117,7 +117,7 @@ fn apply_global_event(
             Some(EventOutcome::Unchanged)
         }
         RuntimeEvent::Resize => Some(EventOutcome::Redraw),
-        RuntimeEvent::Ignored => Some(EventOutcome::Unchanged),
+        RuntimeEvent::Ignored | RuntimeEvent::DismissSplash => Some(EventOutcome::Unchanged),
         // Handled by `LoopContext::handle_event`, which needs the clock, the
         // scheduler, and the terminal's hit map.
         RuntimeEvent::Refresh

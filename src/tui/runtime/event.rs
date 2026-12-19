@@ -61,6 +61,9 @@ pub(super) enum RuntimeEvent {
     MouseClick(u16, u16),
     /// The terminal dimensions changed; redraw so layout and hit map stay current.
     Resize,
+    /// An unbound keypress during the startup splash; dismisses the splash
+    /// without priming the main loop.
+    DismissSplash,
     Ignored,
 }
 
@@ -70,6 +73,9 @@ pub(super) enum RuntimeEvent {
 /// toggles the theme picker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum InputMode {
+    /// Startup splash: normal bindings prime the main loop, any other keypress
+    /// dismisses the splash, and mouse events are ignored.
+    Splash,
     /// Dashboard: single-key shortcuts (`q`, `r`, `+`/`-`, `:`, `t`, `c`) and
     /// the `<Space>` leader.
     Normal,
@@ -98,21 +104,27 @@ pub(super) fn input_mode(app: &TuiApp) -> InputMode {
     }
 }
 
-/// Applies a resolved mouse click. Returns whether anything changed, so the
-/// loop only repaints when a click actually landed on something.
+/// Applies a resolved mouse click if the target belongs to the active view and
+/// actually moves selection. Returns whether state changed so the loop skips
+/// no-op redraws and ignores stale hit-map entries from other views.
 pub(super) fn apply_hit(app: &mut TuiApp, target: HitTarget) -> bool {
-    match target {
-        HitTarget::ThemeRow(index) => {
+    match (app.view, target) {
+        (View::ThemeSettings, HitTarget::ThemeRow(index)) => {
+            let before_cursor = app.theme_cursor();
+            let before_theme = app.theme;
             app.select_theme_index(index);
-            true
+            app.theme_cursor() != before_cursor || app.theme != before_theme
         }
-        HitTarget::ConfigRow(index) => {
+        (View::ConfigEditor, HitTarget::ConfigRow(index)) => {
+            let before = app.config_field_cursor();
             app.select_config_field_index(index);
-            true
+            app.config_field_cursor() != before
         }
-        HitTarget::HistoryRow(index) => {
+        (View::History, HitTarget::HistoryRow(index)) => {
+            let before = app.history_metric_id();
             app.select_history_metric_index(index);
-            true
+            app.history_metric_id() != before
         }
+        _ => false,
     }
 }

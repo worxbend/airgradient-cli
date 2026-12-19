@@ -7,11 +7,13 @@
 
 use serde::{Deserialize, Serialize};
 
+mod specs;
 #[cfg(test)]
 mod tests;
 
+use self::specs::{MetricSpec, SPECS};
 use super::air_quality::SensorSnapshot;
-use super::thresholds::{self, Scale, Status};
+use super::thresholds::{Scale, Status};
 
 /// What every renderer shows in place of a reading the device did not report.
 ///
@@ -166,6 +168,21 @@ impl MetricId {
         SPECS[self.index()].key
     }
 
+    /// Resolves a wire/JSON metric key back to its typed identifier.
+    pub fn from_key(key: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|id| id.key() == key)
+    }
+
+    /// Resolves a display-order row index (`0..Metrics::LEN`) to its typed
+    /// identifier.
+    pub const fn from_index(index: usize) -> Option<Self> {
+        if index < Self::ALL.len() {
+            Some(Self::ALL[index])
+        } else {
+            None
+        }
+    }
+
     const fn index(self) -> usize {
         match self {
             Self::Aqi => 0,
@@ -213,13 +230,18 @@ impl Metrics {
         &self.rows[id.index()]
     }
 
+    /// All metric rows as a contiguous slice in display order — AQI first.
+    pub fn as_slice(&self) -> &[Metric] {
+        &self.rows
+    }
+
     /// Every row, in display order — AQI first.
-    pub fn iter(&self) -> impl Iterator<Item = &Metric> {
+    pub fn iter(&self) -> std::slice::Iter<'_, Metric> {
         self.rows.iter()
     }
 
     pub fn by_key(&self, key: &str) -> Option<&Metric> {
-        self.iter().find(|metric| metric.key == key)
+        MetricId::from_key(key).map(|id| self.get(id))
     }
 
     pub fn len(&self) -> usize {
@@ -233,191 +255,66 @@ impl Metrics {
     }
 }
 
-impl<'a> IntoIterator for &'a Metrics {
-    type Item = &'a Metric;
-    type IntoIter = Box<dyn Iterator<Item = &'a Metric> + 'a>;
+impl std::ops::Index<MetricId> for Metrics {
+    type Output = Metric;
 
-    fn into_iter(self) -> Self::IntoIter {
-        Box::new(self.iter())
+    fn index(&self, id: MetricId) -> &Self::Output {
+        self.get(id)
     }
 }
 
-/// One metric's fixed definition: everything about it that does not depend on
-/// a particular reading.
-///
-/// The `read` field is what makes this a table rather than ten hand-written
-/// blocks — it is the only place that knows which [`SensorSnapshot`] field a
-/// metric key refers to, so [`metrics`] and [`series`] cannot disagree about
-/// it.
-struct MetricSpec {
-    key: &'static str,
-    label: &'static str,
-    unit: &'static str,
-    /// Decimal places to format a reading to. Counts (CO2 ppm, particle
-    /// counts, index values) are whole numbers; masses and temperatures are
-    /// not.
-    decimals: usize,
-    /// Nerd Font glyph for this reading, and the plain-Unicode stand-in for
-    /// terminals without a patched font. See [`Metric::icon`].
-    icons: Icons,
-    scale: Scale,
-    read: fn(&SensorSnapshot) -> Option<f64>,
-}
+impl<'a> IntoIterator for &'a Metrics {
+    type Item = &'a Metric;
+    type IntoIter = std::slice::Iter<'a, Metric>;
 
-/// Every metric this tool reports, in the order every renderer shows them.
-///
-/// Row positions match [`MetricId::index`] (AQI first). Plain stand-in glyphs
-/// are single-width, non-emoji East-Asian-Neutral BMP symbols so columns never
-/// shift in `mono` mode or on narrow terminals.
-const SPECS: [MetricSpec; 10] = [
-    MetricSpec {
-        key: "aqi",
-        icons: Icons {
-            nerd: "\u{f0599}",
-            plain: "◒",
-        },
-        label: "AQI",
-        unit: "",
-        decimals: 0,
-        scale: thresholds::AQI,
-        read: |snapshot| snapshot.aqi,
-    },
-    MetricSpec {
-        key: "co2",
-        icons: Icons {
-            nerd: "\u{f07e4}",
-            plain: "◌",
-        },
-        label: "CO2",
-        unit: "ppm",
-        decimals: 0,
-        scale: thresholds::CO2,
-        read: |snapshot| snapshot.co2,
-    },
-    MetricSpec {
-        key: "pm25",
-        icons: Icons {
-            nerd: "\u{f0d77}",
-            plain: "✣",
-        },
-        label: "PM2.5",
-        unit: "ug/m3",
-        decimals: 1,
-        scale: thresholds::PM25,
-        read: |snapshot| snapshot.pm25,
-    },
-    MetricSpec {
-        key: "pm1",
-        icons: Icons {
-            nerd: "\u{f0d77}",
-            plain: "✣",
-        },
-        label: "PM1.0",
-        unit: "ug/m3",
-        decimals: 1,
-        scale: thresholds::PM1,
-        read: |snapshot| snapshot.pm1,
-    },
-    MetricSpec {
-        key: "pm10",
-        icons: Icons {
-            nerd: "\u{f0d77}",
-            plain: "✣",
-        },
-        label: "PM10",
-        unit: "ug/m3",
-        decimals: 1,
-        scale: thresholds::PM10,
-        read: |snapshot| snapshot.pm10,
-    },
-    MetricSpec {
-        key: "pm03_count",
-        icons: Icons {
-            nerd: "\u{f0d77}",
-            plain: "✣",
-        },
-        label: "PM0.3 count",
-        unit: "count/dL",
-        decimals: 0,
-        scale: thresholds::PARTICLE_COUNT,
-        read: |snapshot| snapshot.pm03_count,
-    },
-    MetricSpec {
-        key: "tvoc",
-        icons: Icons {
-            nerd: "\u{f0093}",
-            plain: "❖",
-        },
-        label: "TVOC",
-        unit: "index",
-        decimals: 0,
-        scale: thresholds::TVOC,
-        read: |snapshot| snapshot.tvoc,
-    },
-    MetricSpec {
-        key: "nox",
-        icons: Icons {
-            nerd: "\u{f0e9a}",
-            plain: "≋",
-        },
-        label: "NOx",
-        unit: "index",
-        decimals: 0,
-        scale: thresholds::NOX,
-        read: |snapshot| snapshot.nox,
-    },
-    MetricSpec {
-        key: "temperature_c",
-        icons: Icons {
-            nerd: "\u{f050f}",
-            plain: "▵",
-        },
-        label: "Temperature",
-        unit: "C",
-        decimals: 1,
-        scale: thresholds::TEMPERATURE,
-        read: |snapshot| snapshot.temperature_c,
-    },
-    MetricSpec {
-        key: "humidity",
-        icons: Icons {
-            nerd: "\u{f058e}",
-            plain: "♢",
-        },
-        label: "Humidity",
-        unit: "%",
-        decimals: 1,
-        scale: thresholds::HUMIDITY,
-        read: |snapshot| snapshot.humidity,
-    },
-];
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
 
 pub fn metrics(snapshot: &SensorSnapshot, previous: Option<&SensorSnapshot>) -> Metrics {
     let rows = std::array::from_fn(|index| metric(&SPECS[index], snapshot, previous));
     Metrics { rows }
 }
 
-/// One metric's value across a run of readings, oldest first.
+/// Builds a single metric row without formatting the other nine.
+pub fn metric_for(
+    snapshot: &SensorSnapshot,
+    previous: Option<&SensorSnapshot>,
+    id: MetricId,
+) -> Metric {
+    metric(&SPECS[id.index()], snapshot, previous)
+}
+
+/// One typed metric's value across a run of readings, oldest first.
 ///
-/// A reading the device did not report (or a non-finite float) stays `None`
-/// rather than becoming a zero, so a graph can leave a gap where a sensor
-/// dropped out instead of drawing a plunge to the floor that never happened.
+/// A reading the device did not report (or an out-of-range / non-finite float)
+/// stays `None` rather than becoming a zero, so a graph can leave a gap where
+/// a sensor dropped out instead of drawing a plunge to the floor that never
+/// happened.
+pub fn series_for<'a>(
+    snapshots: impl IntoIterator<Item = &'a SensorSnapshot>,
+    id: MetricId,
+) -> Vec<Option<f64>> {
+    let spec = &SPECS[id.index()];
+    snapshots
+        .into_iter()
+        .map(|snapshot| spec.read_sanitized(snapshot))
+        .collect()
+}
+
+/// One metric's value by wire key across a run of readings, oldest first.
 ///
-/// An unknown key yields an empty series rather than panicking: callers pass
-/// keys from the same table, so this is unreachable, and a missing graph is a
-/// better failure than a crashed dashboard.
+/// An unknown key yields an empty series rather than panicking so callers
+/// passing untrusted keys degrade cleanly.
 pub fn series<'a>(
     snapshots: impl IntoIterator<Item = &'a SensorSnapshot>,
     key: &str,
 ) -> Vec<Option<f64>> {
-    let Some(spec) = SPECS.iter().find(|spec| spec.key == key) else {
+    let Some(id) = MetricId::from_key(key) else {
         return Vec::new();
     };
-
-    snapshots
-        .into_iter()
-        .map(|snapshot| (spec.read)(snapshot).filter(|value| value.is_finite()))
-        .collect()
+    series_for(snapshots, id)
 }
 
 fn metric(
@@ -425,10 +322,8 @@ fn metric(
     snapshot: &SensorSnapshot,
     previous: Option<&SensorSnapshot>,
 ) -> Metric {
-    let value = (spec.read)(snapshot).filter(|value| value.is_finite());
-    let previous = previous
-        .and_then(spec.read)
-        .filter(|value| value.is_finite());
+    let value = spec.read_sanitized(snapshot);
+    let previous = previous.and_then(|prev| spec.read_sanitized(prev));
 
     Metric {
         key: spec.key,
@@ -445,7 +340,18 @@ fn metric(
 }
 
 fn format_value(value: f64, decimals: usize) -> String {
-    format!("{value:.decimals$}")
+    if !value.is_finite() {
+        return MISSING_VALUE.to_owned();
+    }
+
+    let formatted = format!("{value:.decimals$}");
+    if let Some(unsigned) = formatted.strip_prefix('-')
+        && unsigned.bytes().all(|byte| byte == b'0' || byte == b'.')
+    {
+        return unsigned.to_owned();
+    }
+
+    formatted
 }
 
 fn trend(value: Option<f64>, previous: Option<f64>) -> Trend {

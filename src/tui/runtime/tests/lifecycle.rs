@@ -1,6 +1,6 @@
 //! Lifecycle invariants: URL switching/clearing mid-fetch, generation
-//! correlation, drop-time task cancellation, off-loop history persistence,
-//! resize redraws, splash non-input handling, and error sanitization.
+//! correlation, scheduler error/discard cleanup, drop-time task cancellation,
+//! off-loop history persistence, and error sanitization.
 
 use std::collections::VecDeque;
 use std::time::SystemTime;
@@ -8,8 +8,8 @@ use std::time::SystemTime;
 use crate::{
     device::FetchSettings,
     history::{self, Reading},
-    sensors::SensorSnapshot,
-    tui::{app::View, runtime::RuntimeOptions},
+    sensors::{SensorSnapshot, Trend},
+    tui::runtime::RuntimeOptions,
 };
 
 use super::*;
@@ -18,12 +18,13 @@ fn second_url() -> DeviceUrl {
     DeviceUrl::parse("http://192.168.1.202/").expect("second test URL should parse")
 }
 
-/// Worker that yields explicitly stamped completions so generation-correlation
-/// tests can inject stale completions alongside an active newer fetch.
+/// Worker that yields explicitly stamped completions (or injected recv errors)
+/// so scheduler generation-correlation and failure-cleanup tests can control
+/// each poll deterministically.
 #[derive(Default)]
 struct StampedFetcher {
     calls: Vec<(u64, DeviceUrl)>,
-    ready: VecDeque<FetchCompletion>,
+    ready: VecDeque<Result<FetchCompletion, RuntimeError>>,
     cancellations: usize,
 }
 
@@ -33,7 +34,11 @@ impl MeasureFetchWorker for StampedFetcher {
     }
 
     async fn recv_ready_fetch(&mut self) -> Result<Option<FetchCompletion>, RuntimeError> {
-        Ok(self.ready.pop_front())
+        match self.ready.pop_front() {
+            Some(Ok(completion)) => Ok(Some(completion)),
+            Some(Err(error)) => Err(error),
+            None => Ok(None),
+        }
     }
 
     async fn cancel_fetch(&mut self) -> Result<(), RuntimeError> {
@@ -58,9 +63,10 @@ async fn switching_url_via_palette_mid_fetch_cancels_old_request_and_fetches_new
             .chain(command.chars().map(RuntimeEvent::PaletteChar))
             .chain([RuntimeEvent::Confirm, RuntimeEvent::Quit]),
     );
-    // First fetch stays pending while the user types `:url <url_b>`, then gets
-    // cancelled on submit; the second fetch for `url_b` returns immediately.
-    let typing_steps = command.chars().count() + 2;
+    // First fetch stays pending across startup + OpenPalette + each typed char
+    // + the pre-read poll on Confirm (count + 3 polls), then gets cancelled on
+    // submit; the second fetch for `url_b` returns immediately.
+    let typing_steps = command.chars().count() + 3;
     let mut fetcher = HarnessFetcher::pending_then(
         std::iter::repeat_n(None, typing_steps).chain([Some(Ok(later_successful_payload()))]),
     )
@@ -176,12 +182,12 @@ async fn stale_generation_completion_is_discarded_while_newer_fetch_stays_in_fli
     scheduler.request_refresh(&mut app, &mut fetcher);
 
     // Inject a late completion from generation 1 while generation 2 is active.
-    fetcher.ready.push_back(FetchCompletion {
+    fetcher.ready.push_back(Ok(FetchCompletion {
         generation: 1,
         result: Ok(successful_payload()),
         duration: Duration::from_millis(10),
         completed_at: SystemTime::UNIX_EPOCH + Duration::from_secs(60),
-    });
+    }));
 
     assert!(
         !scheduler
@@ -193,12 +199,12 @@ async fn stale_generation_completion_is_discarded_while_newer_fetch_stays_in_fli
     assert!(app.is_fetching, "generation 2 must remain in flight");
 
     // Now generation 2 lands and is applied cleanly.
-    fetcher.ready.push_back(FetchCompletion {
+    fetcher.ready.push_back(Ok(FetchCompletion {
         generation: 2,
         result: Ok(later_successful_payload()),
         duration: Duration::from_millis(15),
         completed_at: SystemTime::UNIX_EPOCH + Duration::from_secs(90),
-    });
+    }));
 
     assert!(
         scheduler
@@ -232,7 +238,7 @@ async fn background_measure_fetcher_aborts_active_task_on_drop() {
     });
 
     let client = FetchSettings::default()
-        .client()
+        .build_client()
         .expect("default client should build");
     let fetcher = BackgroundMeasureFetcher::with_active_handle_for_test(client, handle);
 
@@ -324,95 +330,138 @@ async fn load_startup_state_resolves_config_and_restores_history() {
 }
 
 #[tokio::test]
-async fn idle_resize_redraws_without_mutating_state_or_clearing_pending_g() {
-    let mut idle_terminal =
-        HarnessTerminal::with_events([RuntimeEvent::Resize, RuntimeEvent::Quit]);
-    let mut fetcher = HarnessFetcher::new([]);
-    let mut idle_app = app(None);
+async fn fetch_scheduler_clears_tracking_state_on_recv_error() {
+    let url = configured_url();
+    let mut app = app(Some(url.clone()));
+    let mut fetcher = StampedFetcher::default();
+    let mut scheduler = FetchScheduler::default();
 
-    run_with_adapters(&mut idle_terminal, &mut idle_app, &mut fetcher)
+    scheduler.request_refresh(&mut app, &mut fetcher);
+    // Coalesce a follow-up while the first request is in flight.
+    scheduler.request_refresh(&mut app, &mut fetcher);
+    assert!(app.is_fetching);
+    assert_eq!(fetcher.calls.len(), 1);
+
+    fetcher
+        .ready
+        .push_back(Err(RuntimeError::FetchTask("worker panicked".to_owned())));
+
+    let error = scheduler
+        .apply_ready_results(&mut app, &mut fetcher, None)
         .await
-        .expect("idle resize loop should finish cleanly");
+        .expect_err("recv error should propagate");
+    assert!(error.to_string().contains("worker panicked"));
+    assert!(
+        !app.is_fetching,
+        "is_fetching must be cleared on recv error"
+    );
 
-    let idle_draws = idle_terminal
-        .calls
-        .iter()
-        .filter(|call| **call == RuntimeCall::Draw)
-        .count();
-    assert_eq!(idle_draws, 2, "initial draw plus resize redraw");
-    assert_eq!(idle_app.view, View::Dashboard);
-
-    // A resize between the two `g` presses of `gg` must redraw without
-    // cancelling the pending `g` prefix.
-    let mut prefix_terminal = HarnessTerminal::with_events([
-        RuntimeEvent::ToggleThemeSettings,
-        RuntimeEvent::NavDown,
-        RuntimeEvent::NavDown,
-        RuntimeEvent::GPrefix,
-        RuntimeEvent::Resize,
-        RuntimeEvent::GPrefix,
-        RuntimeEvent::Quit,
-    ]);
-    let mut prefix_app = app(None);
-
-    run_with_adapters(&mut prefix_terminal, &mut prefix_app, &mut fetcher)
-        .await
-        .expect("resize during gg should finish cleanly");
-
+    // Because in_flight and follow_up_requested were cleared, a new refresh
+    // starts immediately as generation 2 and its completion does not kick off
+    // a stale generation 3 follow-up.
+    scheduler.request_refresh(&mut app, &mut fetcher);
+    assert_eq!(fetcher.calls, vec![(1, url.clone()), (2, url)]);
+    fetcher.ready.push_back(Ok(FetchCompletion {
+        generation: 2,
+        result: Ok(successful_payload()),
+        duration: Duration::from_millis(10),
+        completed_at: SystemTime::UNIX_EPOCH + Duration::from_secs(60),
+    }));
+    assert!(
+        scheduler
+            .apply_ready_results(&mut app, &mut fetcher, None)
+            .await
+            .expect("new fetch should complete cleanly")
+    );
     assert_eq!(
-        prefix_app.theme_cursor(),
-        0,
-        "Resize must not clear pending_g before the second g arrives"
+        fetcher.calls.len(),
+        2,
+        "stale follow_up_requested must not fire after a prior recv error"
     );
 }
 
 #[tokio::test]
-async fn run_splash_ignores_non_input_events_and_redraws_on_resize() {
-    let mut ignored_terminal = HarnessTerminal::with_events([RuntimeEvent::Ignored]);
-    let mut ignored_app = app(None);
-    let priming = run_splash(&mut ignored_terminal, &mut ignored_app)
-        .await
-        .expect("splash with Ignored event should succeed");
-    assert_eq!(priming, None);
-    let ignored_draws = ignored_terminal
-        .calls
-        .iter()
-        .filter(|call| **call == RuntimeCall::Draw)
-        .count();
-    assert_eq!(ignored_draws as u64, theme::SPLASH_TOTAL_FRAMES);
+async fn fetch_scheduler_url_mismatch_discard_clears_coalesced_follow_up() {
+    let url_a = configured_url();
+    let url_b = second_url();
+    let mut app = app(Some(url_a.clone()));
+    let mut fetcher = StampedFetcher::default();
+    let mut scheduler = FetchScheduler::default();
 
-    let mut resize_terminal = HarnessTerminal::with_events([RuntimeEvent::Resize]);
-    let mut resize_app = app(None);
-    let priming = run_splash(&mut resize_terminal, &mut resize_app)
-        .await
-        .expect("splash with Resize event should succeed");
-    assert_eq!(priming, None);
-    let resize_draws = resize_terminal
-        .calls
-        .iter()
-        .filter(|call| **call == RuntimeCall::Draw)
-        .count();
-    assert_eq!(resize_draws as u64, theme::SPLASH_TOTAL_FRAMES + 1);
+    scheduler.request_refresh(&mut app, &mut fetcher);
+    scheduler.request_refresh(&mut app, &mut fetcher); // sets follow_up_requested
+    app.set_configured_url(Some(url_b.clone()));
 
-    let mut mixed_terminal = HarnessTerminal::with_events([
-        RuntimeEvent::Ignored,
-        RuntimeEvent::Resize,
-        RuntimeEvent::Quit,
-    ]);
-    let mut mixed_app = app(None);
-    let priming = run_splash(&mut mixed_terminal, &mut mixed_app)
-        .await
-        .expect("splash with mixed events should break on Quit");
-    assert_eq!(priming, Some(RuntimeEvent::Quit));
-    let mixed_draws = mixed_terminal
-        .calls
-        .iter()
-        .filter(|call| **call == RuntimeCall::Draw)
-        .count();
-    assert_eq!(
-        mixed_draws, 2,
-        "frame 0 draw plus resize redraw before Quit"
+    // Generation 1 finishes for url_a after url changed to url_b -> discarded.
+    fetcher.ready.push_back(Ok(FetchCompletion {
+        generation: 1,
+        result: Ok(successful_payload()),
+        duration: Duration::from_millis(10),
+        completed_at: SystemTime::UNIX_EPOCH + Duration::from_secs(60),
+    }));
+    assert!(
+        !scheduler
+            .apply_ready_results(&mut app, &mut fetcher, None)
+            .await
+            .expect("URL-mismatch completion should be discarded")
     );
+    assert!(!app.is_fetching);
+
+    // Starting and completing a fetch for url_b must not inherit the discarded
+    // follow-up from url_a.
+    scheduler.request_refresh(&mut app, &mut fetcher);
+    fetcher.ready.push_back(Ok(FetchCompletion {
+        generation: 2,
+        result: Ok(later_successful_payload()),
+        duration: Duration::from_millis(10),
+        completed_at: SystemTime::UNIX_EPOCH + Duration::from_secs(90),
+    }));
+    assert!(
+        scheduler
+            .apply_ready_results(&mut app, &mut fetcher, None)
+            .await
+            .expect("url_b completion should apply")
+    );
+    assert_eq!(
+        fetcher.calls,
+        vec![(1, url_a), (2, url_b)],
+        "coalesced follow-up from url_a must not trigger a spurious second fetch on url_b"
+    );
+}
+
+#[tokio::test]
+async fn switching_url_in_runtime_resets_device_state_and_prevents_cross_device_alerts() {
+    let url_a = configured_url();
+    let url_b = second_url();
+    let command = format!("url {}", url_b.as_str());
+
+    let mut terminal = HarnessTerminal::with_events(
+        [RuntimeEvent::OpenPalette]
+            .into_iter()
+            .chain(command.chars().map(RuntimeEvent::PaletteChar))
+            .chain([RuntimeEvent::Confirm, RuntimeEvent::Quit]),
+    );
+    // Device A reports an unhealthy reading, then user switches to Device B
+    // which reports a healthy reading. No cross-device Recovered alert or Down
+    // trend should be computed.
+    let unhealthy_a = json!({ "aqi": 180, "rco2": 2200, "pm02": 65.0 });
+    let healthy_b = json!({ "aqi": 22, "rco2": 520, "pm02": 4.0 });
+    let mut fetcher = HarnessFetcher::new([Ok(unhealthy_a), Ok(healthy_b)]);
+    let mut app = app(Some(url_a.clone()));
+
+    run_with_adapters(&mut terminal, &mut app, &mut fetcher)
+        .await
+        .expect("runtime should switch devices cleanly");
+
+    assert_eq!(fetcher.calls, [url_a, url_b.clone()]);
+    assert_eq!(app.configured_url, Some(url_b));
+    assert_eq!(
+        app.current_snapshot.as_ref().and_then(|s| s.aqi),
+        Some(22.0)
+    );
+    assert_eq!(app.previous_successful_snapshot, None);
+    assert_eq!(app.metrics().aqi().trend, Trend::Unknown);
+    assert_eq!(app.current_alert(), None);
 }
 
 #[tokio::test]

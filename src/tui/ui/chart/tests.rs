@@ -213,3 +213,111 @@ fn summary_badge_uses_theme_status_color_for_every_status_and_trims_unitless_spa
         );
     }
 }
+
+fn label_texts(spans: Vec<Span<'static>>) -> Vec<String> {
+    spans
+        .into_iter()
+        .map(|span| span.content.into_owned())
+        .collect()
+}
+
+#[test]
+fn x_labels_reflect_stale_offline_single_instant_and_live_windows() {
+    let theme = Theme::default_theme();
+
+    let stale = PlotBounds::of(&[(-7200.0, 10.0), (-3600.0, 20.0)], 0.0)
+        .expect("stale window should yield bounds");
+    assert_eq!(
+        label_texts(stale.x_labels(theme)),
+        vec!["2h ago", "1h 30m ago", "1h ago"]
+    );
+
+    let single_stale = PlotBounds::of(&[(-3600.0, 10.0), (-3600.0, 12.0)], 0.0)
+        .expect("single-instant stale window should yield bounds");
+    let single_stale_labels = label_texts(single_stale.x_labels(theme));
+    assert_eq!(single_stale_labels[2], "1h ago");
+    assert_ne!(single_stale_labels[2], "now");
+
+    let live = PlotBounds::of(&[(-60.0, 10.0), (0.0, 20.0)], 0.0)
+        .expect("live window should yield bounds");
+    assert_eq!(
+        label_texts(live.x_labels(theme)),
+        vec!["1m ago", "30s ago", "now"]
+    );
+
+    let single_live =
+        PlotBounds::of(&[(0.0, 10.0)], 0.0).expect("single-instant live point should yield bounds");
+    assert_eq!(label_texts(single_live.x_labels(theme))[2], "now");
+}
+
+#[test]
+fn bounds_and_labels_handle_non_finite_and_extreme_finite_values_without_overflow() {
+    let theme = Theme::default_theme();
+    let metric = co2(700.0);
+
+    assert!(PlotBounds::of(&[(f64::NAN, 10.0), (0.0, f64::INFINITY)], 0.0).is_none());
+    assert!(PlotBounds::of(&[(f64::NEG_INFINITY, 10.0), (-5.0, f64::NAN)], 0.0).is_none());
+
+    let filtered = PlotBounds::of(
+        &[
+            (f64::NAN, 10.0),
+            (-60.0, 15.0),
+            (-30.0, f64::INFINITY),
+            (0.0, 25.0),
+        ],
+        0.0,
+    )
+    .expect("finite points survive non-finite neighbours");
+    assert_eq!(filtered.x_min, -60.0);
+    assert_eq!(filtered.x_max, 0.0);
+    assert!(filtered.y_min < 15.0 && filtered.y_max > 25.0);
+
+    for points in [
+        &[(-60.0, 1.7e308), (0.0, 1.7e308)][..],
+        &[(-60.0, -1e308), (0.0, 1e308)][..],
+    ] {
+        let bounds = PlotBounds::of(points, 0.0).expect("extreme finite range should stay finite");
+        assert!(bounds.x_min.is_finite() && bounds.x_max.is_finite());
+        assert!(bounds.y_min.is_finite() && bounds.y_max.is_finite());
+        assert!(bounds.x_min < bounds.x_max);
+        assert!(bounds.y_min < bounds.y_max);
+
+        let y_texts = label_texts(bounds.y_labels(theme, &metric));
+        assert!(
+            y_texts
+                .iter()
+                .all(|text| !text.contains("inf") && !text.contains("NaN")),
+            "unexpected non-finite y_labels: {y_texts:?}"
+        );
+
+        let mut terminal = Terminal::new(TestBackend::new(60, 12)).expect("terminal");
+        terminal
+            .draw(|frame| {
+                let dataset = Dataset::default()
+                    .marker(symbols::Marker::Dot)
+                    .graph_type(GraphType::Line)
+                    .data(points);
+                frame.render_widget(
+                    Chart::new(vec![dataset])
+                        .x_axis(
+                            Axis::default()
+                                .bounds([bounds.x_min, bounds.x_max])
+                                .labels(bounds.x_labels(theme)),
+                        )
+                        .y_axis(
+                            Axis::default()
+                                .bounds([bounds.y_min, bounds.y_max])
+                                .labels(bounds.y_labels(theme, &metric)),
+                        ),
+                    frame.area(),
+                );
+            })
+            .expect("extreme finite bounds must render without panicking");
+    }
+
+    // Extreme x magnitudes must never panic inside Duration conversion.
+    let extreme_age = PlotBounds::of(&[(-1e30, 10.0), (-5e29, 20.0)], 0.0)
+        .expect("extreme x ages should yield bounds");
+    let x_texts = label_texts(extreme_age.x_labels(theme));
+    assert_eq!(x_texts.len(), 3);
+}

@@ -9,5 +9,7 @@ pub mod presentation;
 pub mod thresholds;
 
 pub use air_quality::{SensorSnapshot, parse_snapshot, us_aqi_from_pm25};
-pub use presentation::{Icons, MISSING_VALUE, Metric, MetricId, Metrics, Trend, metrics, series};
+pub use presentation::{
+    Icons, MISSING_VALUE, Metric, MetricId, Metrics, Trend, metric_for, metrics, series, series_for,
+};
 pub use thresholds::{Scale, Status};

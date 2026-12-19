@@ -40,6 +40,21 @@ pub(super) fn aqi_message(app: &TuiApp) -> &'static str {
     }
 }
 
+/// One-line acquisition summary shown in the wide-terminal footer title.
+pub(super) fn footer_status(app: &TuiApp) -> &'static str {
+    if app.current_error.is_some() && app.current_snapshot.is_none() {
+        "No successful measurements yet."
+    } else if app.current_error.is_some() {
+        "Last successful measurements retained."
+    } else if app.is_fetching {
+        "Fetching measurements…"
+    } else if app.current_snapshot.is_some() {
+        "Latest measurements loaded."
+    } else {
+        "Waiting for measurements."
+    }
+}
+
 pub(super) fn fetch_status(app: &TuiApp, now: SystemTime) -> Span<'static> {
     let theme = app.theme;
     if app.configured_url.is_none() {

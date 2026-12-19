@@ -14,13 +14,13 @@ use ratatui::{
 };
 
 use crate::{
-    sensors::{Metric, Metrics},
+    sensors::{Metric, MetricId, Metrics},
     tui::{
         app::TuiApp,
         theme::{Theme, VisualState},
         ui::{
             ADVANCED_LAYOUT_HEIGHT, ADVANCED_LAYOUT_WIDTH, air_monitor, components,
-            format::aqi_message, gauge, history, vertical_gap, widget_block, widget_gap,
+            format::aqi_message, gauge, history, vertical_gap, widget_gap,
         },
     },
 };
@@ -104,7 +104,7 @@ fn compact_sparkline_rows(area: Rect, metric_count: usize) -> u16 {
 
 fn render_compact_dashboard(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     let metrics = app.metrics();
-    let aqi_history = app.metric_history(metrics.aqi().key);
+    let aqi_history = app.metric_history_for(MetricId::Aqi);
     let sparkline_rows = compact_sparkline_rows(area, metrics.len());
 
     let chunks = Layout::default()
@@ -156,26 +156,21 @@ fn render_aqi(
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
-    // The text keeps the rows it needs — including the extra one its message
-    // takes when it wraps — and the sparkline gets only what is spare.
-    let history_rows = history::history_rows_beside_text(inner.height, AQI_TEXT_ROWS_WRAPPED);
-    let [text_area, history_area] = Layout::default()
+    // Text and the single-row band gauge keep their rows first so taller
+    // compact terminals never let the sparkline starve the gauge back to 0.
+    let gauge_rows = gauge::SINGLE_ROW.min(inner.height.saturating_sub(AQI_TEXT_ROWS_WRAPPED));
+    let history_rows = history::history_rows_beside_text(
+        inner.height.saturating_sub(gauge_rows),
+        AQI_TEXT_ROWS_WRAPPED,
+    );
+    let [text_area, meter_area, history_area] = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Min(AQI_TEXT_ROWS_WRAPPED),
+            Constraint::Length(gauge_rows),
             Constraint::Length(history_rows),
         ])
         .areas(inner);
-
-    let [text_area, meter_area] = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Min(AQI_TEXT_ROWS_WRAPPED),
-            Constraint::Length(
-                gauge::SINGLE_ROW.min(text_area.height.saturating_sub(AQI_TEXT_ROWS_WRAPPED)),
-            ),
-        ])
-        .areas(text_area);
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), text_area);
     gauge::render_band_gauge(frame, meter_area, theme, metric);
     history::render_metric_history(frame, history_area, theme, metric, history);
@@ -213,24 +208,16 @@ fn render_metric_grid(frame: &mut Frame<'_>, area: Rect, theme: Theme, metrics: 
         .constraints(vec![Constraint::Length(CELL_HEIGHT); row_count])
         .split(area);
 
-    for (row_index, row_area) in rows.iter().enumerate() {
-        let row_metrics = metrics
-            .iter()
-            .skip(row_index * column_count)
-            .take(column_count)
-            .collect::<Vec<_>>();
-        if row_metrics.is_empty() {
-            continue;
-        }
+    let column_constraints = [Constraint::Fill(1); 2];
 
+    for (row_area, row_metrics) in rows.iter().zip(metrics.as_slice().chunks(column_count)) {
         // `Fill` rather than `Percentage`: percentages that already add up to
         // 100 leave the layout solver no room for the gutter between them, so
         // the cards end up sharing a seam.
-        let column_constraints = vec![Constraint::Fill(1); column_count];
         let columns = Layout::default()
             .direction(Direction::Horizontal)
             .spacing(gap)
-            .constraints(column_constraints)
+            .constraints(&column_constraints[..column_count])
             .split(*row_area);
 
         for (column_area, metric) in columns.iter().zip(row_metrics) {
@@ -266,10 +253,64 @@ fn render_metric_cell(frame: &mut Frame<'_>, area: Rect, theme: Theme, metric: &
 
     frame.render_widget(
         Paragraph::new(lines).block(
-            widget_block(theme)
+            components::block(theme)
                 .style(theme.card_surface(metric.status))
                 .padding(Padding::horizontal(1)),
         ),
         area,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, UNIX_EPOCH};
+
+    use ratatui::{Terminal, backend::TestBackend};
+
+    use super::*;
+    use crate::{
+        history::Reading, refresh_interval::RefreshInterval, sensors::SensorSnapshot, tui::ui,
+    };
+
+    #[test]
+    fn compact_tall_terminal_renders_both_aqi_band_gauge_and_sparkline() {
+        let mut app = TuiApp::new(None, RefreshInterval::clamping(Duration::from_secs(30)));
+        let now = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        app.restore_history((0..12).map(|index| {
+            Reading::new(
+                now - Duration::from_secs((12 - index) * 30),
+                SensorSnapshot {
+                    aqi: Some(30.0 + index as f64 * 4.0),
+                    ..SensorSnapshot::default()
+                },
+            )
+        }));
+        app.current_snapshot = Some(SensorSnapshot {
+            aqi: Some(74.0),
+            ..SensorSnapshot::default()
+        });
+
+        let mut terminal = Terminal::new(TestBackend::new(100, 40)).expect("terminal");
+        terminal
+            .draw(|frame| ui::draw(frame, &app))
+            .expect("compact 100x40 should render");
+        let buffer = terminal.backend().buffer();
+        let output = (0..40)
+            .map(|y| {
+                (0..100)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        assert!(
+            output.contains('█') && output.contains('░'),
+            "compact 100x40 lost the AQI band gauge:\n{output}"
+        );
+        assert!(
+            output.contains("Last 12 readings"),
+            "compact 100x40 lost the AQI sparkline:\n{output}"
+        );
+    }
 }
