@@ -86,7 +86,12 @@ fn visible_window(area: Rect, history: &[Option<f64>]) -> &[Option<f64>] {
 pub(super) fn can_render_history(area: Rect, history: &[Option<f64>]) -> bool {
     area.height >= MIN_HISTORY_HEIGHT
         && area.width >= MIN_HISTORY_WIDTH
-        && visible_window(area, history).iter().flatten().count() >= MIN_READINGS
+        && visible_window(area, history)
+            .iter()
+            .flatten()
+            .filter(|value| value.is_finite())
+            .count()
+            >= MIN_READINGS
 }
 
 /// Draws `history` as a captioned sparkline, newest reading at the right.
@@ -120,11 +125,13 @@ pub(super) fn render_metric_history(
         .iter()
         .flatten()
         .copied()
+        .filter(|value| value.is_finite())
         .fold(f64::NEG_INFINITY, f64::max);
     let low = window
         .iter()
         .flatten()
         .copied()
+        .filter(|value| value.is_finite())
         .fold(f64::INFINITY, f64::min);
 
     frame.render_widget(
@@ -141,7 +148,11 @@ pub(super) fn render_metric_history(
 
     let bars: Vec<Option<u64>> = window
         .iter()
-        .map(|value| value.map(|value| (value.max(0.0) * FIXED_POINT) as u64))
+        .map(|value| {
+            value
+                .filter(|v| v.is_finite())
+                .map(|v| (v.max(0.0) * FIXED_POINT) as u64)
+        })
         .collect();
 
     let (bar_set, absent_symbol) = if theme.nerd_icons {
@@ -324,6 +335,51 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn non_finite_readings_are_ignored_in_guard_caption_and_bars() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let only_non_finite = [Some(f64::NAN), Some(f64::INFINITY), Some(f64::NEG_INFINITY)];
+        assert!(!can_render_history(area(20, 3), &only_non_finite));
+
+        let two_finite_plus_bad = [
+            Some(10.0),
+            Some(f64::NAN),
+            Some(f64::INFINITY),
+            Some(20.0),
+            Some(f64::NEG_INFINITY),
+        ];
+        assert!(!can_render_history(area(20, 3), &two_finite_plus_bad));
+
+        let mixed = [
+            Some(12.0),
+            Some(f64::NAN),
+            Some(24.0),
+            Some(f64::INFINITY),
+            Some(36.0),
+            Some(f64::NEG_INFINITY),
+        ];
+        assert!(can_render_history(area(30, 4), &mixed));
+
+        let metric = aqi_metric();
+        let mut terminal = Terminal::new(TestBackend::new(30, 4)).expect("terminal");
+        terminal
+            .draw(|frame| {
+                render_metric_history(frame, frame.area(), Theme::default_theme(), &metric, &mixed);
+            })
+            .expect("render");
+        let buffer = terminal.backend().buffer();
+        let caption: String = (0..30).map(|x| buffer[(x, 0)].symbol()).collect();
+        assert!(
+            caption.contains("12 - 36"),
+            "unexpected caption: {caption:?}"
+        );
+        assert!(!caption.contains("inf") && !caption.contains("NaN"));
+        for bad_col in [1u16, 3u16, 5u16] {
+            assert_eq!(buffer[(bad_col, 3)].symbol(), "·");
         }
     }
 }

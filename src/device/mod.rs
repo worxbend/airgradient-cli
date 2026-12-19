@@ -42,6 +42,17 @@ impl FetchSettings {
         Self { timeout }
     }
 
+    /// Creates fetch settings with a positive timeout, returning `None` when
+    /// `timeout` is zero so boundary callers can reject instant-expiry
+    /// durations up front.
+    pub const fn try_new(timeout: Duration) -> Option<Self> {
+        if timeout.is_zero() {
+            None
+        } else {
+            Some(Self { timeout })
+        }
+    }
+
     pub const fn timeout(self) -> Duration {
         self.timeout
     }

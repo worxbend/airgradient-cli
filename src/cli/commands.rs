@@ -5,7 +5,11 @@
 
 use std::path::Path;
 
-use crate::{config, terminal_text::sanitize_terminal_text, tui};
+use crate::{
+    config,
+    terminal_text::{escape_json_control_chars, sanitize_terminal_text},
+    tui,
+};
 
 use super::{CliError, ConfigCommand};
 
@@ -59,7 +63,10 @@ pub(super) fn run_config_command(
         eprintln!("warning: {}", sanitize_terminal_text(&warning));
     }
 
-    println!("{}", serde_json::to_string_pretty(&config)?);
+    // Redact embedded credentials and escape raw DEL/C1 control bytes only on
+    // display stdout; on-disk `config.json` keeps whatever was stored/merged.
+    let display_json = serde_json::to_string_pretty(&config.redacted_for_display())?;
+    println!("{}", escape_json_control_chars(&display_json));
 
     Ok(())
 }

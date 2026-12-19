@@ -56,13 +56,12 @@ impl EffectiveConfig {
         let server_url = options
             .url_override
             .as_deref()
-            .map(str::to_owned)
-            .or(config.server_url);
+            .or(config.server_url.as_deref());
 
         // The free function rather than `Config::device_url`, because the rule
         // applies to the override merged over the stored value, not to the
         // stored value alone.
-        match DeviceUrl::parse_optional(server_url.as_deref()) {
+        match DeviceUrl::parse_optional(server_url) {
             Ok(url) => configured_url = url,
             // Only when the bad URL came from the command line. A bad *stored*
             // URL has already been reported by the config layer above, which
@@ -89,12 +88,21 @@ impl EffectiveConfig {
             None => config.refresh_interval,
         };
 
-        let theme_id = options.theme_override.as_deref().unwrap_or(&config.theme);
+        let theme = match options.theme_override.as_deref() {
+            Some(override_id) => match Theme::find(override_id) {
+                Some(theme) => theme,
+                None => {
+                    problems.push(format!("unknown theme `{override_id}`"));
+                    Theme::by_id(&config.theme)
+                }
+            },
+            None => Theme::by_id(&config.theme),
+        };
 
         Self {
             configured_url,
             refresh_interval,
-            theme: Theme::by_id(theme_id),
+            theme,
             current_error: (!problems.is_empty())
                 .then(|| sanitize_terminal_text(&problems.join("; ")).into_owned()),
         }
@@ -307,5 +315,75 @@ mod tests {
                 "error should mention {override_secs}: {error}"
             );
         }
+    }
+
+    #[test]
+    fn valid_theme_override_takes_precedence_over_config_file_without_error() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let path = config_file(temp_dir.path(), r#"{"theme": "nord"}"#);
+        let mut opts = options(path, None);
+        opts.theme_override = Some("DRACULA".to_owned());
+
+        let resolved = EffectiveConfig::resolve(&opts);
+
+        assert_eq!(resolved.theme.id, "dracula");
+        assert!(
+            resolved.current_error.is_none(),
+            "{:?}",
+            resolved.current_error
+        );
+    }
+
+    #[test]
+    fn unknown_theme_override_preserves_config_theme_and_reports_error() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let path = config_file(temp_dir.path(), r#"{"theme": "nord"}"#);
+        let mut opts = options(path, None);
+        opts.theme_override = Some("drakula".to_owned());
+
+        let resolved = EffectiveConfig::resolve(&opts);
+
+        assert_eq!(
+            resolved.theme.id, "nord",
+            "unknown --theme must preserve the configured theme instead of clobbering it"
+        );
+        let error = resolved
+            .current_error
+            .expect("unknown --theme should surface an error");
+        assert!(
+            error.contains("unknown theme `drakula`"),
+            "error should report unknown theme: {error}"
+        );
+    }
+
+    #[test]
+    fn unknown_theme_override_sanitizes_terminal_escape_sequences() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let path = config_file(temp_dir.path(), r#"{"theme": "nord"}"#);
+        let mut opts = options(path, None);
+        opts.theme_override = Some("\x1b]52;c;SGVsbG8=\x07\x1b[31mdrakula\r\n".to_owned());
+
+        let resolved = EffectiveConfig::resolve(&opts);
+
+        assert_eq!(resolved.theme.id, "nord");
+        let error = resolved
+            .current_error
+            .expect("unknown --theme with escapes should surface an error");
+        assert!(
+            !error.chars().any(char::is_control),
+            "control characters survived sanitization: {error:?}"
+        );
+        assert!(
+            !error.contains("SGVsbG8="),
+            "OSC 52 payload survived sanitization: {error:?}"
+        );
+        assert!(
+            !error.contains("[31m"),
+            "CSI payload survived sanitization: {error:?}"
+        );
+        assert!(
+            error.contains("unknown theme `drakula"),
+            "sanitized theme name missing from error: {error}"
+        );
     }
 }

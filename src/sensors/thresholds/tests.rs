@@ -188,16 +188,39 @@ fn classify_keeps_valid_readings_above_gauge_ceiling_and_at_sensor_edges() {
 }
 
 #[test]
+fn classify_rejects_values_above_valid_max_for_every_scale() {
+    let expected = [
+        (AQI, AQI_BOUNDS.1, Status::VeryUnhealthy),
+        (CO2, CO2_BOUNDS.1, Status::VeryUnhealthy),
+        (PM25, PM_MASS_BOUNDS.1, Status::VeryUnhealthy),
+        (PM1, PM_MASS_BOUNDS.1, Status::VeryUnhealthy),
+        (PM10, PM_MASS_BOUNDS.1, Status::VeryUnhealthy),
+        (PARTICLE_COUNT, PM03_COUNT_BOUNDS.1, Status::VeryUnhealthy),
+        (TVOC, TVOC_BOUNDS.1, Status::VeryUnhealthy),
+        (NOX, NOX_BOUNDS.1, Status::VeryUnhealthy),
+        (TEMPERATURE, TEMPERATURE_BOUNDS.1, Status::Elevated),
+        (HUMIDITY, HUMIDITY_BOUNDS.1, Status::Unhealthy),
+    ];
+
+    for (scale, valid_max, status_at_edge) in expected {
+        assert_eq!(scale.valid_max(), valid_max);
+        assert_eq!(scale.classify(Some(valid_max)), status_at_edge);
+        assert_eq!(scale.classify(Some(valid_max + 0.1)), Status::Unknown);
+        assert_eq!(scale.classify(Some(f64::MAX)), Status::Unknown);
+    }
+}
+
+#[test]
 fn comfort_scale_equality_compares_band_definitions() {
     let altered = Scale {
         kind: ScaleKind::Comfort {
             good: (20.0, 24.0),
             moderate: (16.0, 30.0),
             outside: Status::Elevated,
-            valid_max: TEMPERATURE_BOUNDS.1,
         },
         min: TEMPERATURE.min(),
         max: TEMPERATURE.max(),
+        valid_max: TEMPERATURE.valid_max(),
     };
     assert_ne!(TEMPERATURE, altered);
 }

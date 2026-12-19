@@ -53,7 +53,8 @@ struct TopFormatFlags {
     no_color: bool,
 }
 
-enum NonFetchCommand {
+enum FormatRejectionTarget {
+    Tui,
     Config,
     Themes,
 }
@@ -69,115 +70,136 @@ pub(super) fn resolve_action(cli: Cli) -> Result<CliAction, CliError> {
         return resolve_tui(cli);
     }
 
-    let Cli {
-        url,
-        refresh,
-        theme,
-        config,
-        json,
-        waybar,
-        waybar_format,
-        no_color,
-        verbose,
-        tui: _,
-        command,
-    } = cli;
-
     // `--refresh` and `--theme` only apply to the live dashboard.
-    if refresh.is_some() {
+    if cli.refresh.is_some() {
         return Err(CliError::RefreshRequiresTui);
     }
-    if theme.is_some() {
+    if cli.theme.is_some() {
         return Err(CliError::ThemeRequiresTui);
     }
 
     let top_flags = TopFormatFlags {
-        json,
-        waybar,
-        waybar_format,
-        no_color,
+        json: cli.json,
+        waybar: cli.waybar,
+        waybar_format: cli.waybar_format,
+        no_color: cli.no_color,
     };
 
-    match command {
+    match cli.command {
         Some(Command::Config { command }) => {
-            reject_non_fetch_flags(&top_flags, NonFetchCommand::Config)?;
-            Ok(CliAction::Config {
-                command,
-                config_path: config,
-            })
+            resolve_config(command, cli.config, cli.url.is_some(), &top_flags)
         }
         Some(Command::Themes) => {
-            reject_non_fetch_flags(&top_flags, NonFetchCommand::Themes)?;
-            Ok(CliAction::Themes)
+            resolve_themes(cli.url.is_some(), cli.config.is_some(), &top_flags)
         }
-        Some(Command::Fetch(args)) => Ok(CliAction::Fetch(FetchAction {
-            url_override: url,
-            config_path: config,
-            format: resolve_fetch_format(top_flags, Some(args))?,
-            verbose,
-        })),
-        None => Ok(CliAction::Fetch(FetchAction {
-            url_override: url,
-            config_path: config,
-            format: resolve_fetch_format(top_flags, None)?,
-            verbose,
-        })),
+        Some(Command::Fetch(args)) => {
+            resolve_fetch(cli.url, cli.config, cli.verbose, top_flags, Some(args))
+        }
+        None => resolve_fetch(cli.url, cli.config, cli.verbose, top_flags, None),
     }
 }
 
 fn resolve_tui(cli: Cli) -> Result<CliAction, CliError> {
-    let Cli {
-        url,
-        refresh,
-        theme,
-        config,
-        json,
-        waybar,
-        waybar_format,
-        no_color: _,
-        verbose: _,
-        tui: _,
-        command,
-    } = cli;
-
-    if command.is_some() {
+    if cli.command.is_some() {
         return Err(CliError::SubcommandUnsupportedWithTui);
     }
-    if json {
-        return Err(CliError::JsonUnsupportedForTui);
-    }
-    if waybar {
-        return Err(CliError::WaybarUnsupportedForTui);
-    }
-    if waybar_format.is_some() {
-        return Err(CliError::WaybarFormatRequiresWaybar);
-    }
+    reject_one_shot_format_flags(
+        cli.json,
+        cli.waybar,
+        cli.waybar_format.is_some(),
+        FormatRejectionTarget::Tui,
+    )?;
 
     Ok(CliAction::Tui(TuiAction {
-        config_path: config,
-        url_override: url,
-        refresh_override_secs: refresh,
-        theme_override: theme,
+        config_path: cli.config,
+        url_override: cli.url,
+        refresh_override_secs: cli.refresh,
+        theme_override: cli.theme,
     }))
 }
 
-fn reject_non_fetch_flags(flags: &TopFormatFlags, target: NonFetchCommand) -> Result<(), CliError> {
-    if flags.json && flags.waybar {
+fn resolve_config(
+    command: ConfigCommand,
+    config_path: Option<PathBuf>,
+    has_url: bool,
+    flags: &TopFormatFlags,
+) -> Result<CliAction, CliError> {
+    reject_one_shot_format_flags(
+        flags.json,
+        flags.waybar,
+        flags.waybar_format.is_some(),
+        FormatRejectionTarget::Config,
+    )?;
+    if has_url {
+        return Err(CliError::UrlUnsupportedForConfig);
+    }
+
+    Ok(CliAction::Config {
+        command,
+        config_path,
+    })
+}
+
+fn resolve_themes(
+    has_url: bool,
+    has_config: bool,
+    flags: &TopFormatFlags,
+) -> Result<CliAction, CliError> {
+    reject_one_shot_format_flags(
+        flags.json,
+        flags.waybar,
+        flags.waybar_format.is_some(),
+        FormatRejectionTarget::Themes,
+    )?;
+    if has_url {
+        return Err(CliError::UrlUnsupportedForThemes);
+    }
+    if has_config {
+        return Err(CliError::ConfigUnsupportedForThemes);
+    }
+
+    Ok(CliAction::Themes)
+}
+
+fn resolve_fetch(
+    url_override: Option<String>,
+    config_path: Option<PathBuf>,
+    verbose: u8,
+    top_flags: TopFormatFlags,
+    nested: Option<FetchArgs>,
+) -> Result<CliAction, CliError> {
+    Ok(CliAction::Fetch(FetchAction {
+        url_override,
+        config_path,
+        format: resolve_fetch_format(top_flags, nested)?,
+        verbose,
+    }))
+}
+
+fn reject_one_shot_format_flags(
+    json: bool,
+    waybar: bool,
+    has_waybar_format: bool,
+    target: FormatRejectionTarget,
+) -> Result<(), CliError> {
+    if json && waybar {
         return Err(CliError::WaybarConflictsWithJson);
     }
-    if flags.json {
+    if json {
         return Err(match target {
-            NonFetchCommand::Config => CliError::JsonUnsupportedForConfig,
-            NonFetchCommand::Themes => CliError::JsonUnsupportedForThemes,
+            FormatRejectionTarget::Tui => CliError::JsonUnsupportedForTui,
+            FormatRejectionTarget::Config => CliError::JsonUnsupportedForConfig,
+            FormatRejectionTarget::Themes => CliError::JsonUnsupportedForThemes,
         });
     }
-    if flags.waybar {
+    if waybar {
         return Err(match target {
-            NonFetchCommand::Config => CliError::WaybarUnsupportedForConfig,
-            NonFetchCommand::Themes => CliError::WaybarUnsupportedForThemes,
+            FormatRejectionTarget::Tui => CliError::WaybarUnsupportedForTui,
+            FormatRejectionTarget::Config => CliError::WaybarUnsupportedForConfig,
+            FormatRejectionTarget::Themes => CliError::WaybarUnsupportedForThemes,
         });
     }
-    if flags.waybar_format.is_some() {
+    if has_waybar_format {
         return Err(CliError::WaybarFormatRequiresWaybar);
     }
     Ok(())

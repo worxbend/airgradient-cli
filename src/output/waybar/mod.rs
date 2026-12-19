@@ -60,6 +60,10 @@ struct BarView {
     percentage: Option<i64>,
 }
 
+/// Render a live reading using the default full-reading layout.
+///
+/// To customize the bar text with a pre-validated [`WaybarTemplate`], use
+/// [`render_live_with_template`].
 pub fn render_live(snapshot: &SensorSnapshot, metadata: OutputMetadata<'_>) -> String {
     render_live_with_template(snapshot, metadata, None)
 }
@@ -81,7 +85,12 @@ pub fn render_live_with_template(
     })
 }
 
-/// `template` is a `--waybar-format` string. `None` is the full reading line.
+/// Parse `template` (a `--waybar-format` string, or `None` for the default full
+/// reading line) and render a live reading.
+///
+/// Prefer parsing once with [`WaybarTemplate::parse`] and calling
+/// [`render_live_with_template`] when rendering repeatedly or separating format
+/// validation from I/O.
 pub fn render_live_formatted(
     snapshot: &SensorSnapshot,
     metadata: OutputMetadata<'_>,
@@ -95,6 +104,8 @@ pub fn render_live_formatted(
     ))
 }
 
+/// Render the offline Waybar JSON payload when neither a live nor a cached
+/// reading is available.
 pub fn render_offline(error: &str) -> String {
     encode(&WaybarOutput {
         text: OFFLINE_TEXT.to_owned(),
@@ -104,6 +115,10 @@ pub fn render_offline(error: &str) -> String {
     })
 }
 
+/// Render a cached stale reading using the default full-reading layout.
+///
+/// Prefer [`render_stale_with_template`] with [`StaleContext`] and a
+/// pre-validated [`WaybarTemplate`] when customizing the bar text.
 pub fn render_stale(
     snapshot: &SensorSnapshot,
     metadata: OutputMetadata<'_>,
@@ -124,7 +139,11 @@ pub fn render_stale_with_template(
     let rows = metrics(snapshot, None);
     let view = bar_view(&rows, template);
     let mut text = view.text;
-    text.push_str(STALE_SUFFIX);
+    if text.is_empty() {
+        text.push_str(STALE_CLASS);
+    } else {
+        text.push_str(STALE_SUFFIX);
+    }
     encode(&WaybarOutput {
         text,
         tooltip: stale_tooltip(stale, metadata.device_url, &rows),
@@ -133,6 +152,12 @@ pub fn render_stale_with_template(
     })
 }
 
+/// Parse `template` (a `--waybar-format` string, or `None` for the default full
+/// reading line) and render a cached stale reading.
+///
+/// Prefer parsing once with [`WaybarTemplate::parse`] and calling
+/// [`render_stale_with_template`] with [`StaleContext`] so format errors are
+/// caught before fallback rendering runs.
 pub fn render_stale_formatted(
     snapshot: &SensorSnapshot,
     metadata: OutputMetadata<'_>,
@@ -208,12 +233,13 @@ fn percentage_for(rows: &Metrics, ids: &[MetricId]) -> Option<i64> {
     }
 }
 
-/// How old a cached reading is, for the stale tooltip.
+/// How old a cached reading is, formatted for [`StaleContext::age`] and the
+/// stale Waybar tooltip.
 ///
 /// One unit, on purpose: the tooltip also lists every metric, so the age line
-/// stays short. A stamp in the future (clock step) reads as "just now" rather
+/// stays short. A stamp in the future (clock step) reads as `"just now"` rather
 /// than a negative age, and the `stale` class still says it is not a new fetch.
-pub(crate) fn format_reading_age(reading_at: SystemTime, now: SystemTime) -> String {
+pub fn format_reading_age(reading_at: SystemTime, now: SystemTime) -> String {
     let Ok(elapsed) = now.duration_since(reading_at) else {
         return "just now".to_string();
     };
@@ -277,6 +303,7 @@ fn aqi_percentage(rows: &Metrics) -> Option<i64> {
     if !(0.0..=metric.scale.max()).contains(&aqi) {
         return None;
     }
-    let normalized = if aqi == 0.0 { 0.0 } else { aqi };
-    Some(normalized.round() as i64)
+    // Match `format!("{value:.0}")` (round-half-to-even) so `percentage` never
+    // disagrees with the rounded AQI printed in `text` and `tooltip`.
+    Some(aqi.round_ties_even() as i64)
 }

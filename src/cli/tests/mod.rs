@@ -14,9 +14,8 @@ use crate::{
 };
 
 use super::{
-    Cli, CliError, ConfigCommand,
+    Cli, CliError, ConfigCommand, StreamColorPolicy,
     env::{fetch_settings_from, no_color_env_from, recording_path_from},
-    fetch::should_disable_text_color,
     resolve::{CliAction, FetchAction, OneShotFormat, TuiAction, resolve_action},
     write_error,
 };
@@ -50,19 +49,47 @@ fn recording_path_opt_out_stops_recording_even_when_empty_value() {
 }
 
 #[test]
-fn no_color_env_follows_non_empty_convention_and_wires_into_text_color_policy() {
+fn no_color_env_follows_non_empty_convention_and_wires_into_stream_color_policy() {
     assert!(!no_color_env_from(None));
     assert!(!no_color_env_from(Some(OsStr::new(""))));
     assert!(no_color_env_from(Some(OsStr::new("1"))));
     assert!(no_color_env_from(Some(OsStr::new("0"))));
     assert!(no_color_env_from(Some(OsStr::new("true"))));
 
-    // Color is enabled only when `--no-color` is absent, stdout is a TTY, and
-    // `NO_COLOR` is unset/empty.
-    assert!(!should_disable_text_color(false, true, false));
-    assert!(should_disable_text_color(true, true, false));
-    assert!(should_disable_text_color(false, false, false));
-    assert!(should_disable_text_color(false, true, true));
+    // Color is enabled only when `--no-color` is absent, the stream is a TTY,
+    // and `NO_COLOR` is unset/empty.
+    assert!(
+        StreamColorPolicy {
+            no_color_flag: false,
+            stream_is_tty: true,
+            no_color_env: false,
+        }
+        .is_enabled()
+    );
+    assert!(
+        !StreamColorPolicy {
+            no_color_flag: true,
+            stream_is_tty: true,
+            no_color_env: false,
+        }
+        .is_enabled()
+    );
+    assert!(
+        !StreamColorPolicy {
+            no_color_flag: false,
+            stream_is_tty: false,
+            no_color_env: false,
+        }
+        .is_enabled()
+    );
+    assert!(
+        !StreamColorPolicy {
+            no_color_flag: false,
+            stream_is_tty: true,
+            no_color_env: true,
+        }
+        .is_enabled()
+    );
 }
 
 #[test]
@@ -72,17 +99,57 @@ fn fetch_settings_from_parses_default_valid_and_invalid_overrides() {
         FetchSettings::default()
     );
     assert_eq!(
-        fetch_settings_from(Some("250")).expect("numeric override should parse"),
+        fetch_settings_from(Some(OsStr::new("250"))).expect("numeric override should parse"),
         FetchSettings::new(Duration::from_millis(250))
     );
 
-    for invalid in ["", "abc", "-10"] {
-        let err = fetch_settings_from(Some(invalid)).expect_err("invalid timeout should fail");
+    for invalid in ["", "0", "abc", "-10"] {
+        let err = fetch_settings_from(Some(OsStr::new(invalid)))
+            .expect_err("invalid timeout should fail");
         assert!(
             matches!(err, CliError::InvalidFetchTimeoutOverride { ref value, .. } if value == invalid),
             "input={invalid:?}, got {err:?}"
         );
+        let message = err.to_string();
+        assert!(
+            message.contains("invalid fetch timeout override"),
+            "{message}"
+        );
+        assert!(
+            message.contains("AIRGRADIENT_CLI_FETCH_TIMEOUT_MS"),
+            "{message}"
+        );
+        assert!(
+            message.contains("(expected a positive integer number of milliseconds)"),
+            "{message}"
+        );
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn fetch_settings_from_rejects_non_utf8_override() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let raw = OsStr::from_bytes(b"250\xff");
+    let err = fetch_settings_from(Some(raw)).expect_err("non-UTF-8 timeout should fail");
+    assert!(
+        matches!(err, CliError::NonUtf8FetchTimeoutOverride { .. }),
+        "{err:?}"
+    );
+    let message = err.to_string();
+    assert!(
+        message.contains("invalid fetch timeout override"),
+        "{message}"
+    );
+    assert!(
+        message.contains("AIRGRADIENT_CLI_FETCH_TIMEOUT_MS"),
+        "{message}"
+    );
+    assert!(
+        message.contains("(expected a positive integer number of milliseconds)"),
+        "{message}"
+    );
 }
 
 #[test]
@@ -321,6 +388,54 @@ fn resolve_action_checks_mode_and_subcommand_conflicts_before_parsing_waybar_for
         resolve_action(parse_cli(&["--waybar", "--waybar-format", "{bad}"])),
         Err(CliError::WaybarFormat(WaybarFormatError::UnknownPlaceholder(name))) if name == "bad"
     ));
+}
+
+#[test]
+fn resolve_action_rejects_unsupported_url_config_and_consistent_json_waybar_conflicts() {
+    assert!(matches!(
+        resolve_action(parse_cli(&["--url", "192.168.1.201", "config", "show"])),
+        Err(CliError::UrlUnsupportedForConfig)
+    ));
+    assert!(matches!(
+        resolve_action(parse_cli(&["--url", "192.168.1.201", "themes"])),
+        Err(CliError::UrlUnsupportedForThemes)
+    ));
+    assert!(matches!(
+        resolve_action(parse_cli(&["--config", "/tmp/c.json", "themes"])),
+        Err(CliError::ConfigUnsupportedForThemes)
+    ));
+
+    // `--no-color` remains valid on non-fetch commands because it controls
+    // stderr verbose tracing ANSI output as well.
+    assert_eq!(
+        resolve_action(parse_cli(&["--no-color", "config", "path"]))
+            .expect("--no-color should be allowed on config"),
+        CliAction::Config {
+            command: ConfigCommand::Path,
+            config_path: None,
+        }
+    );
+    assert_eq!(
+        resolve_action(parse_cli(&["--no-color", "themes"]))
+            .expect("--no-color should be allowed on themes"),
+        CliAction::Themes
+    );
+
+    // `--json --waybar` reports the direct conflict consistently across modes.
+    for args in [
+        vec!["--tui", "--json", "--waybar"],
+        vec!["--json", "--waybar", "config", "show"],
+        vec!["--json", "--waybar", "themes"],
+        vec!["--json", "--waybar"],
+    ] {
+        assert!(
+            matches!(
+                resolve_action(parse_cli(&args)),
+                Err(CliError::WaybarConflictsWithJson)
+            ),
+            "args={args:?}"
+        );
+    }
 }
 
 #[test]

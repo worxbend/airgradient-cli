@@ -51,6 +51,9 @@ pub(super) struct CrosstermRuntime {
 
 impl TerminalRuntime for CrosstermRuntime {
     fn enter(&mut self) -> Result<(), RuntimeError> {
+        if self.session.is_some() {
+            return Err(io::Error::other("terminal session already initialized").into());
+        }
         self.session = Some(TerminalSession::enter()?);
         Ok(())
     }
@@ -117,6 +120,18 @@ impl CrosstermRuntime {
             .as_mut()
             .ok_or_else(|| io::Error::other("terminal session was not initialized").into())
     }
+
+    #[cfg(test)]
+    pub(super) fn with_inactive_session_for_test() -> Self {
+        Self {
+            session: Some(TerminalSession::inactive_for_test()),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_session(&self) -> bool {
+        self.session.is_some()
+    }
 }
 
 /// Which terminal modifications this process turned on, and therefore owes the
@@ -160,39 +175,80 @@ struct TerminalSession {
     hits: HitMap,
 }
 
+/// Unwinds partial terminal setup on early return or panic unless disarmed
+/// when ownership moves into [`TerminalSession`].
+pub(super) struct SetupGuard<F: FnMut(TerminalState)> {
+    pub(super) state: TerminalState,
+    cleanup: F,
+}
+
+impl<F: FnMut(TerminalState)> SetupGuard<F> {
+    pub(super) fn new(state: TerminalState, cleanup: F) -> Self {
+        Self { state, cleanup }
+    }
+
+    pub(super) fn disarm(mut self) -> TerminalState {
+        std::mem::replace(&mut self.state, TerminalState::NONE)
+    }
+}
+
+impl<F: FnMut(TerminalState)> Drop for SetupGuard<F> {
+    fn drop(&mut self) {
+        if self.state != TerminalState::NONE {
+            (self.cleanup)(self.state);
+        }
+    }
+}
+
 impl TerminalSession {
+    #[cfg(test)]
+    fn inactive_for_test() -> Self {
+        use ratatui::{TerminalOptions, Viewport, layout::Rect};
+
+        let terminal = Terminal::with_options(
+            CrosstermBackend::new(io::stdout()),
+            TerminalOptions {
+                viewport: Viewport::Fixed(Rect::new(0, 0, 80, 24)),
+            },
+        )
+        .expect("fixed viewport terminal should not require a TTY");
+
+        Self {
+            terminal,
+            state: TerminalState::NONE,
+            hits: HitMap::default(),
+        }
+    }
+
     /// Enters raw mode and the alternate screen, unwinding whatever already
-    /// succeeded if a later step fails — otherwise a failed launch would exit
-    /// leaving the user's shell in raw mode.
+    /// succeeded if a later step fails or panics — otherwise a failed launch
+    /// would exit leaving the user's shell in raw mode.
     fn enter() -> Result<Self, RuntimeError> {
         enable_raw_mode()?;
-        let mut state = TerminalState {
-            raw_mode: true,
-            cursor_restore_needed: true,
-            ..TerminalState::NONE
-        };
+        let mut guard = SetupGuard::new(
+            TerminalState {
+                raw_mode: true,
+                cursor_restore_needed: true,
+                ..TerminalState::NONE
+            },
+            |state| {
+                let mut stdout = io::stdout();
+                cleanup_failed_terminal_setup(&mut stdout, state);
+            },
+        );
 
         let mut stdout = io::stdout();
-        if let Err(error) = execute!(stdout, EnterAlternateScreen) {
-            cleanup_failed_terminal_setup(&mut stdout, state);
-            return Err(error.into());
-        }
-        state.alternate_screen = true;
+        execute!(stdout, EnterAlternateScreen)?;
+        guard.state.alternate_screen = true;
 
         // Mouse capture is best-effort: a terminal that refuses it still gets
         // a fully keyboard-driven TUI, which is worse than nothing only if we
         // aborted the launch over it.
-        state.mouse_capture = execute!(stdout, EnableMouseCapture).is_ok();
+        guard.state.mouse_capture = execute!(stdout, EnableMouseCapture).is_ok();
 
         let backend = CrosstermBackend::new(stdout);
-        let terminal = match Terminal::new(backend) {
-            Ok(terminal) => terminal,
-            Err(error) => {
-                let mut stdout = io::stdout();
-                cleanup_failed_terminal_setup(&mut stdout, state);
-                return Err(error.into());
-            }
-        };
+        let terminal = Terminal::new(backend)?;
+        let state = guard.disarm();
 
         Ok(Self {
             terminal,
@@ -262,11 +318,69 @@ pub(super) enum TerminalCleanupStep {
     DisableRawMode,
 }
 
+/// Stack-allocated sequence of up to 4 [`TerminalCleanupStep`] values so
+/// terminal teardown (including `Drop` during panic unwind) never allocates.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct CleanupSteps {
+    steps: [TerminalCleanupStep; 4],
+    len: usize,
+}
+
+impl CleanupSteps {
+    const fn new() -> Self {
+        Self {
+            steps: [TerminalCleanupStep::DisableRawMode; 4],
+            len: 0,
+        }
+    }
+
+    fn push(&mut self, step: TerminalCleanupStep) {
+        debug_assert!(self.len < self.steps.len());
+        self.steps[self.len] = step;
+        self.len += 1;
+    }
+
+    pub(super) fn as_slice(&self) -> &[TerminalCleanupStep] {
+        &self.steps[..self.len]
+    }
+}
+
+impl std::ops::Deref for CleanupSteps {
+    type Target = [TerminalCleanupStep];
+
+    fn deref(&self) -> &Self::Target {
+        self.as_slice()
+    }
+}
+
+impl PartialEq for CleanupSteps {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl Eq for CleanupSteps {}
+
+impl<const N: usize> PartialEq<[TerminalCleanupStep; N]> for CleanupSteps {
+    fn eq(&self, other: &[TerminalCleanupStep; N]) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl IntoIterator for CleanupSteps {
+    type Item = TerminalCleanupStep;
+    type IntoIter = std::iter::Take<std::array::IntoIter<TerminalCleanupStep, 4>>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.steps.into_iter().take(self.len)
+    }
+}
+
 /// The teardown steps for a given amount of setup, in the order they must
 /// run: leave the alternate screen and show the cursor *before* leaving raw
 /// mode, so the cursor is restored on the screen the user is returning to.
-pub(super) fn terminal_cleanup_steps(state: TerminalState) -> Vec<TerminalCleanupStep> {
-    let mut steps = Vec::new();
+pub(super) fn terminal_cleanup_steps(state: TerminalState) -> CleanupSteps {
+    let mut steps = CleanupSteps::new();
 
     // Mouse capture goes first: it is written to the alternate screen, so
     // releasing it after leaving would emit the escape sequence onto the
@@ -317,62 +431,5 @@ fn cleanup_failed_terminal_setup<W: io::Write>(writer: &mut W, state: TerminalSt
 impl Drop for TerminalSession {
     fn drop(&mut self) {
         let _ = self.restore();
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use crossterm::event::{KeyCode, KeyEvent, KeyEventState, KeyModifiers};
-
-    use super::*;
-
-    #[test]
-    fn map_crossterm_event_maps_resize_to_redraw_in_every_mode() {
-        for mode in [
-            InputMode::Splash,
-            InputMode::Normal,
-            InputMode::Leader,
-            InputMode::ModalNav,
-            InputMode::TextEntry,
-        ] {
-            assert_eq!(
-                map_crossterm_event(Event::Resize(120, 40), mode),
-                RuntimeEvent::Resize
-            );
-        }
-    }
-
-    #[test]
-    fn map_crossterm_event_ignores_key_release_and_focus_events() {
-        let release = KeyEvent {
-            code: KeyCode::Char('q'),
-            modifiers: KeyModifiers::NONE,
-            kind: KeyEventKind::Release,
-            state: KeyEventState::NONE,
-        };
-        assert_eq!(
-            map_crossterm_event(Event::Key(release), InputMode::Normal),
-            RuntimeEvent::Ignored
-        );
-        assert_eq!(
-            map_crossterm_event(Event::FocusGained, InputMode::Normal),
-            RuntimeEvent::Ignored
-        );
-        assert_eq!(
-            map_crossterm_event(Event::FocusLost, InputMode::Normal),
-            RuntimeEvent::Ignored
-        );
-        assert_eq!(
-            map_crossterm_event(Event::Key(release), InputMode::Splash),
-            RuntimeEvent::Ignored
-        );
-        assert_eq!(
-            map_crossterm_event(Event::FocusGained, InputMode::Splash),
-            RuntimeEvent::Ignored
-        );
-        assert_eq!(
-            map_crossterm_event(Event::FocusLost, InputMode::Splash),
-            RuntimeEvent::Ignored
-        );
     }
 }

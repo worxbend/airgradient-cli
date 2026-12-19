@@ -194,7 +194,17 @@ async fn load_startup_state(
         let restored_history = startup_options
             .history_path
             .as_deref()
-            .and_then(|path| history::load_recent(path, MAX_READING_HISTORY).ok())
+            .and_then(|path| {
+                history::load_recent(path, MAX_READING_HISTORY)
+                    .inspect_err(|error| {
+                        tracing::warn!(
+                            path = %path.display(),
+                            error = %error,
+                            "failed to load startup reading history"
+                        );
+                    })
+                    .ok()
+            })
             .unwrap_or_default();
         (effective_config, restored_history)
     })
@@ -202,10 +212,16 @@ async fn load_startup_state(
     .map_err(|error| io::Error::other(format!("startup I/O task failed: {error}")).into())
 }
 
-/// Both stdout and stderr must be TTYs: the alternate screen goes to stdout,
-/// but a redirected stderr would still let panics and errors scribble over it.
+/// Both stdin and stdout must be TTYs: crossterm reads raw-mode input from
+/// stdin and draws the alternate screen to stdout. Stderr is intentionally not
+/// required so `airgradient-cli --tui -vv 2>debug.log` can capture diagnostics
+/// without blocking launch (see `src/main.rs`).
+const fn is_interactive_terminal(stdin_is_tty: bool, stdout_is_tty: bool) -> bool {
+    stdin_is_tty && stdout_is_tty
+}
+
 fn ensure_interactive_terminal() -> Result<(), RuntimeError> {
-    if io::stdout().is_terminal() && io::stderr().is_terminal() {
+    if is_interactive_terminal(io::stdin().is_terminal(), io::stdout().is_terminal()) {
         Ok(())
     } else {
         Err(RuntimeError::NonInteractiveTerminal)

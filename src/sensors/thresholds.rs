@@ -11,7 +11,10 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::air_quality::{HUMIDITY_BOUNDS, TEMPERATURE_BOUNDS};
+use super::air_quality::{
+    AQI_BOUNDS, CO2_BOUNDS, HUMIDITY_BOUNDS, NOX_BOUNDS, PM_MASS_BOUNDS, PM03_COUNT_BOUNDS,
+    TEMPERATURE_BOUNDS, TVOC_BOUNDS,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -79,13 +82,11 @@ enum ScaleKind {
     /// Ascending `(band_ends_at, status)` table shared by classifier and gauge.
     Banded(&'static [(f64, Status)]),
     /// Symmetric/nested comfort bands around a middle, drawn as a continuous
-    /// gauge without hazard ticks. `valid_max` caps physically possible
-    /// readings independently from the gauge ceiling [`Scale::max`].
+    /// gauge without hazard ticks.
     Comfort {
         good: (f64, f64),
         moderate: (f64, f64),
         outside: Status,
-        valid_max: f64,
     },
 }
 
@@ -97,41 +98,57 @@ pub struct Scale {
     kind: ScaleKind,
     min: f64,
     max: f64,
+    valid_max: f64,
 }
 
 impl Scale {
     /// A hazard scale: judged by its own breakpoints, with the gauge filling
     /// where the worst status begins.
-    const fn banded(breakpoints: &'static [(f64, Status)]) -> Self {
+    const fn banded(breakpoints: &'static [(f64, Status)], bounds: (f64, f64)) -> Self {
         assert!(
             !breakpoints.is_empty(),
             "banded scale requires at least one breakpoint"
         );
-        Self::banded_to(worst_status_begins_at(breakpoints), breakpoints)
+        Self::banded_to(worst_status_begins_at(breakpoints), breakpoints, bounds)
     }
 
     /// A hazard scale whose gauge runs to `max` rather than to its last
     /// breakpoint. Only AQI needs this; see [`AQI_SCALE_MAX`].
-    const fn banded_to(max: f64, breakpoints: &'static [(f64, Status)]) -> Self {
+    const fn banded_to(
+        max: f64,
+        breakpoints: &'static [(f64, Status)],
+        bounds: (f64, f64),
+    ) -> Self {
         assert!(
             !breakpoints.is_empty(),
             "banded scale requires at least one breakpoint"
         );
+        assert!(
+            bounds.0 <= bounds.1,
+            "scale domain bounds require min <= valid_max"
+        );
+        assert!(
+            max <= bounds.1,
+            "gauge ceiling must not exceed scale valid_max"
+        );
         Self {
             kind: ScaleKind::Banded(breakpoints),
-            min: 0.0,
+            min: bounds.0,
             max,
+            valid_max: bounds.1,
         }
     }
 
     /// Classifies `value` against this scale.
     ///
-    /// Non-finite values, readings below [`Self::min`], and comfort readings
-    /// above their sensor's upper bound classify as [`Status::Unknown`].
-    /// Hazard readings above the gauge ceiling [`Self::max`] remain valid and
-    /// classify as [`Status::VeryUnhealthy`].
+    /// Non-finite values and readings outside [`Self::min`]..=[`Self::valid_max`]
+    /// classify as [`Status::Unknown`]. Hazard readings between the gauge
+    /// ceiling [`Self::max`] and [`Self::valid_max`] remain valid and classify
+    /// as [`Status::VeryUnhealthy`].
     pub fn classify(self, value: Option<f64>) -> Status {
-        let Some(value) = value.filter(|value| value.is_finite() && *value >= self.min) else {
+        let Some(value) =
+            value.filter(|value| value.is_finite() && (self.min..=self.valid_max).contains(value))
+        else {
             return Status::Unknown;
         };
 
@@ -141,11 +158,8 @@ impl Scale {
                 good,
                 moderate,
                 outside,
-                valid_max,
             } => {
-                if value > valid_max {
-                    Status::Unknown
-                } else if (good.0..=good.1).contains(&value) {
+                if (good.0..=good.1).contains(&value) {
                     Status::Good
                 } else if (moderate.0..=moderate.1).contains(&value) {
                     Status::Moderate
@@ -177,6 +191,15 @@ impl Scale {
     /// left to say that the colour is not already saying.
     pub const fn max(self) -> f64 {
         self.max
+    }
+
+    /// The upper bound of physically plausible readings this scale accepts.
+    ///
+    /// Readings above this limit classify as [`Status::Unknown`] rather than
+    /// the worst hazard or comfort band. For most hazard metrics this sits
+    /// well above [`Self::max`], which is where the gauge bar reads full.
+    pub const fn valid_max(self) -> f64 {
+        self.valid_max
     }
 
     /// Where this metric changes band, and what it becomes, for a gauge that
@@ -259,9 +282,9 @@ const AQI_SCALE_MAX: f64 = 500.0;
 /// 40C is readable, one that fills at the sensor's -40..85 range is not.
 const TEMPERATURE_SCALE_MAX: f64 = 40.0;
 
-pub const AQI: Scale = Scale::banded_to(AQI_SCALE_MAX, &AQI_BREAKPOINTS);
-pub const CO2: Scale = Scale::banded(&CO2_BREAKPOINTS);
-pub const PM25: Scale = Scale::banded(&PM25_BREAKPOINTS);
+pub const AQI: Scale = Scale::banded_to(AQI_SCALE_MAX, &AQI_BREAKPOINTS, AQI_BOUNDS);
+pub const CO2: Scale = Scale::banded(&CO2_BREAKPOINTS, CO2_BOUNDS);
+pub const PM25: Scale = Scale::banded(&PM25_BREAKPOINTS, PM_MASS_BOUNDS);
 
 /// PM1.0 shares the PM2.5 breakpoints, deliberately.
 ///
@@ -273,31 +296,31 @@ pub const PM25: Scale = Scale::banded(&PM25_BREAKPOINTS);
 /// never over-state it.
 ///
 /// A future published PM1.0 scale is a one-line change here.
-pub const PM1: Scale = Scale::banded(&PM25_BREAKPOINTS);
+pub const PM1: Scale = Scale::banded(&PM25_BREAKPOINTS, PM_MASS_BOUNDS);
 
-pub const PM10: Scale = Scale::banded(&PM10_BREAKPOINTS);
-pub const PARTICLE_COUNT: Scale = Scale::banded(&PARTICLE_COUNT_BREAKPOINTS);
-pub const TVOC: Scale = Scale::banded(&TVOC_BREAKPOINTS);
-pub const NOX: Scale = Scale::banded(&NOX_BREAKPOINTS);
+pub const PM10: Scale = Scale::banded(&PM10_BREAKPOINTS, PM_MASS_BOUNDS);
+pub const PARTICLE_COUNT: Scale = Scale::banded(&PARTICLE_COUNT_BREAKPOINTS, PM03_COUNT_BOUNDS);
+pub const TVOC: Scale = Scale::banded(&TVOC_BREAKPOINTS, TVOC_BOUNDS);
+pub const NOX: Scale = Scale::banded(&NOX_BREAKPOINTS, NOX_BOUNDS);
 pub const TEMPERATURE: Scale = Scale {
     kind: ScaleKind::Comfort {
         good: (18.0, 26.0),
         moderate: (16.0, 30.0),
         outside: Status::Elevated,
-        valid_max: TEMPERATURE_BOUNDS.1,
     },
     min: TEMPERATURE_BOUNDS.0,
     max: TEMPERATURE_SCALE_MAX,
+    valid_max: TEMPERATURE_BOUNDS.1,
 };
 pub const HUMIDITY: Scale = Scale {
     kind: ScaleKind::Comfort {
         good: (30.0, 60.0),
         moderate: (20.0, 80.0),
         outside: Status::Unhealthy,
-        valid_max: HUMIDITY_BOUNDS.1,
     },
     min: HUMIDITY_BOUNDS.0,
     max: HUMIDITY_BOUNDS.1,
+    valid_max: HUMIDITY_BOUNDS.1,
 };
 
 fn classify_banded(value: f64, breakpoints: &[(f64, Status)]) -> Status {

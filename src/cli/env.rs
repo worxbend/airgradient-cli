@@ -4,7 +4,7 @@
 //! [`fetch_settings_from`], and [`no_color_env_from`]) so unit tests exercise
 //! the exact decision logic without mutating process-wide environment variables.
 
-use std::{env, ffi::OsStr, path::PathBuf, time::Duration};
+use std::{env, ffi::OsStr, num::NonZeroU64, path::PathBuf, time::Duration};
 
 use crate::{device, history};
 
@@ -51,25 +51,34 @@ pub(super) fn recording_path_from(
 }
 
 pub(super) fn fetch_settings() -> Result<device::FetchSettings, CliError> {
-    let timeout_override = env::var(FETCH_TIMEOUT_ENV).ok();
+    let timeout_override = env::var_os(FETCH_TIMEOUT_ENV);
     fetch_settings_from(timeout_override.as_deref())
 }
 
 pub(super) fn fetch_settings_from(
-    timeout_override: Option<&str>,
+    timeout_override: Option<&OsStr>,
 ) -> Result<device::FetchSettings, CliError> {
-    let Some(value) = timeout_override else {
+    let Some(raw) = timeout_override else {
         return Ok(device::FetchSettings::default());
     };
 
-    let millis = value
-        .parse::<u64>()
-        .map_err(|source| CliError::InvalidFetchTimeoutOverride {
-            value: value.to_owned(),
-            source,
-        })?;
+    let Some(value) = raw.to_str() else {
+        return Err(CliError::NonUtf8FetchTimeoutOverride {
+            value: raw.to_string_lossy().into_owned(),
+        });
+    };
 
-    Ok(device::FetchSettings::new(Duration::from_millis(millis)))
+    let millis =
+        value
+            .parse::<NonZeroU64>()
+            .map_err(|source| CliError::InvalidFetchTimeoutOverride {
+                value: value.to_owned(),
+                source,
+            })?;
+
+    let settings = device::FetchSettings::try_new(Duration::from_millis(millis.get()))
+        .expect("NonZeroU64 milliseconds always produces a positive Duration");
+    Ok(settings)
 }
 
 pub(super) fn no_color_env() -> bool {

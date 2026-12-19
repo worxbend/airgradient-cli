@@ -22,7 +22,7 @@ use tokio::task::JoinHandle;
 
 use crate::tui::runtime::{
     RuntimeError,
-    fetch::{FetchCompletion, MeasureFetchWorker},
+    fetch::{FetchCompletion, FetchGeneration, MeasureFetchWorker},
 };
 
 use super::successful_payload;
@@ -32,8 +32,8 @@ pub(super) struct HarnessFetcher {
     pub(super) completions: VecDeque<Option<Result<Value, String>>>,
     pub(super) stale_completions_after_cancel: VecDeque<Result<Value, String>>,
     pub(super) calls: Vec<DeviceUrl>,
-    pub(super) active_generation: Option<u64>,
-    pub(super) last_generation: u64,
+    pub(super) active_generation: Option<FetchGeneration>,
+    pub(super) last_generation: FetchGeneration,
     pub(super) canceled_fetches: usize,
     pub(super) cancel_error: Option<&'static str>,
 }
@@ -45,7 +45,7 @@ impl HarnessFetcher {
             stale_completions_after_cancel: VecDeque::new(),
             calls: Vec::new(),
             active_generation: None,
-            last_generation: 0,
+            last_generation: FetchGeneration::default(),
             canceled_fetches: 0,
             cancel_error: None,
         }
@@ -59,7 +59,7 @@ impl HarnessFetcher {
             stale_completions_after_cancel: VecDeque::new(),
             calls: Vec::new(),
             active_generation: None,
-            last_generation: 0,
+            last_generation: FetchGeneration::default(),
             canceled_fetches: 0,
             cancel_error: None,
         }
@@ -80,7 +80,7 @@ impl HarnessFetcher {
 }
 
 impl MeasureFetchWorker for HarnessFetcher {
-    fn start_fetch(&mut self, generation: u64, base_url: DeviceUrl) {
+    fn start_fetch(&mut self, generation: FetchGeneration, base_url: DeviceUrl) {
         assert!(
             self.active_generation.is_none(),
             "scheduler started overlapping harness fetches"
@@ -151,7 +151,7 @@ impl YieldingFetcher {
 }
 
 impl MeasureFetchWorker for YieldingFetcher {
-    fn start_fetch(&mut self, generation: u64, base_url: DeviceUrl) {
+    fn start_fetch(&mut self, generation: FetchGeneration, base_url: DeviceUrl) {
         assert!(
             self.active_handle.is_none(),
             "scheduler started overlapping yielding fetches"
@@ -200,7 +200,7 @@ pub(super) struct SpawnedPendingFetcher {
 }
 
 impl MeasureFetchWorker for SpawnedPendingFetcher {
-    fn start_fetch(&mut self, _generation: u64, base_url: DeviceUrl) {
+    fn start_fetch(&mut self, _generation: FetchGeneration, base_url: DeviceUrl) {
         assert!(
             self.active_handle.is_none(),
             "scheduler started overlapping pending fetches"

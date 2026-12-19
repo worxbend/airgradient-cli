@@ -184,15 +184,51 @@ pub enum CliError {
     #[error("`--waybar-format` was given twice with different templates.")]
     WaybarFormatConflict,
 
+    #[error(
+        "`--url` only applies to fetch and `--tui`; config commands do not support it (use `config set-url <URL>` to save a URL)."
+    )]
+    UrlUnsupportedForConfig,
+
+    #[error("`--url` only applies to fetch and `--tui`; `themes` does not support it.")]
+    UrlUnsupportedForThemes,
+
+    #[error("`--config` does not apply to `themes`; built-in themes do not read a config file.")]
+    ConfigUnsupportedForThemes,
+
     #[error(transparent)]
     WaybarFormat(#[from] crate::output::waybar::WaybarFormatError),
 
-    #[error("invalid fetch timeout override `{value}`")]
+    #[error(
+        "invalid fetch timeout override `{value}` in AIRGRADIENT_CLI_FETCH_TIMEOUT_MS (expected a positive integer number of milliseconds)"
+    )]
     InvalidFetchTimeoutOverride {
         value: String,
         #[source]
         source: std::num::ParseIntError,
     },
+
+    #[error(
+        "invalid fetch timeout override `{value}` in AIRGRADIENT_CLI_FETCH_TIMEOUT_MS: value is not valid UTF-8 (expected a positive integer number of milliseconds)"
+    )]
+    NonUtf8FetchTimeoutOverride { value: String },
+}
+
+/// Three-factor ANSI color policy shared by one-shot text output (stdout) and
+/// verbose tracing diagnostics (stderr).
+///
+/// ANSI escapes are enabled only when `--no-color` was not passed, the target
+/// stream is a terminal, and `NO_COLOR` is unset or empty.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StreamColorPolicy {
+    pub no_color_flag: bool,
+    pub stream_is_tty: bool,
+    pub no_color_env: bool,
+}
+
+impl StreamColorPolicy {
+    pub const fn is_enabled(self) -> bool {
+        !self.no_color_flag && self.stream_is_tty && !self.no_color_env
+    }
 }
 
 /// Returns `true` when the standard `NO_COLOR` environment variable is set to a

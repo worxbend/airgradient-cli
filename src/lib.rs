@@ -30,5 +30,5 @@ pub mod tui;
 
 pub use device::{DeviceClient, DeviceError, FetchSettings};
 pub use device_url::{DeviceUrl, DeviceUrlError};
-pub use refresh_interval::RefreshInterval;
+pub use refresh_interval::{OutOfRange, ParseRefreshIntervalError, RefreshInterval};
 pub use sensors::SensorSnapshot;

@@ -36,7 +36,7 @@ pub use store::{
 };
 
 #[cfg(test)]
-use store::update_config;
+use store::{MAX_CONFIG_BYTES, update_config};
 
 use crate::device_url::{DeviceUrl, DeviceUrlError};
 pub use crate::refresh_interval::{
@@ -75,6 +75,17 @@ impl Config {
     /// string, for the callers that need an address rather than a field.
     pub fn device_url(&self) -> Result<Option<DeviceUrl>, DeviceUrlError> {
         DeviceUrl::parse_optional(self.server_url.as_deref())
+    }
+
+    /// Returns a clone with any embedded credentials in `server_url` masked so
+    /// hand-edited URLs cannot leak passwords into CLI output or JSON.
+    pub fn redacted_for_display(&self) -> Self {
+        let mut redacted = self.clone();
+        redacted.server_url = redacted
+            .server_url
+            .as_deref()
+            .map(crate::device_url::redact_userinfo);
+        redacted
     }
 }
 
@@ -160,8 +171,13 @@ fn non_empty_path(value: Option<&OsStr>) -> Option<&Path> {
     value.filter(|v| !v.is_empty()).map(Path::new)
 }
 
+fn absolute_xdg_path(value: Option<&OsStr>) -> Option<&Path> {
+    non_empty_path(value).filter(|path| path.is_absolute())
+}
+
 /// Path resolution with the environment passed in, so precedence and
-/// empty-variable filtering are testable without mutating process-wide env vars.
+/// empty/relative XDG variable filtering are testable without mutating
+/// process-wide env vars.
 fn resolve_config_path_from(
     config_path: Option<&Path>,
     xdg_config_home: Option<&OsStr>,
@@ -171,9 +187,9 @@ fn resolve_config_path_from(
         return Ok(config_path.to_path_buf());
     }
 
-    // Empty env vars are treated as unset — an exported-but-blank
-    // XDG_CONFIG_HOME would otherwise resolve the config to a relative path.
-    if let Some(xdg_config_home) = non_empty_path(xdg_config_home) {
+    // Per the XDG Base Directory Specification, empty or relative
+    // XDG_CONFIG_HOME values are invalid and must be ignored.
+    if let Some(xdg_config_home) = absolute_xdg_path(xdg_config_home) {
         return Ok(xdg_config_home.join(CONFIG_DIR_NAME).join(CONFIG_FILE_NAME));
     }
 

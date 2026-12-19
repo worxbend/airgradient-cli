@@ -81,9 +81,88 @@ fn restoring_history_keeps_only_the_most_recent_readings() {
     app.restore_history(many);
 
     let kept: Vec<&Reading> = app.reading_history().collect();
-    assert!(kept.len() <= 48, "kept {}", kept.len());
+    assert_eq!(kept.len(), MAX_READING_HISTORY);
     // The newest survived, not the oldest.
+    assert_eq!(
+        kept.first().unwrap().at_unix_secs,
+        (200 - MAX_READING_HISTORY) as u64
+    );
     assert_eq!(kept.last().unwrap().at_unix_secs, 199);
+}
+
+#[test]
+fn live_fetches_evict_oldest_readings_once_ring_buffer_fills() {
+    let mut app = app_with_refresh(refresh(30));
+    let total = 60u64;
+
+    for i in 0..total {
+        app.finish_fetch_success(
+            snapshot(i as f64, 600.0 + i as f64),
+            Duration::from_millis(50),
+            UNIX_EPOCH + Duration::from_secs(i),
+        );
+    }
+
+    let kept: Vec<&Reading> = app.reading_history().collect();
+    let expected_first = total - MAX_READING_HISTORY as u64;
+    assert_eq!(kept.len(), MAX_READING_HISTORY);
+    assert_eq!(kept.first().unwrap().at_unix_secs, expected_first);
+    assert_eq!(
+        kept.first().unwrap().snapshot.aqi,
+        Some(expected_first as f64)
+    );
+    assert_eq!(kept.last().unwrap().at_unix_secs, total - 1);
+    assert_eq!(kept.last().unwrap().snapshot.aqi, Some((total - 1) as f64));
+}
+
+#[test]
+fn unwritable_history_path_does_not_disturb_live_state_or_in_memory_history() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let dir_path = temp_dir.path().join("history-as-dir");
+    std::fs::create_dir(&dir_path).unwrap();
+
+    let mut app = app_with_refresh(refresh(30));
+    app.history_path = Some(dir_path);
+
+    let at = UNIX_EPOCH + Duration::from_secs(1_000);
+    app.finish_fetch_success(snapshot(42.0, 612.0), Duration::from_millis(80), at);
+
+    assert_eq!(app.current_error, None);
+    assert_eq!(app.last_success_at, Some(at));
+    assert_eq!(
+        app.current_snapshot.as_ref().and_then(|s| s.aqi),
+        Some(42.0)
+    );
+    assert_eq!(app.reading_history().count(), 1);
+    assert_eq!(app.metric_history("aqi"), vec![Some(42.0)]);
+}
+
+#[test]
+fn history_half_page_moves_by_half_the_metric_list_and_clamps() {
+    use crate::sensors::MetricId;
+
+    let mut app = app_with_refresh(refresh(30));
+    app.open_history();
+    assert_eq!(app.history_metric_id(), MetricId::Aqi);
+
+    // Metrics::LEN is 10, so half-page step is 5.
+    app.history_half_page(1);
+    assert_eq!(app.history_metric_id(), MetricId::Pm03Count);
+
+    app.history_half_page(1);
+    assert_eq!(app.history_metric_id(), MetricId::Humidity);
+
+    app.history_half_page(1);
+    assert_eq!(app.history_metric_id(), MetricId::Humidity);
+
+    app.history_half_page(-1);
+    assert_eq!(app.history_metric_id(), MetricId::Pm10);
+
+    app.history_half_page(-1);
+    assert_eq!(app.history_metric_id(), MetricId::Aqi);
+
+    app.history_half_page(-1);
+    assert_eq!(app.history_metric_id(), MetricId::Aqi);
 }
 
 #[test]

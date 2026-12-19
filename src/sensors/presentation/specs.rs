@@ -1,5 +1,4 @@
-//! Fixed per-metric specifications: keys, labels, units, icons, scales, and
-//! physical domain bounds.
+//! Fixed per-metric specifications: keys, labels, units, icons, and scales.
 //!
 //! Kept in a sibling table so [`super`] stays focused on public metric types,
 //! formatting, and series extraction, while every renderer and series lookup
@@ -7,19 +6,17 @@
 
 use super::Icons;
 use crate::sensors::{
-    air_quality::{
-        self, AQI_BOUNDS, CO2_BOUNDS, HUMIDITY_BOUNDS, NOX_BOUNDS, PM_MASS_BOUNDS,
-        PM03_COUNT_BOUNDS, SensorSnapshot, TEMPERATURE_BOUNDS, TVOC_BOUNDS,
-    },
+    air_quality::{self, SensorSnapshot},
     thresholds::{self, Scale},
 };
 
 /// One metric's fixed definition: everything about it that does not depend on
 /// a particular reading.
 ///
-/// The `read` and `bounds` fields are what make this a table rather than ten
+/// The `read` and `scale` fields are what make this a table rather than ten
 /// hand-written blocks — this is the only place in presentation that maps a
-/// metric row to its [`SensorSnapshot`] field and physical domain limits.
+/// metric row to its [`SensorSnapshot`] field, while physical domain bounds
+/// live once on [`Scale`].
 pub(super) struct MetricSpec {
     pub(super) key: &'static str,
     pub(super) label: &'static str,
@@ -32,15 +29,17 @@ pub(super) struct MetricSpec {
     /// terminals without a patched font. See [`super::Metric::icon`].
     pub(super) icons: Icons,
     pub(super) scale: Scale,
-    bounds: (f64, f64),
     read: fn(&SensorSnapshot) -> Option<f64>,
 }
 
 impl MetricSpec {
     /// Reads and sanitizes this metric's value from `snapshot` using the
-    /// shared sensor domain bounds from [`air_quality`].
+    /// physical domain bounds owned by [`Scale`].
     pub(super) fn read_sanitized(&self, snapshot: &SensorSnapshot) -> Option<f64> {
-        air_quality::sanitize_bound((self.read)(snapshot), self.bounds)
+        air_quality::sanitize_bound(
+            (self.read)(snapshot),
+            (self.scale.min(), self.scale.valid_max()),
+        )
     }
 }
 
@@ -60,7 +59,6 @@ pub(super) const SPECS: [MetricSpec; 10] = [
         unit: "",
         decimals: 0,
         scale: thresholds::AQI,
-        bounds: AQI_BOUNDS,
         read: |snapshot| snapshot.aqi,
     },
     MetricSpec {
@@ -73,7 +71,6 @@ pub(super) const SPECS: [MetricSpec; 10] = [
         unit: "ppm",
         decimals: 0,
         scale: thresholds::CO2,
-        bounds: CO2_BOUNDS,
         read: |snapshot| snapshot.co2,
     },
     MetricSpec {
@@ -86,7 +83,6 @@ pub(super) const SPECS: [MetricSpec; 10] = [
         unit: "ug/m3",
         decimals: 1,
         scale: thresholds::PM25,
-        bounds: PM_MASS_BOUNDS,
         read: |snapshot| snapshot.pm25,
     },
     MetricSpec {
@@ -99,7 +95,6 @@ pub(super) const SPECS: [MetricSpec; 10] = [
         unit: "ug/m3",
         decimals: 1,
         scale: thresholds::PM1,
-        bounds: PM_MASS_BOUNDS,
         read: |snapshot| snapshot.pm1,
     },
     MetricSpec {
@@ -112,7 +107,6 @@ pub(super) const SPECS: [MetricSpec; 10] = [
         unit: "ug/m3",
         decimals: 1,
         scale: thresholds::PM10,
-        bounds: PM_MASS_BOUNDS,
         read: |snapshot| snapshot.pm10,
     },
     MetricSpec {
@@ -125,7 +119,6 @@ pub(super) const SPECS: [MetricSpec; 10] = [
         unit: "count/dL",
         decimals: 0,
         scale: thresholds::PARTICLE_COUNT,
-        bounds: PM03_COUNT_BOUNDS,
         read: |snapshot| snapshot.pm03_count,
     },
     MetricSpec {
@@ -138,7 +131,6 @@ pub(super) const SPECS: [MetricSpec; 10] = [
         unit: "index",
         decimals: 0,
         scale: thresholds::TVOC,
-        bounds: TVOC_BOUNDS,
         read: |snapshot| snapshot.tvoc,
     },
     MetricSpec {
@@ -151,7 +143,6 @@ pub(super) const SPECS: [MetricSpec; 10] = [
         unit: "index",
         decimals: 0,
         scale: thresholds::NOX,
-        bounds: NOX_BOUNDS,
         read: |snapshot| snapshot.nox,
     },
     MetricSpec {
@@ -164,7 +155,6 @@ pub(super) const SPECS: [MetricSpec; 10] = [
         unit: "C",
         decimals: 1,
         scale: thresholds::TEMPERATURE,
-        bounds: TEMPERATURE_BOUNDS,
         read: |snapshot| snapshot.temperature_c,
     },
     MetricSpec {
@@ -177,7 +167,6 @@ pub(super) const SPECS: [MetricSpec; 10] = [
         unit: "%",
         decimals: 1,
         scale: thresholds::HUMIDITY,
-        bounds: HUMIDITY_BOUNDS,
         read: |snapshot| snapshot.humidity,
     },
 ];

@@ -8,7 +8,7 @@
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 
-use super::event::{InputMode, RuntimeEvent};
+use super::event::{InputMode, RuntimeEvent, ScrollDirection};
 
 /// Maps a keypress to a runtime event for the currently active input mode.
 ///
@@ -42,8 +42,8 @@ pub(super) fn key_event(key: KeyEvent, mode: InputMode) -> RuntimeEvent {
             _ => RuntimeEvent::Escape,
         },
         InputMode::ModalNav => match key.code {
-            KeyCode::Char('d') if ctrl && !alt => RuntimeEvent::NavHalfPage(1),
-            KeyCode::Char('u') if ctrl && !alt => RuntimeEvent::NavHalfPage(-1),
+            KeyCode::Char('d') if ctrl && !alt => RuntimeEvent::NavHalfPage(ScrollDirection::Down),
+            KeyCode::Char('u') if ctrl && !alt => RuntimeEvent::NavHalfPage(ScrollDirection::Up),
             KeyCode::Char('c') if ctrl && !alt => RuntimeEvent::Escape,
             _ if ctrl || alt => RuntimeEvent::Ignored,
             // `h` closes as well as `q`/`c`/`t`/Esc — `h` is vim's "back out"
@@ -59,8 +59,8 @@ pub(super) fn key_event(key: KeyEvent, mode: InputMode) -> RuntimeEvent {
             KeyCode::Char('G') => RuntimeEvent::NavLast,
             KeyCode::Home => RuntimeEvent::NavFirst,
             KeyCode::End => RuntimeEvent::NavLast,
-            KeyCode::PageDown => RuntimeEvent::NavHalfPage(1),
-            KeyCode::PageUp => RuntimeEvent::NavHalfPage(-1),
+            KeyCode::PageDown => RuntimeEvent::NavHalfPage(ScrollDirection::Down),
+            KeyCode::PageUp => RuntimeEvent::NavHalfPage(ScrollDirection::Up),
             // `l`/`Right` enters, matching vim tree/file pickers.
             KeyCode::Enter | KeyCode::Char('l') | KeyCode::Right => RuntimeEvent::Confirm,
             _ => RuntimeEvent::Ignored,
@@ -240,8 +240,31 @@ mod tests {
                 press(KeyCode::Char('d'), KeyModifiers::CONTROL),
                 InputMode::ModalNav
             ),
-            RuntimeEvent::NavHalfPage(1)
+            RuntimeEvent::NavHalfPage(ScrollDirection::Down)
         );
+        assert_eq!(
+            key_event(
+                press(KeyCode::Char('u'), KeyModifiers::CONTROL),
+                InputMode::ModalNav
+            ),
+            RuntimeEvent::NavHalfPage(ScrollDirection::Up)
+        );
+        assert_eq!(
+            key_event(
+                press(KeyCode::PageDown, KeyModifiers::NONE),
+                InputMode::ModalNav
+            ),
+            RuntimeEvent::NavHalfPage(ScrollDirection::Down)
+        );
+        assert_eq!(
+            key_event(
+                press(KeyCode::PageUp, KeyModifiers::NONE),
+                InputMode::ModalNav
+            ),
+            RuntimeEvent::NavHalfPage(ScrollDirection::Up)
+        );
+        assert_eq!(ScrollDirection::Up.as_sign(), -1);
+        assert_eq!(ScrollDirection::Down.as_sign(), 1);
         assert_eq!(
             key_event(
                 press(KeyCode::Char('G'), KeyModifiers::SHIFT),

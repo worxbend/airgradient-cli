@@ -109,7 +109,7 @@ fn wordmark(app: &TuiApp) -> Vec<Span<'static>> {
 /// Turned by `TuiApp::animation_frame`, which only advances while something is
 /// animating — so this costs repaints during a fetch and nothing at all
 /// between them.
-pub(super) fn render_fetch_spinner(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
+fn render_fetch_spinner(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     if !app.is_fetching || area.width == 0 || area.height == 0 {
         return;
     }
@@ -148,8 +148,9 @@ fn render_showcase_status_line(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, 
         .title_top(tabs);
     let inner = block.inner(area);
     frame.render_widget(block, area);
-    let [brand, state, timing] = Layout::horizontal([
+    let [brand, spinner_area, state, timing] = Layout::horizontal([
         Constraint::Length(24),
+        Constraint::Length(if app.is_fetching { 2 } else { 0 }),
         Constraint::Min(15),
         Constraint::Length(46),
     ])
@@ -157,6 +158,7 @@ fn render_showcase_status_line(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, 
     let mut name = vec![aqi_indicator_dot(app), Span::raw(" ")];
     name.extend(wordmark(app));
     frame.render_widget(Paragraph::new(Line::from(name)), brand);
+    render_fetch_spinner(frame, spinner_area, app);
     let status = Line::from(vec![fetch_status(app, now)]);
     frame.render_widget(Paragraph::new(status), state);
     let updated = app
@@ -260,5 +262,83 @@ mod tests {
             .draw(|frame| render_fetch_spinner(frame, frame.area(), &app))
             .expect("idle render");
         assert_eq!(idle_terminal.backend().buffer()[(0, 0)].symbol(), " ");
+    }
+
+    #[test]
+    fn showcase_status_line_renders_spinner_during_fetch_and_hides_when_idle() {
+        use std::time::UNIX_EPOCH;
+
+        use crate::device_url::DeviceUrl;
+
+        let now = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let url = DeviceUrl::parse("http://192.168.1.201").expect("url");
+
+        // Default theme: Braille spinner during fetch at width >= 112.
+        let mut app = TuiApp::new(
+            Some(url.clone()),
+            RefreshInterval::clamping(Duration::from_secs(30)),
+        );
+        app.theme = Theme::default_theme();
+        app.is_fetching = true;
+        app.animation_frame = 2;
+
+        let mut terminal = Terminal::new(TestBackend::new(120, 3)).expect("terminal");
+        terminal
+            .draw(|frame| render_status_line(frame, frame.area(), &app, now))
+            .expect("wide status line should render");
+        let fetching_buf = terminal.backend().buffer();
+        // Inner starts at x=1, brand is 24 cols -> spinner slot starts at x=25.
+        assert!(
+            fetching_buf[(25, 1)]
+                .symbol()
+                .chars()
+                .any(|ch| ('\u{2800}'..='\u{28ff}').contains(&ch)),
+            "wide default status bar missing Braille spinner at (25, 1): {:?}",
+            fetching_buf[(25, 1)].symbol()
+        );
+
+        // Idle default theme: spinner disappears and status starts directly at x=25.
+        app.is_fetching = false;
+        let mut idle_terminal = Terminal::new(TestBackend::new(120, 3)).expect("terminal");
+        idle_terminal
+            .draw(|frame| render_status_line(frame, frame.area(), &app, now))
+            .expect("idle wide status line should render");
+        let idle_buf = idle_terminal.backend().buffer();
+        assert!(
+            !idle_buf.content.iter().any(|cell| cell
+                .symbol()
+                .chars()
+                .any(|ch| ('\u{2800}'..='\u{28ff}').contains(&ch))),
+            "idle wide status bar should not render Braille spinner"
+        );
+        let idle_state: String = (25..48).map(|x| idle_buf[(x, 1)].symbol()).collect();
+        assert!(
+            idle_state.starts_with("waiting for first fetch"),
+            "idle status shifted unexpectedly: {idle_state:?}"
+        );
+
+        // Mono theme: ASCII spinner cycles at x=25 during fetch with zero Braille glyphs.
+        let mut mono_app = TuiApp::new(
+            Some(url),
+            RefreshInterval::clamping(Duration::from_secs(30)),
+        );
+        mono_app.theme = Theme::by_id("mono");
+        mono_app.is_fetching = true;
+        for (frame_no, expected) in ["-", "\\", "|", "/"].iter().enumerate() {
+            mono_app.animation_frame = frame_no as u64;
+            let mut mono_terminal = Terminal::new(TestBackend::new(120, 3)).expect("terminal");
+            mono_terminal
+                .draw(|frame| render_status_line(frame, frame.area(), &mono_app, now))
+                .expect("mono wide status line should render");
+            let buf = mono_terminal.backend().buffer();
+            assert_eq!(buf[(25, 1)].symbol(), *expected);
+            assert!(
+                !buf.content.iter().any(|cell| cell
+                    .symbol()
+                    .chars()
+                    .any(|ch| ('\u{2800}'..='\u{28ff}').contains(&ch))),
+                "mono wide status bar leaked Braille glyph"
+            );
+        }
     }
 }

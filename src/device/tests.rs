@@ -14,6 +14,14 @@ fn fetch_settings_exposes_configured_and_default_timeout() {
         FetchSettings::new(Duration::from_millis(250)).timeout(),
         Duration::from_millis(250)
     );
+
+    const ZERO: Option<FetchSettings> = FetchSettings::try_new(Duration::ZERO);
+    const POSITIVE: Option<FetchSettings> = FetchSettings::try_new(Duration::from_millis(250));
+    assert_eq!(ZERO, None);
+    assert_eq!(
+        POSITIVE,
+        Some(FetchSettings::new(Duration::from_millis(250)))
+    );
 }
 
 #[tokio::test]
@@ -339,4 +347,145 @@ async fn device_error_is_poll_failure_classifies_every_variant() {
         source: serde_json::from_str::<Value>("not json").expect_err("invalid json"),
     };
     assert!(json_parse.is_poll_failure());
+}
+
+#[tokio::test]
+async fn accepts_valid_json_at_exact_response_cap_and_rejects_one_byte_over() {
+    let prefix = r#"{"pm02":7.4,"pad":""#;
+    let suffix = r#""}"#;
+    let exact_pad = MAX_RESPONSE_BYTES - prefix.len() - suffix.len();
+    let exact_body = format!("{prefix}{}{suffix}", "a".repeat(exact_pad));
+    assert_eq!(exact_body.len(), MAX_RESPONSE_BYTES);
+
+    let over_body = format!("{prefix}{}{suffix}", "a".repeat(exact_pad + 1));
+    assert_eq!(over_body.len(), MAX_RESPONSE_BYTES + 1);
+
+    let client = FetchSettings::default()
+        .build_client()
+        .expect("client should build");
+
+    let exact_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/measures/current"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(exact_body.into_bytes()))
+        .mount(&exact_server)
+        .await;
+    let exact_url = DeviceUrl::parse(&exact_server.uri()).expect("URL should normalize");
+    let payload = client
+        .fetch_current_measures(&exact_url)
+        .await
+        .expect("exact MAX_RESPONSE_BYTES body should succeed");
+    assert_eq!(payload["pm02"], 7.4);
+
+    let over_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/measures/current"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(over_body.into_bytes()))
+        .mount(&over_server)
+        .await;
+    let over_url = DeviceUrl::parse(&over_server.uri()).expect("URL should normalize");
+    let err = client
+        .fetch_current_measures(&over_url)
+        .await
+        .expect_err("MAX_RESPONSE_BYTES + 1 body must fail");
+    assert!(
+        matches!(err, DeviceError::ResponseTooLarge { limit, .. } if limit == MAX_RESPONSE_BYTES),
+        "{err:?}"
+    );
+}
+
+/// Serves `raw_response` over raw TCP and keeps the socket open until the
+/// returned shutdown channel fires (or 5s elapse), so stall and fail-fast
+/// tests run deterministically without sleeping.
+fn spawn_stalled_http_server(
+    raw_response: Vec<u8>,
+) -> (
+    DeviceUrl,
+    std::sync::mpsc::Sender<()>,
+    std::thread::JoinHandle<()>,
+) {
+    use std::{
+        io::{Read, Write},
+        net::TcpListener,
+        sync::mpsc,
+        thread,
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("ephemeral port should bind");
+    let addr = listener.local_addr().expect("listener should have address");
+    let (done_tx, done_rx) = mpsc::channel::<()>();
+
+    let handle = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("client should connect");
+        let mut req = [0u8; 1024];
+        let _ = stream.read(&mut req);
+        let _ = stream.write_all(&raw_response);
+        let _ = stream.flush();
+        let _ = done_rx.recv_timeout(Duration::from_secs(5));
+    });
+
+    let base = DeviceUrl::parse(&format!("http://{addr}")).expect("URL should normalize");
+    (base, done_tx, handle)
+}
+
+#[tokio::test]
+async fn mid_body_stall_after_ok_headers_times_out() {
+    let partial = concat!(
+        "HTTP/1.1 200 OK\r\n",
+        "Content-Type: application/json\r\n",
+        "Content-Length: 64\r\n",
+        "\r\n",
+        r#"{"pm02":"#,
+    );
+    let (base, done_tx, server_thread) = spawn_stalled_http_server(partial.as_bytes().to_vec());
+    let client = FetchSettings::new(Duration::from_millis(50))
+        .build_client()
+        .expect("client should build");
+
+    let err = client
+        .fetch_current_measures(&base)
+        .await
+        .expect_err("stalled mid-body response must time out");
+
+    let _ = done_tx.send(());
+    server_thread.join().expect("server thread should finish");
+
+    assert!(
+        matches!(err, DeviceError::Request { ref source, .. } if source.is_timeout()),
+        "{err:?}"
+    );
+}
+
+#[tokio::test]
+async fn oversized_content_length_fails_fast_on_stalled_socket() {
+    use std::time::Instant;
+
+    let headers = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+        MAX_RESPONSE_BYTES + 1
+    );
+    let (base, done_tx, server_thread) = spawn_stalled_http_server(headers.into_bytes());
+    let timeout = Duration::from_secs(5);
+    let client = FetchSettings::new(timeout)
+        .build_client()
+        .expect("client should build");
+
+    let started = Instant::now();
+    let err = client
+        .fetch_current_measures(&base)
+        .await
+        .expect_err("oversized Content-Length must fail fast");
+    let elapsed = started.elapsed();
+
+    let _ = done_tx.send(());
+    server_thread.join().expect("server thread should finish");
+
+    assert!(
+        matches!(err, DeviceError::ResponseTooLarge { limit, .. } if limit == MAX_RESPONSE_BYTES),
+        "{err:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "expected fail-fast rejection well under {timeout:?}, took {elapsed:?}"
+    );
 }

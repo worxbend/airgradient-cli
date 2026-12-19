@@ -21,10 +21,27 @@ use crate::{
 
 use super::{RuntimeError, history_writer::HistoryWriter};
 
+/// Monotonic correlation token stamped on every started fetch so completions
+/// from a cancelled or superseded request can never land under a newer one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) struct FetchGeneration(u64);
+
+impl FetchGeneration {
+    pub(super) const fn next(self) -> Self {
+        Self(self.0.wrapping_add(1))
+    }
+
+    #[cfg(test)]
+    pub(super) const fn from_raw(value: u64) -> Self {
+        Self(value)
+    }
+}
+
 #[derive(Debug, Clone)]
 struct InFlightFetch {
-    generation: u64,
+    generation: FetchGeneration,
     base_url: DeviceUrl,
+    follow_up_requested: bool,
 }
 
 /// Tracks the one in-flight fetch and whether another was asked for while it
@@ -35,11 +52,13 @@ struct InFlightFetch {
 /// older response land after a newer one and show a stale reading. Each started
 /// fetch is stamped with a monotonic generation and target URL so a completion
 /// from a cancelled or superseded device can never land under a newer target.
+///
+/// Storing `follow_up_requested` inside `InFlightFetch` makes a pending
+/// follow-up without an active fetch unrepresentable by construction.
 #[derive(Debug, Default)]
 pub(super) struct FetchScheduler {
     in_flight: Option<InFlightFetch>,
-    next_generation: u64,
-    follow_up_requested: bool,
+    last_generation: FetchGeneration,
 }
 
 impl FetchScheduler {
@@ -50,21 +69,22 @@ impl FetchScheduler {
     where
         F: MeasureFetchWorker,
     {
-        let Some(base_url) = app.configured_url.clone() else {
+        let Some(configured_url) = app.configured_url.as_ref() else {
             return;
         };
 
-        if self.in_flight.is_some() {
-            self.follow_up_requested = true;
+        if let Some(active) = self.in_flight.as_mut() {
+            active.follow_up_requested = true;
             return;
         }
 
-        self.next_generation = self.next_generation.wrapping_add(1);
-        let generation = self.next_generation;
-        fetcher.start_fetch(generation, base_url.clone());
+        let generation = self.last_generation.next();
+        self.last_generation = generation;
+        fetcher.start_fetch(generation, configured_url.clone());
         self.in_flight = Some(InFlightFetch {
             generation,
-            base_url,
+            base_url: configured_url.clone(),
+            follow_up_requested: false,
         });
         app.begin_fetch();
     }
@@ -100,24 +120,19 @@ impl FetchScheduler {
                     // The worker has already observed/terminated the handle, so
                     // drop local tracking before propagating the error.
                     self.in_flight = None;
-                    self.follow_up_requested = false;
                     app.is_fetching = false;
                     return Err(error);
                 }
             };
 
-            let Some(active) = self.in_flight.as_ref() else {
+            let Some(active) = self
+                .in_flight
+                .take_if(|active| active.generation == completion.generation)
+            else {
                 continue;
             };
-            if completion.generation != active.generation {
-                continue;
-            }
 
-            let expected_url = active.base_url.clone();
-            self.in_flight = None;
-
-            if app.configured_url.as_ref() != Some(&expected_url) {
-                self.follow_up_requested = false;
+            if app.configured_url.as_ref() != Some(&active.base_url) {
                 app.is_fetching = false;
                 continue;
             }
@@ -125,8 +140,7 @@ impl FetchScheduler {
             applied_result = true;
             apply_completion(app, completion, history_writer);
 
-            if self.follow_up_requested {
-                self.follow_up_requested = false;
+            if active.follow_up_requested {
                 self.request_refresh(app, fetcher);
             }
         }
@@ -153,7 +167,6 @@ impl FetchScheduler {
         };
 
         self.in_flight = None;
-        self.follow_up_requested = false;
         app.is_fetching = false;
         cancel_result
     }
@@ -180,7 +193,7 @@ fn apply_completion(
 
 #[derive(Debug)]
 pub(super) struct FetchCompletion {
-    pub(super) generation: u64,
+    pub(super) generation: FetchGeneration,
     pub(super) result: Result<Value, String>,
     pub(super) duration: Duration,
     pub(super) completed_at: SystemTime,
@@ -192,7 +205,7 @@ pub(super) struct FetchCompletion {
 /// than awaiting a result, because the loop also has to keep polling the
 /// terminal for input while a fetch is outstanding.
 pub(super) trait MeasureFetchWorker {
-    fn start_fetch(&mut self, generation: u64, base_url: DeviceUrl);
+    fn start_fetch(&mut self, generation: FetchGeneration, base_url: DeviceUrl);
     async fn recv_ready_fetch(&mut self) -> Result<Option<FetchCompletion>, RuntimeError>;
     async fn cancel_fetch(&mut self) -> Result<(), RuntimeError>;
 }
@@ -231,7 +244,7 @@ impl Drop for BackgroundMeasureFetcher {
 }
 
 impl MeasureFetchWorker for BackgroundMeasureFetcher {
-    fn start_fetch(&mut self, generation: u64, base_url: DeviceUrl) {
+    fn start_fetch(&mut self, generation: FetchGeneration, base_url: DeviceUrl) {
         if let Some(handle) = self.active_handle.take() {
             handle.abort();
         }

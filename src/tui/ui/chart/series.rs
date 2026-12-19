@@ -62,7 +62,10 @@ pub(super) fn plot_points(app: &TuiApp, metric: &Metric, now: SystemTime) -> Vec
 
     app.reading_history()
         .zip(values)
-        .filter_map(|(reading, value)| Some((seconds_ago(now, reading), value?)))
+        .filter_map(|(reading, value)| {
+            let value = value.filter(|v| v.is_finite())?;
+            Some((seconds_ago(now, reading), value))
+        })
         .collect()
 }
 

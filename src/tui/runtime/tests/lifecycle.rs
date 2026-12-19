@@ -23,13 +23,13 @@ fn second_url() -> DeviceUrl {
 /// each poll deterministically.
 #[derive(Default)]
 struct StampedFetcher {
-    calls: Vec<(u64, DeviceUrl)>,
+    calls: Vec<(FetchGeneration, DeviceUrl)>,
     ready: VecDeque<Result<FetchCompletion, RuntimeError>>,
     cancellations: usize,
 }
 
 impl MeasureFetchWorker for StampedFetcher {
-    fn start_fetch(&mut self, generation: u64, base_url: DeviceUrl) {
+    fn start_fetch(&mut self, generation: FetchGeneration, base_url: DeviceUrl) {
         self.calls.push((generation, base_url));
     }
 
@@ -183,7 +183,7 @@ async fn stale_generation_completion_is_discarded_while_newer_fetch_stays_in_fli
 
     // Inject a late completion from generation 1 while generation 2 is active.
     fetcher.ready.push_back(Ok(FetchCompletion {
-        generation: 1,
+        generation: FetchGeneration::from_raw(1),
         result: Ok(successful_payload()),
         duration: Duration::from_millis(10),
         completed_at: SystemTime::UNIX_EPOCH + Duration::from_secs(60),
@@ -200,7 +200,7 @@ async fn stale_generation_completion_is_discarded_while_newer_fetch_stays_in_fli
 
     // Now generation 2 lands and is applied cleanly.
     fetcher.ready.push_back(Ok(FetchCompletion {
-        generation: 2,
+        generation: FetchGeneration::from_raw(2),
         result: Ok(later_successful_payload()),
         duration: Duration::from_millis(15),
         completed_at: SystemTime::UNIX_EPOCH + Duration::from_secs(90),
@@ -360,9 +360,15 @@ async fn fetch_scheduler_clears_tracking_state_on_recv_error() {
     // starts immediately as generation 2 and its completion does not kick off
     // a stale generation 3 follow-up.
     scheduler.request_refresh(&mut app, &mut fetcher);
-    assert_eq!(fetcher.calls, vec![(1, url.clone()), (2, url)]);
+    assert_eq!(
+        fetcher.calls,
+        vec![
+            (FetchGeneration::from_raw(1), url.clone()),
+            (FetchGeneration::from_raw(2), url),
+        ]
+    );
     fetcher.ready.push_back(Ok(FetchCompletion {
-        generation: 2,
+        generation: FetchGeneration::from_raw(2),
         result: Ok(successful_payload()),
         duration: Duration::from_millis(10),
         completed_at: SystemTime::UNIX_EPOCH + Duration::from_secs(60),
@@ -394,7 +400,7 @@ async fn fetch_scheduler_url_mismatch_discard_clears_coalesced_follow_up() {
 
     // Generation 1 finishes for url_a after url changed to url_b -> discarded.
     fetcher.ready.push_back(Ok(FetchCompletion {
-        generation: 1,
+        generation: FetchGeneration::from_raw(1),
         result: Ok(successful_payload()),
         duration: Duration::from_millis(10),
         completed_at: SystemTime::UNIX_EPOCH + Duration::from_secs(60),
@@ -411,7 +417,7 @@ async fn fetch_scheduler_url_mismatch_discard_clears_coalesced_follow_up() {
     // follow-up from url_a.
     scheduler.request_refresh(&mut app, &mut fetcher);
     fetcher.ready.push_back(Ok(FetchCompletion {
-        generation: 2,
+        generation: FetchGeneration::from_raw(2),
         result: Ok(later_successful_payload()),
         duration: Duration::from_millis(10),
         completed_at: SystemTime::UNIX_EPOCH + Duration::from_secs(90),
@@ -424,7 +430,10 @@ async fn fetch_scheduler_url_mismatch_discard_clears_coalesced_follow_up() {
     );
     assert_eq!(
         fetcher.calls,
-        vec![(1, url_a), (2, url_b)],
+        vec![
+            (FetchGeneration::from_raw(1), url_a),
+            (FetchGeneration::from_raw(2), url_b),
+        ],
         "coalesced follow-up from url_a must not trigger a spurious second fetch on url_b"
     );
 }

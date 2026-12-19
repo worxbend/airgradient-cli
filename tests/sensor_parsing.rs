@@ -206,3 +206,41 @@ fn valid_explicit_aqi_still_wins_over_calculated_pm25_aqi() {
     assert_eq!(snapshot.pm25, Some(35.4));
     assert_eq!(snapshot.aqi, Some(42.0));
 }
+
+#[test]
+fn top_level_raw_readings_beat_nested_compensated_while_same_level_compensated_wins() {
+    let top_level_raw = parse_snapshot(&json!({
+        "pm02": 8.2,
+        "atmp": 22.4,
+        "rhum": 47.5,
+        "device": {
+            "measurements": {
+                "pm02Compensated": 35.4,
+                "atmpCompensated": 30.5,
+                "rhumCompensated": 77.7
+            }
+        }
+    }));
+
+    assert_eq!(top_level_raw.pm25, Some(8.2));
+    assert_eq!(top_level_raw.temperature_c, Some(22.4));
+    assert_eq!(top_level_raw.humidity, Some(47.5));
+
+    let same_level_compensated = parse_snapshot(&json!({
+        "pm02": 8.2,
+        "pm02Compensated": 5.1,
+        "atmp": 22.4,
+        "atmpCompensated": 21.8,
+        "rhum": 47.5,
+        "rhumCompensated": 49.0,
+        "device": {
+            "measurements": {
+                "pm02Compensated": 35.4
+            }
+        }
+    }));
+
+    assert_eq!(same_level_compensated.pm25, Some(5.1));
+    assert_eq!(same_level_compensated.temperature_c, Some(21.8));
+    assert_eq!(same_level_compensated.humidity, Some(49.0));
+}

@@ -90,11 +90,22 @@ pub struct PtyTui {
 impl PtyTui {
     pub fn spawn_with_env(args: &[&str], env_vars: &[(&str, &str)]) -> Result<Self, PtySpawnError> {
         let binary = compiled_binary_path()?;
+        let mut command = CommandBuilder::new(&binary);
+        command.args(args);
+        Self::spawn_command(command, env_vars)
+    }
 
+    pub fn spawn_command(
+        mut command: CommandBuilder,
+        env_vars: &[(&str, &str)],
+    ) -> Result<Self, PtySpawnError> {
         let pty_system = native_pty_system();
+        // 80x28 keeps the compact layout (< 112 cols) while giving the metric
+        // grid 3 full unclipped 4-row cards (including 1-row gutters) so AQI,
+        // CO2, and PM2.5 values all render.
         let pair = pty_system
             .openpty(PtySize {
-                rows: 24,
+                rows: 28,
                 cols: 80,
                 pixel_width: 0,
                 pixel_height: 0,
@@ -106,38 +117,25 @@ impl PtyTui {
             })?;
 
         let reader = pair.master.try_clone_reader().map_err(|error| {
-            PtySpawnError::Infrastructure(format!(
-                "failed to clone PTY reader after opening PTY: {error}"
-            ))
+            PtySpawnError::Infrastructure(format!("failed to clone PTY reader: {error}"))
         })?;
         let writer = pair.master.take_writer().map_err(|error| {
-            PtySpawnError::Infrastructure(format!(
-                "failed to open PTY writer after opening PTY: {error}"
-            ))
+            PtySpawnError::Infrastructure(format!("failed to open PTY writer: {error}"))
         })?;
 
         let (output_tx, output_rx) = mpsc::channel();
         thread::spawn(move || read_pty_output(reader, output_tx));
 
-        let mut command = CommandBuilder::new(&binary);
-        command.args(args);
         command.env("TERM", "xterm-256color");
         command.env("AIRGRADIENT_CLI_FETCH_TIMEOUT_MS", "1000");
-        // The dashboard records every successful fetch. Left alone that lands
-        // in the real `~/.local/share/airgradient-cli/history.jsonl`, so a test
-        // run would pollute the developer's own readings; a caller that wants
-        // recording overrides this through `env_vars` below.
+        // Keep test runs from polluting `~/.local/share/airgradient-cli/history.jsonl`.
         command.env("AIRGRADIENT_CLI_NO_HISTORY", "1");
         for (name, value) in env_vars {
             command.env(name, value);
         }
 
         let child = pair.slave.spawn_command(command).map_err(|error| {
-            PtySpawnError::Infrastructure(format!(
-                "failed to spawn {} in PTY with args [{}]: {error}",
-                binary.display(),
-                args.join(" ")
-            ))
+            PtySpawnError::Infrastructure(format!("failed to spawn command in PTY: {error}"))
         })?;
         drop(pair.slave);
 
@@ -159,13 +157,16 @@ impl PtyTui {
         env_vars: &[(&str, &str)],
         context: &str,
     ) -> Result<Self, PtyUnavailable> {
-        match Self::spawn_with_env(args, env_vars) {
-            Ok(tui) => Ok(tui),
-            Err(PtySpawnError::Unavailable(reason)) => Err(reason),
-            Err(PtySpawnError::Infrastructure(reason)) => {
-                panic!("PTY test infrastructure failed while {context}: {reason}")
-            }
-        }
+        unwrap_spawn_or_skip(Self::spawn_with_env(args, env_vars), context)
+    }
+
+    #[allow(dead_code)]
+    pub fn spawn_command_or_skip(
+        command: CommandBuilder,
+        env_vars: &[(&str, &str)],
+        context: &str,
+    ) -> Result<Self, PtyUnavailable> {
+        unwrap_spawn_or_skip(Self::spawn_command(command, env_vars), context)
     }
 
     pub fn press_q(&mut self) {
@@ -337,33 +338,27 @@ impl Drop for PtyTui {
     }
 }
 
+fn require_sequence(output: &[u8], sequence: &[u8], name: &str) -> usize {
+    find_subslice(output, sequence).unwrap_or_else(|| {
+        panic!(
+            "TUI output missing {name} sequence; output:\n{}",
+            String::from_utf8_lossy(output)
+        )
+    })
+}
+
 pub fn assert_terminal_lifecycle_sequences(output: &[u8]) -> AltScreenBounds {
-    let enter_pos = find_subslice(output, ENTER_ALT_SCREEN).unwrap_or_else(|| {
-        panic!(
-            "TUI output missing EnterAlternateScreen sequence; output:\n{}",
-            String::from_utf8_lossy(output)
-        )
-    });
-    let disable_mouse_pos = find_subslice(output, DISABLE_MOUSE_CAPTURE).unwrap_or_else(|| {
-        panic!(
-            "TUI output missing DisableMouseCapture sequence; output:\n{}",
-            String::from_utf8_lossy(output)
-        )
-    });
-    let leave_pos = find_subslice(output, LEAVE_ALT_SCREEN).unwrap_or_else(|| {
-        panic!(
-            "TUI output missing LeaveAlternateScreen sequence; output:\n{}",
-            String::from_utf8_lossy(output)
-        )
-    });
+    let enter_pos = require_sequence(output, ENTER_ALT_SCREEN, "EnterAlternateScreen");
+    let disable_mouse_pos = require_sequence(output, DISABLE_MOUSE_CAPTURE, "DisableMouseCapture");
+    let leave_pos = require_sequence(output, LEAVE_ALT_SCREEN, "LeaveAlternateScreen");
     assert!(
         enter_pos < disable_mouse_pos && disable_mouse_pos < leave_pos,
         "expected EnterAlternateScreen ({enter_pos}) < DisableMouseCapture ({disable_mouse_pos}) < LeaveAlternateScreen ({leave_pos})"
     );
-    assert!(
-        find_subslice(&output[leave_pos..], SHOW_CURSOR).is_some(),
-        "TUI output missing ShowCursor sequence after LeaveAlternateScreen; output:\n{}",
-        String::from_utf8_lossy(output)
+    let _ = require_sequence(
+        &output[leave_pos..],
+        SHOW_CURSOR,
+        "ShowCursor after LeaveAlternateScreen",
     );
 
     AltScreenBounds {
@@ -382,7 +377,7 @@ fn has_subslice_since(haystack: &[u8], start_offset: usize, needle: &[u8]) -> bo
         .is_some_and(|tail| find_subslice(tail, needle).is_some())
 }
 
-fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+pub fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.is_empty() {
         return Some(0);
     }
@@ -391,7 +386,20 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
         .position(|window| window == needle)
 }
 
-fn compiled_binary_path() -> Result<PathBuf, PtySpawnError> {
+fn unwrap_spawn_or_skip(
+    result: Result<PtyTui, PtySpawnError>,
+    context: &str,
+) -> Result<PtyTui, PtyUnavailable> {
+    match result {
+        Ok(tui) => Ok(tui),
+        Err(PtySpawnError::Unavailable(reason)) => Err(reason),
+        Err(PtySpawnError::Infrastructure(reason)) => {
+            panic!("PTY test infrastructure failed while {context}: {reason}")
+        }
+    }
+}
+
+pub fn compiled_binary_path() -> Result<PathBuf, PtySpawnError> {
     let Some(binary) = std::env::var_os("CARGO_BIN_EXE_airgradient-cli") else {
         return Err(PtySpawnError::Infrastructure(
             "CARGO_BIN_EXE_airgradient-cli is not set; run this helper from Cargo integration tests so Cargo provides the compiled binary path".to_string(),

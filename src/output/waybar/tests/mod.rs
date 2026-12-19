@@ -1,10 +1,14 @@
-//! Unit tests for Waybar JSON output and `--waybar-format` templates.
+//! Unit tests for Waybar live, stale, and offline JSON rendering.
+//!
+//! Template parsing, placeholder exhaustiveness, and templated rendering live
+//! in [`template`].
+
+mod template;
 
 use std::time::{Duration, SystemTime};
 
 use serde_json::{Value, json};
 
-use super::template::{KNOWN_PLACEHOLDERS, PLACEHOLDERS};
 use super::*;
 
 fn parse(rendered: &str) -> Value {
@@ -75,178 +79,6 @@ fn a_missing_sensor_stays_the_missing_token() {
 }
 
 #[test]
-fn a_template_prints_only_the_named_metrics_and_colors_from_those() {
-    let output = parse(
-        &render_live_formatted(&full_snapshot(), OutputMetadata::default(), Some("{aqi}"))
-            .expect("aqi is a known placeholder"),
-    );
-
-    assert_eq!(output["text"], "42");
-    assert_eq!(output["class"], "good");
-    assert_eq!(output["percentage"], 42);
-
-    let mixed = parse(
-        &render_live_formatted(
-            &full_snapshot(),
-            OutputMetadata::default(),
-            Some("{temp} {pm2p5}"),
-        )
-        .expect("temp and pm2p5 are known placeholders"),
-    );
-    assert_eq!(mixed["text"], "22.0 C 7.4 ug/m3");
-    assert_eq!(mixed["class"], "good");
-    assert!(mixed.get("percentage").is_none());
-}
-
-#[test]
-fn validated_template_and_stale_context_render_infallibly() {
-    let template = WaybarTemplate::parse("{aqi} / {co2}").expect("valid template");
-
-    let live = parse(&render_live_with_template(
-        &full_snapshot(),
-        OutputMetadata::default(),
-        Some(&template),
-    ));
-    assert_eq!(live["text"], "42 / 2500 ppm");
-    assert_eq!(live["class"], "very_unhealthy");
-    assert_eq!(live["percentage"], 42);
-
-    let stale = parse(&render_stale_with_template(
-        &full_snapshot(),
-        OutputMetadata::default(),
-        StaleContext {
-            error: "device down",
-            age: "2m ago",
-        },
-        Some(&template),
-    ));
-    assert_eq!(stale["text"], "42 / 2500 ppm · stale");
-    assert_eq!(stale["class"], json!(["very_unhealthy", "stale"]));
-}
-
-#[test]
-fn a_template_keeps_a_missing_sensor_as_the_missing_token() {
-    let output = parse(
-        &render_live_formatted(
-            &SensorSnapshot {
-                aqi: Some(10.0),
-                ..SensorSnapshot::default()
-            },
-            OutputMetadata::default(),
-            Some("PM {pm2p5}"),
-        )
-        .expect("pm2p5 is a known placeholder"),
-    );
-
-    assert_eq!(output["text"], "PM -- ug/m3");
-    assert!(output.get("percentage").is_none());
-}
-
-#[test]
-fn a_comfort_only_template_uses_the_comfort_status() {
-    let temperature = parse(
-        &render_live_formatted(
-            &SensorSnapshot {
-                aqi: Some(42.0),
-                temperature_c: Some(40.0),
-                ..SensorSnapshot::default()
-            },
-            OutputMetadata::default(),
-            Some("{temp}"),
-        )
-        .expect("temp is a known placeholder"),
-    );
-    assert_eq!(temperature["text"], "40.0 C");
-    assert_eq!(temperature["class"], "elevated");
-
-    let mixed = parse(
-        &render_live_formatted(
-            &SensorSnapshot {
-                aqi: Some(42.0),
-                temperature_c: Some(40.0),
-                ..SensorSnapshot::default()
-            },
-            OutputMetadata::default(),
-            Some("{aqi} {temp}"),
-        )
-        .expect("aqi and temp are known placeholders"),
-    );
-    assert_eq!(mixed["class"], "good");
-    assert_eq!(mixed["percentage"], 42);
-}
-
-#[test]
-fn a_template_on_a_stale_reading_drops_the_metrics_it_does_not_name() {
-    let output = parse(
-        &render_stale_formatted(
-            &SensorSnapshot {
-                aqi: Some(80.0),
-                co2: Some(2100.0),
-                ..SensorSnapshot::default()
-            },
-            OutputMetadata::default(),
-            "device down",
-            "2m ago",
-            Some("{aqi}"),
-        )
-        .expect("aqi is a known placeholder"),
-    );
-
-    assert_eq!(output["text"], "80 · stale");
-    assert_eq!(output["class"], json!(["moderate", "stale"]));
-    assert_eq!(output["percentage"], 80);
-}
-
-#[test]
-fn unknown_unclosed_and_nested_placeholders_are_rejected_with_exact_messages() {
-    let unknown = parse_format("{nope}").expect_err("unknown placeholder must fail");
-    assert_eq!(
-        unknown,
-        WaybarFormatError::UnknownPlaceholder("nope".to_owned())
-    );
-    assert_eq!(
-        unknown.to_string(),
-        format!("unknown waybar placeholder `{{nope}}`. Known placeholders: {KNOWN_PLACEHOLDERS}")
-    );
-
-    for bad in ["{aqi", "aqi}", "{aqi {co2}", "{aqi{", "{{{aqi"] {
-        let err = parse_format(bad).expect_err("malformed braces must fail");
-        assert_eq!(err, WaybarFormatError::UnclosedPlaceholder, "for `{bad}`");
-        assert_eq!(err.to_string(), "waybar format has an unmatched `{` or `}`");
-    }
-
-    let escaped =
-        render_live_formatted(&full_snapshot(), OutputMetadata::default(), Some("{{aqi}}"))
-            .expect("escaped braces are literal");
-    assert!(
-        escaped.contains("\"text\":\"{aqi}\""),
-        "escaped braces should stay literal, got {escaped}"
-    );
-}
-
-#[test]
-fn every_placeholder_alias_and_advertised_name_parses_cleanly() {
-    let snapshot = full_snapshot();
-
-    for &(alias, expected_id) in PLACEHOLDERS {
-        let template =
-            WaybarTemplate::parse(&format!("{{{alias}}}")).expect("table alias must parse");
-        assert_eq!(template.referenced_metrics(), &[expected_id]);
-        let output = parse(&render_live_with_template(
-            &snapshot,
-            OutputMetadata::default(),
-            Some(&template),
-        ));
-        assert!(output["text"].is_string());
-    }
-
-    for advertised in KNOWN_PLACEHOLDERS.split(", ") {
-        WaybarTemplate::parse(&format!("{{{advertised}}}"))
-            .unwrap_or_else(|err| panic!("advertised placeholder `{advertised}` failed: {err}"));
-    }
-}
-
-#[test]
 fn comfort_does_not_set_the_class() {
     let output = parse(&render_live(
         &SensorSnapshot {
@@ -303,15 +135,27 @@ fn percentage_is_omitted_and_text_is_missing_token_for_non_finite_readings() {
 }
 
 #[test]
-fn percentage_rounds_to_the_nearest_integer() {
-    let output = parse(&render_live(
-        &SensorSnapshot {
-            aqi: Some(42.6),
+fn percentage_rounds_ties_to_even_matching_formatted_aqi_text() {
+    for (aqi, expected) in [(0.5, 0), (42.5, 42), (43.5, 44), (42.6, 43), (50.5, 50)] {
+        let snapshot = SensorSnapshot {
+            aqi: Some(aqi),
             ..SensorSnapshot::default()
-        },
-        OutputMetadata::default(),
-    ));
-    assert_eq!(output["percentage"], 43);
+        };
+        let output = parse(&render_live(&snapshot, OutputMetadata::default()));
+        assert_eq!(output["percentage"], expected, "for AQI {aqi}");
+
+        let expected_text = format!("AQI {expected}");
+        let text = output["text"].as_str().expect("text");
+        assert!(
+            text.starts_with(&expected_text),
+            "text should start with `{expected_text}` for AQI {aqi}, got `{text}`"
+        );
+        let tooltip = output["tooltip"].as_str().expect("tooltip");
+        assert!(
+            tooltip.starts_with(&expected_text),
+            "tooltip should start with `{expected_text}` for AQI {aqi}, got `{tooltip}`"
+        );
+    }
 }
 
 #[test]
@@ -428,17 +272,6 @@ fn out_of_domain_aqi_omits_percentage_renders_missing_and_classifies_unknown() {
             "AQI {invalid_aqi} must render missing token, got {full}"
         );
         assert_eq!(full["class"], "unknown", "for AQI {invalid_aqi}");
-
-        let templated = parse(
-            &render_live_formatted(&snapshot, OutputMetadata::default(), Some("{aqi}"))
-                .expect("aqi is a known placeholder"),
-        );
-        assert!(
-            templated.get("percentage").is_none(),
-            "for AQI {invalid_aqi}"
-        );
-        assert_eq!(templated["text"], "--", "for AQI {invalid_aqi}");
-        assert_eq!(templated["class"], "unknown", "for AQI {invalid_aqi}");
     }
 
     let max_valid = parse(&render_live(

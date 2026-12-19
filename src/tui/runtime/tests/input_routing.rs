@@ -420,26 +420,62 @@ async fn idle_resize_redraws_without_mutating_state_or_clearing_pending_g() {
     assert_eq!(idle_draws, 2, "initial draw plus resize redraw");
     assert_eq!(idle_app.view, View::Dashboard);
 
-    // A resize between the two `g` presses of `gg` must redraw without
-    // cancelling the pending `g` prefix.
-    let mut prefix_terminal = HarnessTerminal::with_events([
+    // Non-input events (`Resize`, `Ignored`) between the two `g` presses of
+    // `gg` must preserve the pending `g` prefix.
+    for non_input in [RuntimeEvent::Resize, RuntimeEvent::Ignored] {
+        let mut prefix_terminal = HarnessTerminal::with_events([
+            RuntimeEvent::ToggleThemeSettings,
+            RuntimeEvent::NavDown,
+            RuntimeEvent::NavDown,
+            RuntimeEvent::GPrefix,
+            non_input,
+            RuntimeEvent::GPrefix,
+            RuntimeEvent::Quit,
+        ]);
+        let mut prefix_app = app(None);
+
+        run_with_adapters(&mut prefix_terminal, &mut prefix_app, &mut fetcher)
+            .await
+            .expect("non-input event during gg should finish cleanly");
+
+        assert_eq!(
+            prefix_app.theme_cursor(),
+            0,
+            "{non_input:?} must not clear pending_g before the second g arrives"
+        );
+    }
+}
+
+#[tokio::test]
+async fn half_page_scroll_direction_moves_theme_cursor_down_and_up() {
+    use crate::tui::runtime::event::ScrollDirection;
+
+    let mut down_terminal = HarnessTerminal::with_events([
         RuntimeEvent::ToggleThemeSettings,
-        RuntimeEvent::NavDown,
-        RuntimeEvent::NavDown,
-        RuntimeEvent::GPrefix,
-        RuntimeEvent::Resize,
-        RuntimeEvent::GPrefix,
+        RuntimeEvent::NavHalfPage(ScrollDirection::Down),
         RuntimeEvent::Quit,
     ]);
-    let mut prefix_app = app(None);
+    let mut fetcher = HarnessFetcher::new([]);
+    let mut down_app = app(None);
 
-    run_with_adapters(&mut prefix_terminal, &mut prefix_app, &mut fetcher)
+    run_with_adapters(&mut down_terminal, &mut down_app, &mut fetcher)
         .await
-        .expect("resize during gg should finish cleanly");
-
-    assert_eq!(
-        prefix_app.theme_cursor(),
-        0,
-        "Resize must not clear pending_g before the second g arrives"
+        .expect("half-page down should finish cleanly");
+    assert!(
+        down_app.theme_cursor() > 0,
+        "ScrollDirection::Down must move cursor past index 0"
     );
+
+    let mut roundtrip_terminal = HarnessTerminal::with_events([
+        RuntimeEvent::ToggleThemeSettings,
+        RuntimeEvent::NavHalfPage(ScrollDirection::Down),
+        RuntimeEvent::NavHalfPage(ScrollDirection::Up),
+        RuntimeEvent::Quit,
+    ]);
+    let mut roundtrip_app = app(None);
+
+    run_with_adapters(&mut roundtrip_terminal, &mut roundtrip_app, &mut fetcher)
+        .await
+        .expect("half-page roundtrip should finish cleanly");
+    assert_eq!(roundtrip_app.theme_cursor(), 0);
 }

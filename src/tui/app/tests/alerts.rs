@@ -81,6 +81,42 @@ fn improving_within_the_good_bands_does_not_alert() {
 }
 
 #[test]
+fn partial_improvement_within_concerning_bands_does_not_alert() {
+    let mut app = app_with_refresh(refresh(30));
+    app.finish_fetch_success(co2(2500.0), Duration::from_millis(50), at(100));
+
+    // VeryUnhealthy -> Unhealthy stays concerning, so stay silent.
+    app.finish_fetch_success(co2(1800.0), Duration::from_millis(50), at(130));
+    assert!(app.current_alert().is_none());
+
+    // Unhealthy -> Elevated also stays concerning, so stay silent.
+    app.finish_fetch_success(co2(1200.0), Duration::from_millis(50), at(160));
+    assert!(app.current_alert().is_none());
+
+    // Exiting concerning bands into Moderate finally announces recovery.
+    app.finish_fetch_success(co2(900.0), Duration::from_millis(50), at(190));
+    let alert = app
+        .current_alert()
+        .expect("exiting concerning bands recovers");
+    assert_eq!(alert.kind, AlertKind::Recovered);
+    assert_eq!(alert.status, Status::Moderate);
+}
+
+#[test]
+fn dismiss_alerts_returns_whether_any_alert_was_cleared() {
+    let mut app = app_with_refresh(refresh(30));
+    assert!(!app.dismiss_alerts());
+
+    app.finish_fetch_success(co2(800.0), Duration::from_millis(50), at(100));
+    app.finish_fetch_success(co2(1800.0), Duration::from_millis(50), at(130));
+    assert!(app.current_alert().is_some());
+
+    assert!(app.dismiss_alerts());
+    assert!(app.current_alert().is_none());
+    assert!(!app.dismiss_alerts());
+}
+
+#[test]
 fn coming_back_out_of_a_concerning_band_announces_the_recovery() {
     let mut app = after_readings([800.0, 1800.0]);
     app.dismiss_alerts();
@@ -123,12 +159,12 @@ fn an_alert_expires_on_its_own_after_its_time_is_up() {
     let mut app = after_readings([800.0, 1800.0]);
     let raised_at = app.current_alert().expect("an alert").raised_at;
 
-    // Still showing a moment later.
-    assert!(!app.expire_due_alerts(raised_at + Duration::from_secs(1)));
+    // Still showing 1 ms before the 6s expiry boundary.
+    assert!(!app.expire_due_alerts(raised_at + Duration::from_millis(5_999)));
     assert!(app.current_alert().is_some());
 
-    // Gone once its time is up, and the loop is told to repaint.
-    assert!(app.expire_due_alerts(raised_at + Duration::from_secs(30)));
+    // Gone at the exact 6s boundary, and the loop is told to repaint.
+    assert!(app.expire_due_alerts(raised_at + Duration::from_millis(6_000)));
     assert!(app.current_alert().is_none());
     // Nothing left to expire, so nothing to repaint for.
     assert!(!app.expire_due_alerts(raised_at + Duration::from_secs(60)));
@@ -173,11 +209,68 @@ fn several_metrics_turning_at_once_queue_up_worst_first() {
     // it was promoted rather than from when the fetch queued it. Both alerts
     // were stamped by the same fetch, so without restamping this one would
     // arrive already expired and disappear on the very next tick.
-    assert!(!app.expire_due_alerts(promoted_at + Duration::from_millis(100)));
+    assert!(!app.expire_due_alerts(promoted_at + Duration::from_millis(5_999)));
     assert!(app.current_alert().is_some());
 
-    assert!(app.expire_due_alerts(promoted_at + Duration::from_secs(6)));
+    assert!(app.expire_due_alerts(promoted_at + Duration::from_millis(6_000)));
     assert!(app.current_alert().is_none());
+}
+
+#[test]
+fn simultaneous_mixed_transitions_cap_at_four_with_worsened_before_recovered() {
+    let mut app = app_with_refresh(refresh(30));
+    app.finish_fetch_success(
+        SensorSnapshot {
+            aqi: Some(250.0),  // VeryUnhealthy -> will recover to Good
+            co2: Some(700.0),  // Good -> will worsen to Unhealthy
+            pm25: Some(5.0),   // Good -> will worsen to VeryUnhealthy
+            pm10: Some(300.0), // Unhealthy -> will recover to Moderate
+            tvoc: Some(50.0),  // Good -> will worsen to Elevated
+            nox: Some(40.0),   // Elevated -> will recover to Good
+            ..SensorSnapshot::default()
+        },
+        Duration::from_millis(50),
+        at(100),
+    );
+
+    // Six simultaneous transitions: 3 Worsened + 3 Recovered.
+    app.finish_fetch_success(
+        SensorSnapshot {
+            aqi: Some(30.0),   // Recovered (Good) — dropped past cap of 4
+            co2: Some(1800.0), // Worsened (Unhealthy) — #2
+            pm25: Some(200.0), // Worsened (VeryUnhealthy) — #1
+            pm10: Some(100.0), // Recovered (Moderate) — #4
+            tvoc: Some(250.0), // Worsened (Elevated) — #3
+            nox: Some(1.0),    // Recovered (Good) — dropped past cap of 4
+            ..SensorSnapshot::default()
+        },
+        Duration::from_millis(50),
+        at(130),
+    );
+
+    let expected = [
+        ("pm25", AlertKind::Worsened, Status::VeryUnhealthy),
+        ("co2", AlertKind::Worsened, Status::Unhealthy),
+        ("tvoc", AlertKind::Worsened, Status::Elevated),
+        ("pm10", AlertKind::Recovered, Status::Moderate),
+    ];
+
+    let mut now = at(130);
+    for (metric_key, kind, status) in expected {
+        let alert = app.current_alert().expect("queued alert should be present");
+        assert_eq!(
+            (alert.metric_key, alert.kind, alert.status),
+            (metric_key, kind, status)
+        );
+        assert!(!app.expire_due_alerts(now + Duration::from_millis(5_999)));
+        now += Duration::from_millis(6_000);
+        assert!(app.expire_due_alerts(now));
+    }
+
+    assert!(
+        app.current_alert().is_none(),
+        "queue must truncate at MAX_QUEUED_ALERTS (4)"
+    );
 }
 
 #[test]
@@ -195,12 +288,12 @@ fn backward_clock_jump_reanchors_alert_and_expires_after_normal_window() {
     assert_eq!(reanchored.raised_at, jumped);
     assert!(app.is_animating());
 
-    // Still visible just before ALERT_DURATION elapses from the re-anchor.
-    assert!(!app.expire_due_alerts(jumped + Duration::from_secs(5)));
+    // Still visible 1 ms before ALERT_DURATION elapses from the re-anchor.
+    assert!(!app.expire_due_alerts(jumped + Duration::from_millis(5_999)));
     assert!(app.current_alert().is_some());
 
-    // Expires cleanly once ALERT_DURATION passes, stopping the animation loop.
-    assert!(app.expire_due_alerts(jumped + Duration::from_secs(6)));
+    // Expires cleanly at the exact 6s boundary, stopping the animation loop.
+    assert!(app.expire_due_alerts(jumped + Duration::from_millis(6_000)));
     assert!(app.current_alert().is_none());
     assert!(!app.is_animating());
 }

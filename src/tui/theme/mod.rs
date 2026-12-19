@@ -121,12 +121,21 @@ impl Theme {
     /// physical AirGradient device's LED bar.
     pub fn status_color(&self, status: Status) -> Color {
         match status {
-            Status::Unknown => self.border,
+            Status::Unknown => self.muted,
             Status::Good => self.success,
             Status::Moderate => self.warning,
-            Status::Elevated => blend(self.warning, self.danger, 0.5),
+            Status::Elevated => match (self.warning, self.danger) {
+                (Color::Rgb(..), Color::Rgb(..)) => blend(self.warning, self.danger, 0.5),
+                // Non-RGB ANSI palettes cannot blend channels; use a distinct
+                // ANSI slot between Yellow and Red without introducing RGB.
+                _ => Color::LightRed,
+            },
             Status::Unhealthy => self.danger,
-            Status::VeryUnhealthy => self.accent_alt,
+            Status::VeryUnhealthy => match self.accent_alt {
+                Color::Rgb(..) => self.accent_alt,
+                // Keep TTY-safe palettes distinct from muted gray without RGB.
+                _ => Color::Magenta,
+            },
         }
     }
 
@@ -187,10 +196,7 @@ impl Theme {
     }
 
     pub fn status_style(&self, status: Status) -> Style {
-        match status {
-            Status::Unknown => self.muted_style(),
-            _ => Style::default().fg(self.status_color(status)),
-        }
+        Style::default().fg(self.status_color(status))
     }
 
     /// The glyph to draw for a reading, honouring this theme's font
@@ -211,6 +217,24 @@ impl Theme {
             Trend::Stable => Style::default().fg(self.muted),
             Trend::Up => Style::default().fg(self.danger),
             Trend::Down => Style::default().fg(self.success),
+        }
+    }
+
+    /// Colors a trend indicator according to the metric's scale semantics.
+    ///
+    /// Hazard metrics (`is_hazard = true`) treat rising values as worse and
+    /// falling values as better. Symmetric comfort metrics (`is_hazard = false`,
+    /// e.g. temperature or humidity) use neutral `info` styling for both
+    /// directions because warming or cooling is not inherently good or bad.
+    pub fn trend_style_for(&self, trend: Trend, is_hazard: bool) -> Style {
+        if is_hazard {
+            return self.trend_style(trend);
+        }
+
+        match trend {
+            Trend::Unknown => self.muted_style(),
+            Trend::Stable => Style::default().fg(self.muted),
+            Trend::Up | Trend::Down => Style::default().fg(self.info),
         }
     }
 }

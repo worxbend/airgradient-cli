@@ -234,21 +234,14 @@ impl TuiApp {
                     }
                 }
             }
-            ConfigField::RefreshInterval => match buffer.parse::<u64>() {
-                Ok(seconds) => match RefreshInterval::from_secs(seconds) {
-                    Ok(interval) => {
-                        self.config_draft.refresh_interval = interval;
-                        self.config_editor_error = None;
-                        true
-                    }
-                    Err(error) => {
-                        self.config_editor_error = Some(format_error_chain(&error));
-                        false
-                    }
-                },
-                Err(_) => {
-                    self.config_editor_error =
-                        Some("refresh interval must be a whole number of seconds".to_string());
+            ConfigField::RefreshInterval => match buffer.parse::<RefreshInterval>() {
+                Ok(interval) => {
+                    self.config_draft.refresh_interval = interval;
+                    self.config_editor_error = None;
+                    true
+                }
+                Err(error) => {
+                    self.config_editor_error = Some(format_error_chain(&error));
                     false
                 }
             },

@@ -150,11 +150,13 @@ fn waybar_non_poll_errors_stay_offline_even_when_history_exists() {
     bad_config.args(["--config", path_str(&corrupt_config), "--waybar"]);
     assert_waybar_offline(bad_config, "failed to parse config");
 
-    let mut bad_timeout = cli_recording_history(data_home.path());
-    bad_timeout
-        .env("AIRGRADIENT_CLI_FETCH_TIMEOUT_MS", "bogus")
-        .args(["--url", &server.uri(), "--waybar"]);
-    assert_waybar_offline(bad_timeout, "invalid fetch timeout override");
+    for bad_value in ["bogus", "0"] {
+        let mut bad_timeout = cli_recording_history(data_home.path());
+        bad_timeout
+            .env("AIRGRADIENT_CLI_FETCH_TIMEOUT_MS", bad_value)
+            .args(["--url", &server.uri(), "--waybar"]);
+        assert_waybar_offline(bad_timeout, "invalid fetch timeout override");
+    }
 }
 
 #[test]

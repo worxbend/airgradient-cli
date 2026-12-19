@@ -3,6 +3,8 @@
 //! Colour is a caller's decision, not this module's: `no_color` is passed in
 //! because whether the output is a terminal or a pipe is known further up.
 
+use std::borrow::Cow;
+
 use comfy_table::{Table, presets::ASCII_FULL};
 use owo_colors::{OwoColorize, colors::css::Orange};
 
@@ -60,20 +62,75 @@ fn render_aqi_line(metric: &Metric, no_color: bool) -> String {
 fn render_metric_table(metrics: &Metrics, no_color: bool) -> String {
     let mut table = Table::new();
     table
+        .force_no_tty()
         .load_preset(ASCII_FULL)
         .set_header(["Metric", "Value", "Unit", "Status", "Trend"]);
 
     for metric in metrics.iter() {
         table.add_row([
-            metric.label.to_string(),
-            metric.display_value().to_string(),
-            metric.unit.to_string(),
-            colorize_status(metric.status.label(), metric.status, no_color),
-            metric.trend.display_symbol().to_string(),
+            metric.label,
+            metric.display_value(),
+            metric.unit,
+            metric.status.label(),
+            metric.trend.display_symbol(),
         ]);
     }
 
-    table.to_string()
+    let plain = table.to_string();
+    if no_color {
+        return plain;
+    }
+
+    colorize_status_column(&plain, metrics)
+}
+
+/// Applies ANSI styling to the Status column of each data row after
+/// `comfy-table` has already computed column widths from plain text.
+///
+/// `comfy-table` without `custom_styling` counts ANSI escape bytes as visible
+/// width, and its built-in `Cell::fg` goes through `crossterm 0.29`, which
+/// memoizes `NO_COLOR` process-wide. Post-styling the plain table keeps right
+/// borders aligned and keeps `render` pure with respect to terminal and
+/// environment state.
+fn colorize_status_column(plain: &str, metrics: &Metrics) -> String {
+    let mut metric_iter = metrics.iter();
+    let mut saw_header = false;
+
+    plain
+        .lines()
+        .map(|line| {
+            if !line.starts_with("| ") {
+                return line.to_owned();
+            }
+            if !saw_header {
+                saw_header = true;
+                return line.to_owned();
+            }
+            let Some(metric) = metric_iter.next() else {
+                return line.to_owned();
+            };
+            colorize_row_status(line, metric.status)
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn colorize_row_status(line: &str, status: Status) -> String {
+    const STATUS_COLUMN_INDEX: usize = 4;
+
+    let mut segments: Vec<Cow<'_, str>> = line.split('|').map(Cow::Borrowed).collect();
+    if let Some(cell) = segments.get_mut(STATUS_COLUMN_INDEX) {
+        *cell = Cow::Owned(colorize_status_cell(cell, status));
+    }
+    segments.join("|")
+}
+
+fn colorize_status_cell(cell: &str, status: Status) -> String {
+    let label = status.label();
+    let Some((prefix, suffix)) = cell.split_once(label) else {
+        return cell.to_owned();
+    };
+    format!("{prefix}{}{suffix}", colorize_status(label, status, false))
 }
 
 fn colorize_status(text: &str, status: Status, no_color: bool) -> String {
@@ -217,5 +274,85 @@ mod tests {
         assert!(colored.contains("\x1b["), "status styling must stay intact");
         assert!(!colored.contains("SGVsbG8="));
         assert!(!colored.contains("https://evil.example"));
+    }
+
+    fn strip_ansi_sgr(text: &str) -> String {
+        let mut stripped = String::with_capacity(text.len());
+        let mut chars = text.chars();
+
+        while let Some(ch) = chars.next() {
+            if ch == '\x1b' && chars.as_str().starts_with('[') {
+                let _ = chars.next();
+                for seq_ch in chars.by_ref() {
+                    if ('@'..='~').contains(&seq_ch) {
+                        break;
+                    }
+                }
+            } else {
+                stripped.push(ch);
+            }
+        }
+
+        stripped
+    }
+
+    #[test]
+    fn colored_table_styles_every_status_band_without_misaligning_borders() {
+        let snapshot = SensorSnapshot {
+            aqi: None,         // Unknown
+            co2: Some(600.0),  // Good
+            pm25: Some(20.0),  // Moderate
+            pm1: Some(40.0),   // Elevated
+            pm10: Some(300.0), // Unhealthy
+            tvoc: Some(450.0), // VeryUnhealthy
+            nox: Some(1.0),    // Good
+            temperature_c: Some(22.0),
+            humidity: Some(45.0),
+            pm03_count: Some(100.0),
+        };
+        let rows = metrics(&snapshot, None);
+        for status in Status::ALL {
+            assert!(
+                rows.iter().any(|metric| metric.status == status),
+                "test snapshot must cover status {status:?}"
+            );
+        }
+
+        let plain = render(&snapshot, None, OutputMetadata::default(), true);
+        let colored = render(&snapshot, None, OutputMetadata::default(), false);
+
+        assert_eq!(strip_ansi_sgr(&colored), plain);
+
+        let table_lines: Vec<&str> = plain
+            .lines()
+            .skip_while(|line| !line.starts_with('+'))
+            .collect();
+        let expected_width = table_lines[0].len();
+        for line in &table_lines {
+            assert_eq!(line.len(), expected_width, "misaligned table line: {line}");
+        }
+
+        let colored_data_rows: Vec<&str> = colored
+            .lines()
+            .skip_while(|line| !line.starts_with('+'))
+            .filter(|line| line.starts_with("| "))
+            .skip(1)
+            .collect();
+        assert_eq!(colored_data_rows.len(), rows.len());
+
+        for (row, metric) in colored_data_rows.iter().zip(rows.iter()) {
+            let status_cell = row.split('|').nth(4).expect("status column");
+            let expected_styled = colorize_status(metric.status.label(), metric.status, false);
+            assert!(
+                status_cell.contains("\x1b["),
+                "status cell for {} should be styled, got {status_cell:?}",
+                metric.label
+            );
+            assert!(
+                status_cell.contains(&expected_styled),
+                "status cell for {} should contain {expected_styled:?}, got {status_cell:?}",
+                metric.label
+            );
+        }
     }
 }

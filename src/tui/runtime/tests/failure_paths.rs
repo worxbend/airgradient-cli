@@ -341,7 +341,7 @@ fn cleanup_order_restores_screen_and_cursor_before_disabling_raw_mode() {
             mouse_capture: false,
             cursor_restore_needed: true,
         }),
-        vec![
+        [
             TerminalCleanupStep::LeaveAlternateScreen,
             TerminalCleanupStep::ShowCursor,
             TerminalCleanupStep::DisableRawMode,
@@ -360,7 +360,7 @@ fn cleanup_order_releases_the_mouse_before_leaving_the_alternate_screen() {
             mouse_capture: true,
             cursor_restore_needed: true,
         }),
-        vec![
+        [
             TerminalCleanupStep::DisableMouseCapture,
             TerminalCleanupStep::LeaveAlternateScreen,
             TerminalCleanupStep::ShowCursor,
@@ -392,7 +392,7 @@ fn cleanup_order_handles_partial_setup_and_retries_only_remaining_show_cursor() 
             cursor_restore_needed: true,
             ..TerminalState::NONE
         }),
-        vec![
+        [
             TerminalCleanupStep::ShowCursor,
             TerminalCleanupStep::DisableRawMode,
         ]
@@ -402,9 +402,9 @@ fn cleanup_order_handles_partial_setup_and_retries_only_remaining_show_cursor() 
             cursor_restore_needed: true,
             ..TerminalState::NONE
         }),
-        vec![TerminalCleanupStep::ShowCursor]
+        [TerminalCleanupStep::ShowCursor]
     );
-    assert_eq!(terminal_cleanup_steps(TerminalState::NONE), vec![]);
+    assert_eq!(terminal_cleanup_steps(TerminalState::NONE), []);
 
     // Simulate a first restore where ShowCursor fails while every other step
     // succeeds, followed by a retry (such as `Drop::drop`) that must retry

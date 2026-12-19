@@ -1,15 +1,21 @@
-//! Sanitizes untrusted text before it is written to a terminal surface or stderr.
+//! Sanitizes untrusted text before it is written to a terminal surface, stderr,
+//! or JSON stdout.
 //!
-//! Strips ANSI/VT escape sequences (7-bit and 8-bit CSI, OSC, DCS/SOS/PM/APC,
-//! and 2-byte/nF `ESC` sequences) and replaces remaining C0, DEL, and C1
-//! control characters with spaces. This prevents malformed config values,
-//! error strings, or device responses from injecting terminal control codes
-//! such as OSC 52 clipboard writes or cursor/title manipulation.
+//! [`sanitize_terminal_text`] strips ANSI/VT escape sequences (7-bit and 8-bit
+//! CSI, OSC, DCS/SOS/PM/APC, and 2-byte/nF `ESC` sequences) and replaces
+//! remaining C0, DEL, and C1 control characters with spaces so malformed config
+//! values, error strings, or device responses cannot inject terminal control
+//! codes such as OSC 52 clipboard writes or cursor/title manipulation.
+//!
+//! [`escape_json_control_chars`] rewrites raw DEL (`U+007F`) and 8-bit C1
+//! control characters (`U+0080..=U+009F`) in already-serialized JSON into
+//! lossless `\u00xx` JSON escapes so terminal-safe stdout stays byte-for-byte
+//! round-trippable for JSON parsers.
 //!
 //! This module does *not* own JSON serialization or intentional ANSI styling
 //! produced by [`crate::output::text`].
 
-use std::{borrow::Cow, iter::Peekable, str::Chars};
+use std::{borrow::Cow, fmt::Write as _, iter::Peekable, str::Chars};
 
 /// Strips terminal escape sequences and replaces remaining control characters
 /// with ASCII spaces so `input` is safe to render on a single terminal line.
@@ -117,6 +123,34 @@ fn skip_while(chars: &mut Peekable<Chars<'_>>, predicate: impl Fn(char) -> bool)
     }
 }
 
+/// Escapes raw DEL (`U+007F`) and 8-bit C1 control characters (`U+0080..=U+009F`)
+/// inside serialized JSON text as lossless `\u00xx` JSON escapes.
+///
+/// `serde_json` already escapes C0 controls (`U+0000..=U+001F`), but emits DEL
+/// and 8-bit C1 sequences (such as CSI `U+009B` and OSC `U+009D`) as raw UTF-8
+/// bytes. Escaping them preserves exact string decoding in JSON parsers while
+/// keeping raw terminal control bytes off stdout.
+pub fn escape_json_control_chars(json: &str) -> Cow<'_, str> {
+    if !json.chars().any(is_json_terminal_control) {
+        return Cow::Borrowed(json);
+    }
+
+    let mut escaped = String::with_capacity(json.len());
+    for ch in json.chars() {
+        if is_json_terminal_control(ch) {
+            let _ = write!(escaped, "\\u{:04x}", ch as u32);
+        } else {
+            escaped.push(ch);
+        }
+    }
+
+    Cow::Owned(escaped)
+}
+
+fn is_json_terminal_control(ch: char) -> bool {
+    matches!(ch, '\u{007f}'..='\u{009f}')
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -165,5 +199,32 @@ mod tests {
         let sanitized = sanitize_terminal_text(input);
         assert_eq!(sanitized, "a b c d e f g h i j");
         assert!(!sanitized.chars().any(char::is_control));
+    }
+
+    #[test]
+    fn escape_json_control_chars_borrows_clean_json_and_losslessly_escapes_del_and_c1() {
+        let clean = r#"{"server_url":"http://192.168.1.201/","note":"µg/m³"}"#;
+        let borrowed = escape_json_control_chars(clean);
+        assert!(matches!(borrowed, Cow::Borrowed(_)));
+        assert_eq!(borrowed, clean);
+
+        let payload = "ftp://\u{009d}52;c;SGVsbG8=\u{009c}\u{009b}31m\u{007f}\u{0080}bad";
+        let raw_json = serde_json::json!({ "server_url": payload }).to_string();
+        let escaped = escape_json_control_chars(&raw_json);
+
+        assert!(
+            !escaped
+                .chars()
+                .any(|ch| matches!(ch, '\u{007f}'..='\u{009f}'))
+        );
+        assert!(escaped.contains("\\u009d"));
+        assert!(escaped.contains("\\u009c"));
+        assert!(escaped.contains("\\u009b"));
+        assert!(escaped.contains("\\u007f"));
+        assert!(escaped.contains("\\u0080"));
+
+        let decoded: serde_json::Value =
+            serde_json::from_str(&escaped).expect("escaped JSON must remain valid");
+        assert_eq!(decoded["server_url"], payload);
     }
 }

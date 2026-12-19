@@ -87,15 +87,17 @@ const AQI_SPARKLINE_ROWS: u16 = 4;
 /// give up here — and the full chart (`h`) is a keypress away regardless. The
 /// wide showcase layout has fixed rows and spare room in its AQI card, so it
 /// shows the sparkline unconditionally.
-fn compact_sparkline_rows(area: Rect, metric_count: usize) -> u16 {
+fn compact_sparkline_rows(area: Rect, metric_count: usize, history: &[Option<f64>]) -> u16 {
     let columns = if area.width >= TWO_COLUMN_GRID_WIDTH {
         2
     } else {
         1
     };
     let full_grid = (metric_count.div_ceil(columns) as u16).saturating_mul(CELL_HEIGHT);
+    let required_height = AQI_PANEL_HEIGHT + AQI_SPARKLINE_ROWS + vertical_gap(area) + full_grid;
+    let sparkline_probe = Rect::new(0, 0, area.width.saturating_sub(4), AQI_SPARKLINE_ROWS);
 
-    if area.height >= AQI_PANEL_HEIGHT + AQI_SPARKLINE_ROWS + full_grid {
+    if area.height >= required_height && history::can_render_history(sparkline_probe, history) {
         AQI_SPARKLINE_ROWS
     } else {
         0
@@ -105,7 +107,7 @@ fn compact_sparkline_rows(area: Rect, metric_count: usize) -> u16 {
 fn render_compact_dashboard(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     let metrics = app.metrics();
     let aqi_history = app.metric_history_for(MetricId::Aqi);
-    let sparkline_rows = compact_sparkline_rows(area, metrics.len());
+    let sparkline_rows = compact_sparkline_rows(area, metrics.len(), &aqi_history);
 
     let chunks = Layout::default()
         .direction(Direction::Vertical)
@@ -145,7 +147,7 @@ fn render_aqi(
             Span::styled("Trend ", theme.label_style()),
             Span::styled(
                 metric.trend.display_symbol(),
-                theme.trend_style(metric.trend),
+                theme.trend_style_for(metric.trend, metric.scale.is_hazard()),
             ),
         ]),
     ];
@@ -246,7 +248,7 @@ fn render_metric_cell(frame: &mut Frame<'_>, area: Rect, theme: Theme, metric: &
             Span::raw("  "),
             Span::styled(
                 metric.trend.display_symbol(),
-                theme.trend_style(metric.trend),
+                theme.trend_style_for(metric.trend, metric.scale.is_hazard()),
             ),
         ]),
     ];
@@ -311,6 +313,95 @@ mod tests {
         assert!(
             output.contains("Last 12 readings"),
             "compact 100x40 lost the AQI sparkline:\n{output}"
+        );
+    }
+
+    #[test]
+    fn compact_sparkline_rows_accounts_for_vertical_gap_at_boundary_height() {
+        let mut app = TuiApp::new(None, RefreshInterval::clamping(Duration::from_secs(30)));
+        let now = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        app.restore_history((0..6).map(|index| {
+            Reading::new(
+                now - Duration::from_secs((6 - index) * 30),
+                SensorSnapshot {
+                    aqi: Some(30.0 + index as f64 * 5.0),
+                    ..SensorSnapshot::default()
+                },
+            )
+        }));
+        app.current_snapshot = Some(SensorSnapshot {
+            aqi: Some(55.0),
+            ..SensorSnapshot::default()
+        });
+        let aqi_history = app.metric_history_for(MetricId::Aqi);
+        let metric_count = app.metrics().len();
+
+        // 10 metrics in 2 columns = 5 rows * 4 = 20 rows, plus 7 AQI, 4 sparkline,
+        // and 1 vertical gap = 32 rows. At height 31, reserving the sparkline
+        // would clip the 5th metric row's bottom border.
+        assert_eq!(
+            compact_sparkline_rows(Rect::new(0, 0, 100, 31), metric_count, &aqi_history),
+            0
+        );
+        assert_eq!(
+            compact_sparkline_rows(Rect::new(0, 0, 100, 32), metric_count, &aqi_history),
+            AQI_SPARKLINE_ROWS
+        );
+
+        let mut terminal = Terminal::new(TestBackend::new(100, 31)).expect("terminal");
+        terminal
+            .draw(|frame| render_compact_dashboard(frame, frame.area(), &app))
+            .expect("compact 100x31 should render");
+        let buffer = terminal.backend().buffer();
+        let rows: Vec<String> = (0..31)
+            .map(|y| (0..100).map(|x| buffer[(x, y)].symbol()).collect())
+            .collect();
+        let humidity_y = rows
+            .iter()
+            .position(|row| row.contains("Humidity"))
+            .expect("last metric row must remain visible at height 31");
+        assert!(
+            rows[humidity_y + 2].contains('╰') && rows[humidity_y + 2].contains('╯'),
+            "last metric row bottom border was clipped at height 31:\n{}",
+            rows.join("\n")
+        );
+    }
+
+    #[test]
+    fn compact_tall_terminal_without_enough_history_does_not_inflate_aqi_panel() {
+        let mut app = TuiApp::new(None, RefreshInterval::clamping(Duration::from_secs(30)));
+        let now = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        app.restore_history((0..2).map(|index| {
+            Reading::new(
+                now - Duration::from_secs((2 - index) * 30),
+                SensorSnapshot {
+                    aqi: Some(40.0 + index as f64),
+                    ..SensorSnapshot::default()
+                },
+            )
+        }));
+        app.current_snapshot = Some(SensorSnapshot {
+            aqi: Some(41.0),
+            ..SensorSnapshot::default()
+        });
+        let aqi_history = app.metric_history_for(MetricId::Aqi);
+        let metric_count = app.metrics().len();
+
+        assert_eq!(
+            compact_sparkline_rows(Rect::new(0, 0, 100, 34), metric_count, &aqi_history),
+            0
+        );
+
+        let mut terminal = Terminal::new(TestBackend::new(100, 34)).expect("terminal");
+        terminal
+            .draw(|frame| render_compact_dashboard(frame, frame.area(), &app))
+            .expect("compact 100x34 should render");
+        let buffer = terminal.backend().buffer();
+        // AQI panel height is 7 rows (y = 0..=6), so its bottom border sits at y = 6.
+        let aqi_bottom: String = (0..100).map(|x| buffer[(x, 6)].symbol()).collect();
+        assert!(
+            aqi_bottom.starts_with('╰') && aqi_bottom.ends_with('╯'),
+            "AQI panel inflated past 7 rows despite < 3 readings; row 6 = {aqi_bottom:?}"
         );
     }
 }

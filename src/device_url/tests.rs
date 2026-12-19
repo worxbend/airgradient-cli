@@ -115,6 +115,46 @@ fn redact_userinfo_stops_at_query_and_fragment_boundaries() {
 }
 
 #[test]
+fn redact_userinfo_masks_passwords_containing_query_or_fragment_delimiters() {
+    assert_eq!(
+        redact_userinfo("http://admin:p?ss@192.168.1.201"),
+        "http://***@192.168.1.201"
+    );
+    assert_eq!(
+        redact_userinfo("http://admin:p#ss@192.168.1.201"),
+        "http://***@192.168.1.201"
+    );
+    assert_eq!(
+        redact_userinfo("admin:p?ss@192.168.1.201"),
+        "***@192.168.1.201"
+    );
+    assert_eq!(
+        redact_userinfo("admin:p#ss@192.168.1.201"),
+        "***@192.168.1.201"
+    );
+    assert_eq!(
+        redact_userinfo("http://admin:p?ss@192.168.1.201/measures?email=user@example.com"),
+        "http://***@192.168.1.201/measures?email=user@example.com"
+    );
+    assert_eq!(
+        redact_userinfo("http://admin:p#ss@192.168.1.201/measures#section@1"),
+        "http://***@192.168.1.201/measures#section@1"
+    );
+
+    for (input, secret) in [
+        ("http://admin:p?ss@192.168.1.201", "p?ss"),
+        ("http://admin:p#ss@192.168.1.201", "p#ss"),
+        ("admin:p?ss@192.168.1.201", "p?ss"),
+        ("admin:p#ss@192.168.1.201", "p#ss"),
+    ] {
+        let err = DeviceUrl::parse(input).expect_err("credentialed URL must be rejected");
+        let message = err.to_string();
+        assert!(!message.contains(secret), "{input}: {message}");
+        assert!(message.contains("***@"), "{input}: {message}");
+    }
+}
+
+#[test]
 fn rejects_leading_slash_and_empty_authority_inputs() {
     for input in [
         "/measures/current",

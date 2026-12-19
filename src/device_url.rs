@@ -176,22 +176,35 @@ impl TryFrom<&str> for DeviceUrl {
     }
 }
 
-/// Masks a `user:password@` prefix so a rejected URL can be echoed back safely.
+/// Masks a `user:password@` prefix so a rejected or stored URL can be echoed
+/// back safely.
 ///
 /// `Url::parse` failed for this string (or rejected it before parsing), so we
 /// cannot rely on the parser to locate userinfo. Recognizes `scheme://`,
 /// `scheme:/`, and schemeless prefixes, stops at `?`/`#` query and fragment
-/// boundaries, and masks everything up to the last `@` before that boundary so
-/// malformed passwords containing `/` cannot leak.
+/// boundaries when `@` precedes them so query/fragment `@` after a path stays
+/// untouched, and falls back to scanning up to the first `/` when no `/`
+/// preceded `?`/`#` so passwords containing `?` or `#` cannot leak.
 pub(crate) fn redact_userinfo(input: &str) -> String {
     let (prefix, rest) = input.split_at(scheme_prefix_len(input));
     let query_or_fragment = rest.find(['?', '#']).unwrap_or(rest.len());
     let (authority_and_path, suffix) = rest.split_at(query_or_fragment);
 
-    match authority_and_path.rfind('@') {
-        Some(index) => format!("{prefix}***@{}{suffix}", &authority_and_path[index + 1..]),
-        None => input.to_owned(),
+    if let Some(index) = authority_and_path.rfind('@') {
+        return format!("{prefix}***@{}{suffix}", &authority_and_path[index + 1..]);
     }
+
+    // If `?` or `#` appeared before any path separator `/`, it may sit inside
+    // an unencoded password (`http://user:p?ss@host`, `http://user:p#ss@host`)
+    // rather than starting a query or fragment after a path.
+    if !authority_and_path.contains('/') {
+        let before_path = rest.split_once('/').map_or(rest, |(head, _)| head);
+        if let Some(index) = before_path.rfind('@') {
+            return format!("{prefix}***@{}", &rest[index + 1..]);
+        }
+    }
+
+    input.to_owned()
 }
 
 /// Normalizes raw input into a candidate string for `Url::parse`, rejecting

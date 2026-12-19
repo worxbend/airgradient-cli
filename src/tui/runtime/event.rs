@@ -11,9 +11,26 @@
 //! which-key popup.
 
 use crate::tui::{
-    app::{TuiApp, View},
+    app::{LeaderAction, TuiApp, View},
     ui::HitTarget,
 };
+
+/// Binary scroll direction for half-page modal motions (`<C-u>`/`PageUp` vs
+/// `<C-d>`/`PageDown`), preventing zero or arbitrary signed magnitudes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ScrollDirection {
+    Up,
+    Down,
+}
+
+impl ScrollDirection {
+    pub(super) const fn as_sign(self) -> i32 {
+        match self {
+            Self::Up => -1,
+            Self::Down => 1,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum RuntimeEvent {
@@ -40,8 +57,8 @@ pub(super) enum RuntimeEvent {
     NavFirst,
     /// `G` — jump to the bottom of the active list.
     NavLast,
-    /// `<C-d>` / `<C-u>` — half-page scroll, positive being downward.
-    NavHalfPage(i32),
+    /// `<C-d>` / `<C-u>` / `PageDown` / `PageUp` — half-page scroll.
+    NavHalfPage(ScrollDirection),
     /// Commits a field edit, applies a theme selection, or submits the
     /// palette line, depending on which view is open.
     Confirm,
@@ -65,6 +82,110 @@ pub(super) enum RuntimeEvent {
     /// without priming the main loop.
     DismissSplash,
     Ignored,
+}
+
+/// Pure view/model events dispatched across the `event_loop` -> `view_events`
+/// seam.
+///
+/// Loop-owned events (`Quit`, `Refresh`, interval adjustments, `LeaderKey`,
+/// `MouseClick`, `GPrefix`, `Resize`, `Ignored`, `DismissSplash`) are resolved
+/// in [`super::event_loop`] before this boundary, so view handlers never carry
+/// unreachable arms.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ViewEvent {
+    OpenPalette,
+    ToggleThemeSettings,
+    ToggleConfigEditor,
+    ToggleHistory,
+    Escape,
+    NavUp,
+    NavDown,
+    NavFirst,
+    NavLast,
+    NavHalfPage(ScrollDirection),
+    Confirm,
+    PaletteChar(char),
+    PaletteBackspace,
+    DeleteWordBefore,
+    ClearLine,
+    ToggleLeader,
+}
+
+/// Resolved action ready for [`super::event_loop`].
+///
+/// Separates loop-owned operations (clock, scheduler, hit map, quit, redraw)
+/// from pure model updates ([`ViewEvent`]) so neither `event_loop` nor
+/// `view_events` carries unreachable arms.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum LoopAction {
+    Quit,
+    Redraw,
+    Noop,
+    Refresh,
+    IncreaseRefreshInterval,
+    DecreaseRefreshInterval,
+    MouseClick(u16, u16),
+    View(ViewEvent),
+}
+
+/// Resolves a raw [`RuntimeEvent`] into a concrete [`LoopAction`], owning both
+/// `pending_g` clearing and leader-key lookup in one place.
+pub(super) fn resolve_loop_action(event: RuntimeEvent, app: &mut TuiApp) -> LoopAction {
+    // Non-input events (resizes, key releases, focus changes) must not cancel
+    // a half-typed `g` prefix.
+    let had_pending_g = if matches!(event, RuntimeEvent::Resize | RuntimeEvent::Ignored) {
+        app.pending_g
+    } else {
+        std::mem::take(&mut app.pending_g)
+    };
+
+    match event {
+        RuntimeEvent::Quit => LoopAction::Quit,
+        RuntimeEvent::Refresh => LoopAction::Refresh,
+        RuntimeEvent::IncreaseRefreshInterval => LoopAction::IncreaseRefreshInterval,
+        RuntimeEvent::DecreaseRefreshInterval => LoopAction::DecreaseRefreshInterval,
+        RuntimeEvent::MouseClick(column, row) => LoopAction::MouseClick(column, row),
+        RuntimeEvent::Resize => LoopAction::Redraw,
+        RuntimeEvent::Ignored | RuntimeEvent::DismissSplash => LoopAction::Noop,
+        RuntimeEvent::LeaderKey(key) => leader_action(app.resolve_leader(key)),
+        RuntimeEvent::GPrefix if !had_pending_g => {
+            app.pending_g = true;
+            LoopAction::Noop
+        }
+        RuntimeEvent::GPrefix | RuntimeEvent::NavFirst => LoopAction::View(ViewEvent::NavFirst),
+        RuntimeEvent::OpenPalette => LoopAction::View(ViewEvent::OpenPalette),
+        RuntimeEvent::ToggleThemeSettings => LoopAction::View(ViewEvent::ToggleThemeSettings),
+        RuntimeEvent::ToggleConfigEditor => LoopAction::View(ViewEvent::ToggleConfigEditor),
+        RuntimeEvent::ToggleHistory => LoopAction::View(ViewEvent::ToggleHistory),
+        RuntimeEvent::Escape => LoopAction::View(ViewEvent::Escape),
+        RuntimeEvent::NavUp => LoopAction::View(ViewEvent::NavUp),
+        RuntimeEvent::NavDown => LoopAction::View(ViewEvent::NavDown),
+        RuntimeEvent::NavLast => LoopAction::View(ViewEvent::NavLast),
+        RuntimeEvent::NavHalfPage(direction) => LoopAction::View(ViewEvent::NavHalfPage(direction)),
+        RuntimeEvent::Confirm => LoopAction::View(ViewEvent::Confirm),
+        RuntimeEvent::PaletteChar(c) => LoopAction::View(ViewEvent::PaletteChar(c)),
+        RuntimeEvent::PaletteBackspace => LoopAction::View(ViewEvent::PaletteBackspace),
+        RuntimeEvent::DeleteWordBefore => LoopAction::View(ViewEvent::DeleteWordBefore),
+        RuntimeEvent::ClearLine => LoopAction::View(ViewEvent::ClearLine),
+        RuntimeEvent::ToggleLeader => LoopAction::View(ViewEvent::ToggleLeader),
+    }
+}
+
+/// Maps every resolved [`LeaderAction`] exhaustively to its [`LoopAction`].
+fn leader_action(action: LeaderAction) -> LoopAction {
+    match action {
+        LeaderAction::Quit => LoopAction::Quit,
+        // An unbound key just closes the popup, which already happened when
+        // `resolve_leader` ran — so only the repaint is left.
+        LeaderAction::Dismiss => LoopAction::Redraw,
+        LeaderAction::Refresh => LoopAction::Refresh,
+        LeaderAction::OpenThemes => LoopAction::View(ViewEvent::ToggleThemeSettings),
+        LeaderAction::OpenConfig => LoopAction::View(ViewEvent::ToggleConfigEditor),
+        LeaderAction::OpenHistory => LoopAction::View(ViewEvent::ToggleHistory),
+        LeaderAction::OpenPalette => LoopAction::View(ViewEvent::OpenPalette),
+        LeaderAction::LongerInterval => LoopAction::IncreaseRefreshInterval,
+        LeaderAction::ShorterInterval => LoopAction::DecreaseRefreshInterval,
+    }
 }
 
 /// What a raw keypress means depends on which view is open and whether a

@@ -19,6 +19,7 @@ mod lifecycle;
 mod loop_flow;
 mod schedule;
 mod splash_and_clock;
+mod terminal;
 mod terminal_fakes;
 
 use fetch_fakes::*;
@@ -48,11 +49,12 @@ use super::{
         run_loop, run_splash,
     },
     fetch::{
-        BackgroundMeasureFetcher, FetchCompletion, FetchScheduler, MeasureFetchWorker,
-        observe_fetch_handle,
+        BackgroundMeasureFetcher, FetchCompletion, FetchGeneration, FetchScheduler,
+        MeasureFetchWorker, observe_fetch_handle,
     },
     history_writer::HistoryWriter,
-    load_startup_state, run_with_adapters, run_with_adapters_with_refresh_interval,
+    is_interactive_terminal, load_startup_state, run_with_adapters,
+    run_with_adapters_with_refresh_interval,
     schedule::RuntimeClock,
     terminal::{
         TerminalCleanupStep, TerminalRuntime, TerminalState, run_cleanup_steps,

@@ -84,6 +84,70 @@ fn path_resolution_filters_empty_env_vars_and_errors_when_unavailable() {
 }
 
 #[test]
+fn path_resolution_ignores_relative_xdg_config_home_and_keeps_explicit_relative_override() {
+    for relative in [".", "config", "./xdg", "../xdg"] {
+        let resolved = resolve_config_path_from(
+            None,
+            Some(OsStr::new(relative)),
+            Some(OsStr::new("/tmp/home")),
+        )
+        .unwrap();
+        assert_eq!(
+            resolved,
+            PathBuf::from("/tmp/home/.config/airgradient-desktop/config.json"),
+            "relative XDG_CONFIG_HOME={relative:?} must fall back to HOME"
+        );
+
+        let without_home = resolve_config_path_from(None, Some(OsStr::new(relative)), None);
+        assert!(
+            matches!(without_home, Err(ConfigError::ConfigDirectoryUnavailable)),
+            "relative XDG_CONFIG_HOME={relative:?} without HOME must fail: {without_home:?}"
+        );
+    }
+
+    let explicit_relative = Path::new("./custom/config.json");
+    let resolved = resolve_config_path_from(
+        Some(explicit_relative),
+        Some(OsStr::new("/tmp/xdg")),
+        Some(OsStr::new("/tmp/home")),
+    )
+    .unwrap();
+    assert_eq!(resolved, explicit_relative);
+}
+
+#[test]
+fn redacted_for_display_masks_credentials_without_mutating_other_fields() {
+    let original = Config {
+        server_url: Some("http://admin:p?ss@192.168.1.201".to_owned()),
+        refresh_interval: RefreshInterval::from_secs(60).unwrap(),
+        notifications_enabled: false,
+        start_minimized: true,
+        theme: "nord".to_owned(),
+    };
+
+    let redacted = original.redacted_for_display();
+
+    assert_eq!(
+        redacted.server_url.as_deref(),
+        Some("http://***@192.168.1.201")
+    );
+    assert_eq!(redacted.refresh_interval, original.refresh_interval);
+    assert_eq!(
+        redacted.notifications_enabled,
+        original.notifications_enabled
+    );
+    assert_eq!(redacted.start_minimized, original.start_minimized);
+    assert_eq!(redacted.theme, original.theme);
+    assert_eq!(
+        original.server_url.as_deref(),
+        Some("http://admin:p?ss@192.168.1.201")
+    );
+
+    let unset = Config::default();
+    assert_eq!(unset.redacted_for_display(), unset);
+}
+
+#[test]
 fn config_device_url_parses_optional_and_rejects_invalid_values() {
     let empty_cases = [None, Some(""), Some("   \t\n")];
     for raw in empty_cases {
@@ -370,71 +434,4 @@ fn set_session_rejects_credentials_and_invalid_urls_without_modifying_disk() {
             "failed set_session must not create a missing config file"
         );
     }
-}
-
-#[test]
-fn read_server_url_tolerates_unrelated_field_drift_and_rejects_corrupt_config() {
-    let temp_dir = tempfile::tempdir().unwrap();
-
-    // Missing file and absent/null `server_url` return `Ok(None)`.
-    assert_eq!(
-        read_server_url(&temp_dir.path().join("missing.json")).unwrap(),
-        None
-    );
-
-    let drifted = temp_dir.path().join("drifted.json");
-    fs::write(
-        &drifted,
-        r#"{
-            "server_url": "http://192.168.1.201/",
-            "theme": null,
-            "refresh_interval_secs": 1,
-            "notifications_enabled": "yes",
-            "start_minimized": []
-        }"#,
-    )
-    .unwrap();
-    assert_eq!(
-        read_server_url(&drifted).unwrap().as_deref(),
-        Some("http://192.168.1.201/")
-    );
-    // Strict `read_config` still rejects the drifted fields.
-    assert!(matches!(
-        read_config(&drifted),
-        Err(ConfigError::Parse { .. })
-    ));
-
-    let null_url = temp_dir.path().join("null-url.json");
-    fs::write(&null_url, r#"{"server_url": null, "theme": 42}"#).unwrap();
-    assert_eq!(read_server_url(&null_url).unwrap(), None);
-
-    let absent_url = temp_dir.path().join("absent-url.json");
-    fs::write(&absent_url, r#"{"refresh_interval_secs": "fast"}"#).unwrap();
-    assert_eq!(read_server_url(&absent_url).unwrap(), None);
-
-    let wrong_type = temp_dir.path().join("wrong-type.json");
-    fs::write(&wrong_type, r#"{"server_url": 42}"#).unwrap();
-    assert!(matches!(
-        read_server_url(&wrong_type),
-        Err(ConfigError::Parse { .. })
-    ));
-
-    let invalid_json = temp_dir.path().join("invalid.json");
-    fs::write(&invalid_json, "{ not json").unwrap();
-    assert!(matches!(
-        read_server_url(&invalid_json),
-        Err(ConfigError::Parse { .. })
-    ));
-
-    let non_object = temp_dir.path().join("array.json");
-    fs::write(&non_object, "[]").unwrap();
-    assert!(matches!(
-        read_server_url(&non_object),
-        Err(ConfigError::TopLevelNotObject { .. })
-    ));
-
-    assert!(matches!(
-        read_server_url(temp_dir.path()),
-        Err(ConfigError::Read { .. })
-    ));
 }

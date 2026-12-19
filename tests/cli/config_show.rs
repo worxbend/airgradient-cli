@@ -280,3 +280,97 @@ fn config_show_sanitizes_escape_sequences_on_stderr_without_changing_json_stdout
     let parsed: Value = serde_json::from_str(&stdout).expect("stdout must remain valid JSON");
     assert_eq!(parsed["server_url"], raw_url);
 }
+
+#[test]
+fn config_commands_redact_server_url_credentials_on_stdout_without_rewriting_stored_url() {
+    let dir = tempdir().expect("tempdir should be created");
+    let config_path = dir.path().join("config.json");
+    let raw_url = "http://admin:hunter2@192.168.1.201";
+    let original = serde_json::json!({
+        "server_url": raw_url,
+        "refresh_interval_secs": 30,
+        "theme": "default"
+    })
+    .to_string();
+    fs::write(&config_path, &original).expect("config should write");
+
+    for args in [
+        vec!["--config", path_str(&config_path), "config", "show"],
+        vec![
+            "--config",
+            path_str(&config_path),
+            "config",
+            "set-refresh",
+            "45",
+        ],
+        vec![
+            "--config",
+            path_str(&config_path),
+            "config",
+            "set-theme",
+            "nord",
+        ],
+    ] {
+        let output = cli().args(&args).assert().success();
+        let stdout = String::from_utf8(output.get_output().stdout.clone()).expect("stdout utf8");
+        let stderr = String::from_utf8(output.get_output().stderr.clone()).expect("stderr utf8");
+
+        assert!(
+            !stdout.contains("hunter2") && !stderr.contains("hunter2"),
+            "args={args:?} leaked password: stdout={stdout:?} stderr={stderr:?}"
+        );
+        let parsed: Value = serde_json::from_str(&stdout).expect("stdout must be valid JSON");
+        assert_eq!(parsed["server_url"], "http://***@192.168.1.201");
+    }
+
+    // `config show` and non-URL mutations must not overwrite the stored URL.
+    let on_disk: Value = serde_json::from_str(
+        &fs::read_to_string(&config_path).expect("config should remain readable"),
+    )
+    .expect("on-disk config should be JSON");
+    assert_eq!(on_disk["server_url"], raw_url);
+    assert_eq!(on_disk["refresh_interval_secs"], 45);
+    assert_eq!(on_disk["theme"], "nord");
+}
+
+#[test]
+fn config_show_escapes_del_and_c1_terminal_controls_losslessly_on_stdout() {
+    let dir = tempdir().expect("tempdir should be created");
+    let config_path = dir.path().join("config.json");
+    let raw_url = "ftp://\u{009d}52;c;SGVsbG8=\u{009c}\u{009b}31m\u{007f}bad-host";
+    fs::write(
+        &config_path,
+        serde_json::json!({ "server_url": raw_url }).to_string(),
+    )
+    .expect("config should write");
+
+    let output = cli()
+        .args(["--config", path_str(&config_path), "config", "show"])
+        .assert()
+        .success();
+
+    let stdout = String::from_utf8(output.get_output().stdout.clone()).expect("stdout utf8");
+    let stderr = String::from_utf8(output.get_output().stderr.clone()).expect("stderr utf8");
+
+    assert!(
+        !stdout
+            .chars()
+            .any(|ch| matches!(ch, '\u{007f}'..='\u{009f}')),
+        "stdout leaked raw DEL/C1 control bytes: {stdout:?}"
+    );
+    assert!(stdout.contains("\\u009d"), "{stdout}");
+    assert!(stdout.contains("\\u009b"), "{stdout}");
+    assert!(stdout.contains("\\u007f"), "{stdout}");
+
+    assert!(
+        !stderr.chars().any(char::is_control) || stderr.trim_end().chars().all(|c| !c.is_control()),
+        "stderr leaked control chars: {stderr:?}"
+    );
+    assert!(
+        !stderr.contains("SGVsbG8="),
+        "stderr leaked OSC 52 payload: {stderr:?}"
+    );
+
+    let parsed: Value = serde_json::from_str(&stdout).expect("stdout must remain valid JSON");
+    assert_eq!(parsed["server_url"], raw_url);
+}

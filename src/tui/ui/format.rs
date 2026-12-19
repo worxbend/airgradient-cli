@@ -33,6 +33,10 @@ pub(super) fn aqi_message(app: &TuiApp) -> &'static str {
         "Fetching the first air quality reading."
     } else if app.is_fetching {
         "Refreshing; showing the latest successful reading."
+    } else if app.current_error.is_some() && app.current_snapshot.is_none() {
+        "Fetch failed; no successful reading yet."
+    } else if app.current_error.is_some() {
+        "Fetch failed; showing the last successful reading."
     } else if app.current_snapshot.is_none() {
         "Waiting for the first successful reading."
     } else {
@@ -63,7 +67,10 @@ pub(super) fn fetch_status(app: &TuiApp, now: SystemTime) -> Span<'static> {
 
     if app.is_fetching {
         if app.current_error.is_some() {
-            return Span::styled("retrying", theme.error_style());
+            return Span::styled(
+                failure_status_with_last_age("retrying", app.last_success_at, now),
+                theme.error_style(),
+            );
         }
 
         if app.current_snapshot.is_some() {
@@ -74,7 +81,10 @@ pub(super) fn fetch_status(app: &TuiApp, now: SystemTime) -> Span<'static> {
     }
 
     if app.current_error.is_some() {
-        return Span::styled("fetch failed", theme.error_style());
+        return Span::styled(
+            failure_status_with_last_age("fetch failed", app.last_success_at, now),
+            theme.error_style(),
+        );
     }
 
     if let Some(last_success_at) = app.last_success_at {
@@ -125,10 +135,157 @@ pub(super) fn format_duration(duration: Duration) -> String {
     format_two_units(minutes / 60, 'h', minutes % 60, 'm')
 }
 
+fn failure_status_with_last_age(
+    prefix: &'static str,
+    last_success_at: Option<SystemTime>,
+    now: SystemTime,
+) -> String {
+    match last_success_at {
+        Some(time) => format!("{prefix} (last {})", format_system_time_delta(time, now)),
+        None => prefix.to_string(),
+    }
+}
+
 fn format_two_units(major: u64, major_unit: char, minor: u64, minor_unit: char) -> String {
     if minor == 0 {
         format!("{major}{major_unit}")
     } else {
         format!("{major}{major_unit} {minor}{minor_unit}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::UNIX_EPOCH;
+
+    use super::*;
+    use crate::{
+        device_url::DeviceUrl, refresh_interval::RefreshInterval, sensors::SensorSnapshot,
+    };
+
+    fn test_app(configured: bool) -> TuiApp {
+        let url = configured.then(|| DeviceUrl::parse("http://192.168.1.201").expect("url"));
+        TuiApp::new(url, RefreshInterval::clamping(Duration::from_secs(30)))
+    }
+
+    fn fixed_now() -> SystemTime {
+        UNIX_EPOCH + Duration::from_secs(1_700_000_000)
+    }
+
+    #[test]
+    fn aqi_message_covers_all_acquisition_and_stale_failure_states() {
+        assert_eq!(
+            aqi_message(&test_app(false)),
+            "Set a device URL with config set-url or pass a URL override."
+        );
+
+        let mut app = test_app(true);
+        assert_eq!(
+            aqi_message(&app),
+            "Waiting for the first successful reading."
+        );
+
+        app.is_fetching = true;
+        assert_eq!(aqi_message(&app), "Fetching the first air quality reading.");
+
+        app.current_error = Some("timeout".to_string());
+        assert_eq!(
+            aqi_message(&app),
+            "Retrying after a fetch failure; waiting for first successful reading."
+        );
+
+        app.is_fetching = false;
+        assert_eq!(
+            aqi_message(&app),
+            "Fetch failed; no successful reading yet."
+        );
+
+        app.current_snapshot = Some(SensorSnapshot::default());
+        assert_eq!(
+            aqi_message(&app),
+            "Fetch failed; showing the last successful reading."
+        );
+
+        app.is_fetching = true;
+        assert_eq!(
+            aqi_message(&app),
+            "Retrying after a fetch failure; showing the latest successful reading."
+        );
+
+        app.current_error = None;
+        assert_eq!(
+            aqi_message(&app),
+            "Refreshing; showing the latest successful reading."
+        );
+
+        app.is_fetching = false;
+        assert_eq!(aqi_message(&app), "Latest air quality reading.");
+    }
+
+    #[test]
+    fn fetch_status_surfaces_last_success_age_on_failure_and_retry() {
+        let now = fixed_now();
+        let last_ok = now - Duration::from_secs(90);
+
+        let unconfigured = test_app(false);
+        assert_eq!(fetch_status(&unconfigured, now).content, "missing config");
+
+        let mut app = test_app(true);
+        assert_eq!(fetch_status(&app, now).content, "waiting for first fetch");
+
+        app.is_fetching = true;
+        assert_eq!(fetch_status(&app, now).content, "fetching");
+
+        app.current_error = Some("timeout".to_string());
+        assert_eq!(fetch_status(&app, now).content, "retrying");
+
+        app.is_fetching = false;
+        assert_eq!(fetch_status(&app, now).content, "fetch failed");
+
+        app.current_snapshot = Some(SensorSnapshot::default());
+        app.last_success_at = Some(last_ok);
+        app.last_fetch_duration = Some(Duration::from_millis(125));
+        assert_eq!(
+            fetch_status(&app, now).content,
+            "fetch failed (last 1m 30s ago)"
+        );
+
+        app.is_fetching = true;
+        assert_eq!(
+            fetch_status(&app, now).content,
+            "retrying (last 1m 30s ago)"
+        );
+
+        app.current_error = None;
+        assert_eq!(fetch_status(&app, now).content, "refreshing");
+
+        app.is_fetching = false;
+        assert_eq!(
+            fetch_status(&app, now).content,
+            "updated 1m 30s ago in 125ms"
+        );
+    }
+
+    #[test]
+    fn format_duration_and_future_system_time_delta_cover_boundaries() {
+        assert_eq!(format_duration(Duration::from_millis(0)), "0ms");
+        assert_eq!(format_duration(Duration::from_millis(450)), "450ms");
+        assert_eq!(format_duration(Duration::from_secs(1)), "1s");
+        assert_eq!(format_duration(Duration::from_secs(59)), "59s");
+        assert_eq!(format_duration(Duration::from_secs(60)), "1m");
+        assert_eq!(format_duration(Duration::from_secs(125)), "2m 5s");
+        assert_eq!(format_duration(Duration::from_secs(3600)), "1h");
+        assert_eq!(format_duration(Duration::from_secs(3665)), "1h 1m");
+
+        let now = fixed_now();
+        assert_eq!(
+            format_system_time_delta(now - Duration::from_secs(42), now),
+            "42s ago"
+        );
+        assert_eq!(format_system_time_delta(now, now), "0ms ago");
+        assert_eq!(
+            format_system_time_delta(now + Duration::from_secs(10), now),
+            "just now"
+        );
     }
 }

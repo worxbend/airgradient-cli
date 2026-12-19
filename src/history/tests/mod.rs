@@ -1,16 +1,18 @@
-//! Tests for append-only reading history loading, trimming, line caps, and
-//! I/O error handling.
+//! Tests for append-only reading history loading, trimming, line caps, path
+//! resolution, and value sanitization.
+
+mod io_safety;
 
 use super::*;
 
-fn snapshot(aqi: f64) -> SensorSnapshot {
+pub(super) fn snapshot(aqi: f64) -> SensorSnapshot {
     SensorSnapshot {
         aqi: Some(aqi),
         ..SensorSnapshot::default()
     }
 }
 
-fn reading(at_secs: u64, aqi: f64) -> Reading {
+pub(super) fn reading(at_secs: u64, aqi: f64) -> Reading {
     Reading::new(UNIX_EPOCH + Duration::from_secs(at_secs), snapshot(aqi))
 }
 
@@ -135,66 +137,6 @@ fn bare_relative_path_does_not_fail_parent_directory_creation() {
     );
 }
 
-#[cfg(unix)]
-#[test]
-fn append_creates_0600_file_and_preserves_mode_across_trim() {
-    use std::os::unix::fs::PermissionsExt;
-
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("history.jsonl");
-
-    append(&path, &reading(10, 40.0)).unwrap();
-    assert_eq!(
-        fs::symlink_metadata(&path).unwrap().permissions().mode() & 0o777,
-        0o600
-    );
-
-    trim(&path).unwrap();
-    assert_eq!(
-        fs::symlink_metadata(&path).unwrap().permissions().mode() & 0o777,
-        0o600
-    );
-}
-
-#[cfg(unix)]
-#[test]
-fn append_refuses_live_and_dangling_symlinks_without_modifying_targets() {
-    use std::os::unix::fs::symlink;
-
-    let dir = tempfile::tempdir().unwrap();
-    let target = dir.path().join("target.txt");
-    fs::write(&target, b"untouched").unwrap();
-
-    let live_link = dir.path().join("live-history.jsonl");
-    symlink(&target, &live_link).unwrap();
-    let live_err = append(&live_link, &reading(10, 40.0))
-        .expect_err("appending through a live symlink must be refused");
-    assert!(
-        matches!(
-            live_err,
-            HistoryError::Write { ref source, .. }
-                if source.kind() == io::ErrorKind::InvalidInput
-        ),
-        "{live_err:?}"
-    );
-    assert_eq!(fs::read_to_string(&target).unwrap(), "untouched");
-
-    let missing_target = dir.path().join("never-created.txt");
-    let dangling_link = dir.path().join("dangling-history.jsonl");
-    symlink(&missing_target, &dangling_link).unwrap();
-    let dangling_err = append(&dangling_link, &reading(10, 40.0))
-        .expect_err("appending through a dangling symlink must be refused");
-    assert!(
-        matches!(
-            dangling_err,
-            HistoryError::Write { ref source, .. }
-                if source.kind() == io::ErrorKind::InvalidInput
-        ),
-        "{dangling_err:?}"
-    );
-    assert!(!missing_target.exists());
-}
-
 #[test]
 fn appending_creates_the_directory() {
     let dir = tempfile::tempdir().unwrap();
@@ -234,39 +176,6 @@ fn load_recent_with_zero_limit_returns_empty() {
     append(&path, &reading(10, 40.0)).unwrap();
 
     assert_eq!(load_recent(&path, 0).unwrap(), Vec::new());
-}
-
-#[test]
-fn load_reports_errors_for_directory_and_unreadable_parent() {
-    let dir = tempfile::tempdir().unwrap();
-    assert!(matches!(load(dir.path()), Err(HistoryError::Read { .. })));
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-
-        if unsafe { libc::geteuid() } == 0 {
-            return;
-        }
-
-        let locked = dir.path().join("locked");
-        fs::create_dir(&locked).unwrap();
-        let path = locked.join("history.jsonl");
-        append(&path, &reading(10, 40.0)).unwrap();
-
-        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
-        let result = load(&path);
-        fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
-
-        assert!(
-            matches!(
-                result,
-                Err(HistoryError::Read { ref source, .. })
-                    if source.kind() == io::ErrorKind::PermissionDenied
-            ),
-            "{result:?}"
-        );
-    }
 }
 
 #[test]
@@ -365,6 +274,18 @@ fn history_path_prefers_explicit_then_xdg_data_home_then_home() {
         explicit
     );
 
+    // Explicit relative paths remain supported.
+    let explicit_relative = PathBuf::from("./local/history.jsonl");
+    assert_eq!(
+        resolve_history_path_from(
+            Some(&explicit_relative),
+            Some(OsStr::new("/tmp/xdg")),
+            Some(OsStr::new("/tmp/home")),
+        )
+        .unwrap(),
+        explicit_relative
+    );
+
     assert_eq!(
         resolve_history_path_from(
             None,
@@ -375,12 +296,27 @@ fn history_path_prefers_explicit_then_xdg_data_home_then_home() {
         PathBuf::from("/tmp/xdg/airgradient-cli/history.jsonl")
     );
 
-    // Empty XDG_DATA_HOME is treated as unset and falls back to HOME.
-    assert_eq!(
-        resolve_history_path_from(None, Some(OsStr::new("")), Some(OsStr::new("/tmp/home")))
+    // Empty and relative XDG_DATA_HOME values are ignored per the XDG spec.
+    for ignored in ["", ".", "data", "./xdg", "../xdg"] {
+        assert_eq!(
+            resolve_history_path_from(
+                None,
+                Some(OsStr::new(ignored)),
+                Some(OsStr::new("/tmp/home")),
+            )
             .unwrap(),
-        PathBuf::from("/tmp/home/.local/share/airgradient-cli/history.jsonl")
-    );
+            PathBuf::from("/tmp/home/.local/share/airgradient-cli/history.jsonl"),
+            "XDG_DATA_HOME={ignored:?} should fall back to HOME"
+        );
+        assert!(
+            matches!(
+                resolve_history_path_from(None, Some(OsStr::new(ignored)), None),
+                Err(HistoryError::DirectoryUnavailable)
+            ),
+            "XDG_DATA_HOME={ignored:?} without HOME should fail"
+        );
+    }
+
     assert_eq!(
         resolve_history_path_from(None, None, Some(OsStr::new("/tmp/home"))).unwrap(),
         PathBuf::from("/tmp/home/.local/share/airgradient-cli/history.jsonl")

@@ -4,6 +4,8 @@
 //! CLI's needs — setting the device URL, refresh interval, and theme, opening
 //! the full config editor or theme picker, saving, and quitting.
 
+use crate::refresh_interval::RefreshInterval;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PaletteCommand {
     SetUrl(String),
@@ -102,11 +104,9 @@ pub fn parse(input: &str) -> Result<PaletteCommand, String> {
             if rest.is_empty() {
                 return Err("usage: refresh <SECONDS>".to_string());
             }
-            rest.parse::<u64>()
-                .map(PaletteCommand::SetRefresh)
-                .map_err(|_| {
-                    format!("invalid refresh interval: {rest:?} is not a whole number of seconds")
-                })
+            rest.parse::<RefreshInterval>()
+                .map(|interval| PaletteCommand::SetRefresh(interval.as_secs()))
+                .map_err(|error| error.to_string())
         }
         "theme" => {
             if rest.is_empty() {
@@ -164,9 +164,20 @@ mod tests {
     }
 
     #[test]
-    fn refresh_rejects_non_numeric_argument() {
-        assert!(parse("refresh soon").is_err());
+    fn refresh_rejects_non_numeric_and_out_of_range_arguments_with_bounds() {
         assert!(parse("refresh").is_err());
+
+        let non_numeric = parse("refresh soon").expect_err("non-numeric refresh must fail");
+        assert!(non_numeric.contains("soon"), "{non_numeric}");
+        assert!(non_numeric.contains("between 5 and 3600"), "{non_numeric}");
+
+        let too_low = parse("refresh 4").expect_err("below-min refresh must fail");
+        assert!(too_low.contains("between 5 and 3600"), "{too_low}");
+        assert!(too_low.contains("got 4"), "{too_low}");
+
+        let too_high = parse("refresh 3601").expect_err("above-max refresh must fail");
+        assert!(too_high.contains("between 5 and 3600"), "{too_high}");
+        assert!(too_high.contains("got 3601"), "{too_high}");
     }
 
     #[test]

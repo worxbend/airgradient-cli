@@ -214,6 +214,60 @@ fn tui_with_json_is_rejected_rather_than_ignored() {
         .failure()
         .stdout("")
         .stderr(predicate::str::contains("`--tui` does not support it"));
+
+    cli()
+        .args(["--tui", "--json", "--waybar"])
+        .assert()
+        .failure()
+        .stdout("")
+        .stderr(predicate::str::contains(
+            "`--waybar` cannot be combined with `--json`",
+        ));
+}
+
+#[test]
+fn unsupported_url_and_config_flags_are_rejected_for_config_and_themes() {
+    let dir = tempdir().expect("tempdir should be created");
+    let config_path = dir.path().join("config.json");
+
+    cli()
+        .args(["--url", "192.168.1.201", "config", "show"])
+        .assert()
+        .failure()
+        .stdout("")
+        .stderr(predicate::str::contains("`--url`"));
+
+    cli()
+        .args(["--url", "192.168.1.201", "themes"])
+        .assert()
+        .failure()
+        .stdout("")
+        .stderr(predicate::str::contains("`--url`"));
+
+    cli()
+        .args(["--config", path_str(&config_path), "themes"])
+        .assert()
+        .failure()
+        .stdout("")
+        .stderr(predicate::str::contains("`--config`"));
+
+    // `--no-color` remains accepted on non-fetch subcommands.
+    cli()
+        .args([
+            "--no-color",
+            "--config",
+            path_str(&config_path),
+            "config",
+            "path",
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(path_str(&config_path)));
+    cli()
+        .args(["--no-color", "themes"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("default"));
 }
 
 #[test]

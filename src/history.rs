@@ -145,9 +145,9 @@ pub fn resolve_history_path(explicit: Option<&Path>) -> Result<PathBuf, HistoryE
     resolve_history_path_from(explicit, xdg_data_home.as_deref(), home.as_deref())
 }
 
-/// Path resolution with the environment passed in, so precedence, empty-var
-/// handling, and fallback rules are testable without mutating process-wide env
-/// vars.
+/// Path resolution with the environment passed in, so precedence, empty/relative
+/// XDG handling, and fallback rules are testable without mutating process-wide
+/// env vars.
 fn resolve_history_path_from(
     explicit: Option<&Path>,
     xdg_data_home: Option<&OsStr>,
@@ -157,11 +157,14 @@ fn resolve_history_path_from(
         return Ok(path.to_path_buf());
     }
 
-    // Empty env vars are treated as unset, matching `config::resolve_config_path`.
-    if let Some(data_home) = xdg_data_home.filter(|value| !value.is_empty()) {
-        return Ok(Path::new(data_home)
-            .join(HISTORY_DIR_NAME)
-            .join(HISTORY_FILE_NAME));
+    // Per the XDG Base Directory Specification, empty or relative
+    // XDG_DATA_HOME values are invalid and must be ignored.
+    if let Some(data_home) = xdg_data_home
+        .filter(|value| !value.is_empty())
+        .map(Path::new)
+        .filter(|path| path.is_absolute())
+    {
+        return Ok(data_home.join(HISTORY_DIR_NAME).join(HISTORY_FILE_NAME));
     }
 
     if let Some(home) = home.filter(|value| !value.is_empty()) {
@@ -221,20 +224,69 @@ fn append_line(path: &Path, line: &[u8]) -> io::Result<u64> {
 }
 
 fn open_history_for_append(path: &Path) -> io::Result<fs::File> {
+    #[cfg(not(unix))]
     reject_symlink(path)?;
 
     let mut options = fs::OpenOptions::new();
     options.create(true).append(true);
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(HISTORY_FILE_MODE);
-    }
-    options.open(path)
+    configure_unix_open(&mut options, Some(HISTORY_FILE_MODE));
+
+    let file = options
+        .open(path)
+        .map_err(|error| map_open_error(error, path))?;
+    verify_regular_file(&file, path)?;
+    Ok(file)
 }
 
-/// Refuses symlinks at the destination so appending cannot follow a link onto
-/// an unrelated file.
+#[cfg(unix)]
+fn configure_unix_open(options: &mut fs::OpenOptions, mode: Option<u32>) {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    if let Some(mode) = mode {
+        options.mode(mode);
+    }
+    // `O_NOFOLLOW` closes the lstat-to-open symlink race atomically;
+    // `O_NONBLOCK` keeps a FIFO at the history path from blocking `open`
+    // before `fstat` rejects non-regular files.
+    options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+}
+
+#[cfg(unix)]
+fn map_open_error(error: io::Error, path: &Path) -> io::Error {
+    match error.raw_os_error() {
+        Some(libc::ELOOP) => io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("history path {} must not be a symlink", path.display()),
+        ),
+        Some(libc::ENXIO) => io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("history path {} must be a regular file", path.display()),
+        ),
+        _ => error,
+    }
+}
+
+#[cfg(not(unix))]
+fn map_open_error(error: io::Error, _path: &Path) -> io::Error {
+    error
+}
+
+/// Verifies on the opened descriptor (`fstat`) that the path is a regular file,
+/// rejecting FIFOs, device nodes (such as `/dev/zero`), sockets, and
+/// directories before any read or write occurs.
+fn verify_regular_file(file: &fs::File, path: &Path) -> io::Result<()> {
+    if !file.metadata()?.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("history path {} must be a regular file", path.display()),
+        ));
+    }
+    Ok(())
+}
+
+/// Refuses symlinks at the destination on non-Unix targets lacking `O_NOFOLLOW`.
+#[cfg(not(unix))]
 fn reject_symlink(path: &Path) -> io::Result<()> {
     match fs::symlink_metadata(path) {
         Ok(metadata) if metadata.file_type().is_symlink() => Err(io::Error::new(
@@ -281,14 +333,27 @@ pub fn load_recent(path: &Path, limit: usize) -> Result<Vec<Reading>, HistoryErr
 }
 
 fn open_history_file(path: &Path) -> Result<Option<fs::File>, HistoryError> {
-    match fs::File::open(path) {
-        Ok(file) => Ok(Some(file)),
-        Err(source) if source.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(source) => Err(HistoryError::Read {
-            path: path.to_path_buf(),
-            source,
-        }),
-    }
+    let map_read_error = |source| HistoryError::Read {
+        path: path.to_path_buf(),
+        source,
+    };
+
+    #[cfg(not(unix))]
+    reject_symlink(path).map_err(map_read_error)?;
+
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    configure_unix_open(&mut options, None);
+
+    let file = match options.open(path) {
+        Ok(file) => file,
+        Err(source) if source.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(source) => return Err(map_read_error(map_open_error(source, path))),
+    };
+
+    verify_regular_file(&file, path).map_err(map_read_error)?;
+    Ok(Some(file))
 }
 
 fn visit_readings(path: &Path, mut on_reading: impl FnMut(Reading)) -> Result<(), HistoryError> {

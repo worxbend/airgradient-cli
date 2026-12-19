@@ -381,8 +381,9 @@ impl TuiApp {
     }
 }
 
-/// Formats an error together with its full `source()` chain for TUI surfaces,
-/// which do not have a CLI `-v` flag to reveal underlying causes.
+/// Formats an error together with its full `source()` chain for surfaces (TUI
+/// panels and Waybar tooltips) that do not have a CLI `-v` flag to reveal
+/// underlying causes.
 pub(crate) fn format_error_chain(error: &dyn std::error::Error) -> String {
     use std::fmt::Write;
 

@@ -86,7 +86,7 @@ pub(super) const PM03_COUNT_BOUNDS: (f64, f64) = (0.0, 1_000_000.0);
 pub(super) const TEMPERATURE_BOUNDS: (f64, f64) = (-40.0, 85.0);
 pub(super) const HUMIDITY_BOUNDS: (f64, f64) = (0.0, 100.0);
 
-#[derive(Debug, Clone, PartialEq, Serialize, Default)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct SensorSnapshot {
     pub aqi: Option<f64>,
     pub co2: Option<f64>,
@@ -100,9 +100,10 @@ pub struct SensorSnapshot {
     pub humidity: Option<f64>,
 }
 
-/// Wire shape for [`SensorSnapshot`] deserialization so every persisted or
-/// externally supplied snapshot passes through [`SensorSnapshot::sanitized`].
-#[derive(Deserialize)]
+/// Wire shape for [`SensorSnapshot`] serialization and deserialization so
+/// every emitted, persisted, or externally supplied snapshot passes through
+/// [`SensorSnapshot::sanitized`].
+#[derive(Serialize, Deserialize)]
 struct RawSensorSnapshot {
     aqi: Option<f64>,
     co2: Option<f64>,
@@ -114,6 +115,32 @@ struct RawSensorSnapshot {
     nox: Option<f64>,
     temperature_c: Option<f64>,
     humidity: Option<f64>,
+}
+
+impl From<SensorSnapshot> for RawSensorSnapshot {
+    fn from(snapshot: SensorSnapshot) -> Self {
+        Self {
+            aqi: snapshot.aqi,
+            co2: snapshot.co2,
+            pm25: snapshot.pm25,
+            pm1: snapshot.pm1,
+            pm10: snapshot.pm10,
+            pm03_count: snapshot.pm03_count,
+            tvoc: snapshot.tvoc,
+            nox: snapshot.nox,
+            temperature_c: snapshot.temperature_c,
+            humidity: snapshot.humidity,
+        }
+    }
+}
+
+impl Serialize for SensorSnapshot {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        RawSensorSnapshot::from(self.sanitized()).serialize(serializer)
+    }
 }
 
 impl<'de> Deserialize<'de> for SensorSnapshot {
@@ -212,11 +239,12 @@ fn canonicalize_zero(value: f64) -> f64 {
 }
 
 /// Reads a measurement the firmware reports twice — raw and corrected —
-/// preferring the corrected one.
+/// preferring the corrected one at each object level before descending.
 ///
-/// The fallback is not just for old firmware: a corrected value outside the
-/// plausible range is rejected by [`find_bounded_number`] and the raw reading
-/// is shown instead, which is better than showing nothing.
+/// Checking both groups at the current level keeps a valid top-level raw
+/// reading ahead of a stale or nested compensated value, while still letting a
+/// same-level corrected reading win — and falling back to the same-level raw
+/// reading when the corrected value is out of range.
 ///
 /// A caller that wants the raw reading regardless asks
 /// [`find_bounded_number`] for it directly; that is a different question, not
@@ -227,8 +255,7 @@ fn preferred_value(
     raw_keys: &[&str],
     bounds: (f64, f64),
 ) -> Option<f64> {
-    find_bounded_number(payload, compensated_keys, bounds)
-        .or_else(|| find_bounded_number(payload, raw_keys, bounds))
+    find_bounded_number_in_groups(payload, &[compensated_keys, raw_keys], bounds)
 }
 
 /// Whether to report the corrected particulate readings, mirroring what the
@@ -249,18 +276,27 @@ fn display_shows_compensated_particulates(payload: &Value) -> bool {
 /// strings some firmware revisions emit for the same field.
 fn find_bool(value: &Value, wanted: &str) -> Option<bool> {
     match value {
-        Value::Object(map) => map
-            .iter()
-            .filter(|(key, _)| keys_match(wanted, key))
-            .find_map(|(_, found)| value_as_bool(found))
-            .or_else(|| {
-                map.values()
-                    .filter(|child| matches!(child, Value::Object(_) | Value::Array(_)))
-                    .find_map(|child| find_bool(child, wanted))
-            }),
+        Value::Object(map) => find_bool_in_map(map, wanted).or_else(|| {
+            map.values()
+                .filter(|child| matches!(child, Value::Object(_) | Value::Array(_)))
+                .find_map(|child| find_bool(child, wanted))
+        }),
         Value::Array(items) => items.iter().find_map(|child| find_bool(child, wanted)),
         _ => None,
     }
+}
+
+/// Prefers the exact canonical key before fuzzy siblings so ASCII-earlier
+/// variants (such as uppercase keys in `serde_json::Map`'s `BTreeMap`) cannot
+/// shadow the canonical field.
+fn find_bool_in_map(map: &serde_json::Map<String, Value>, wanted: &str) -> Option<bool> {
+    if let Some(found) = map.get(wanted).and_then(value_as_bool) {
+        return Some(found);
+    }
+
+    map.iter()
+        .filter(|(key, _)| key.as_str() != wanted && keys_match(wanted, key))
+        .find_map(|(_, found)| value_as_bool(found))
 }
 
 fn value_as_bool(value: &Value) -> Option<bool> {
@@ -311,32 +347,53 @@ pub fn us_aqi_from_pm25(pm25: f64) -> f64 {
 /// Finds the first number in `value` reachable under any of `keys` and within
 /// `bounds.0..=bounds.1`, searching nested objects and arrays.
 fn find_bounded_number(value: &Value, keys: &[&str], bounds: (f64, f64)) -> Option<f64> {
-    let (min, max) = bounds;
+    find_bounded_number_in_groups(value, &[keys], bounds)
+}
 
+/// Searches `key_groups` in priority order at each object level before
+/// descending into nested objects or arrays.
+fn find_bounded_number_in_groups(
+    value: &Value,
+    key_groups: &[&[&str]],
+    bounds: (f64, f64),
+) -> Option<f64> {
     match value {
-        Value::Object(map) => {
-            for &wanted in keys {
-                if let Some(found) = map
-                    .iter()
-                    .filter(|(key, _)| keys_match(wanted, key))
-                    .filter_map(|(_, value)| value_as_number(value))
-                    .find(|value| (min..=max).contains(value))
-                {
-                    return Some(found);
-                }
-            }
-
-            map.values().find_map(|child| {
-                matches!(child, Value::Object(_) | Value::Array(_))
-                    .then(|| find_bounded_number(child, keys, bounds))
-                    .flatten()
-            })
-        }
+        Value::Object(map) => key_groups
+            .iter()
+            .flat_map(|group| group.iter().copied())
+            .find_map(|wanted| find_bounded_number_in_map(map, wanted, bounds))
+            .or_else(|| {
+                map.values().find_map(|child| {
+                    matches!(child, Value::Object(_) | Value::Array(_))
+                        .then(|| find_bounded_number_in_groups(child, key_groups, bounds))
+                        .flatten()
+                })
+            }),
         Value::Array(items) => items
             .iter()
-            .find_map(|child| find_bounded_number(child, keys, bounds)),
+            .find_map(|child| find_bounded_number_in_groups(child, key_groups, bounds)),
         _ => None,
     }
+}
+
+/// Prefers the exact canonical key before fuzzy siblings so ASCII-earlier
+/// variants (uppercase or punctuation spellings) cannot shadow it.
+fn find_bounded_number_in_map(
+    map: &serde_json::Map<String, Value>,
+    wanted: &str,
+    bounds: (f64, f64),
+) -> Option<f64> {
+    let (min, max) = bounds;
+    let parse_in_bounds =
+        |value: &Value| value_as_number(value).filter(|number| (min..=max).contains(number));
+
+    if let Some(found) = map.get(wanted).and_then(parse_in_bounds) {
+        return Some(found);
+    }
+
+    map.iter()
+        .filter(|(key, _)| key.as_str() != wanted && keys_match(wanted, key))
+        .find_map(|(_, value)| parse_in_bounds(value))
 }
 
 fn value_as_number(value: &Value) -> Option<f64> {

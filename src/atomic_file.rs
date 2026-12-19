@@ -6,7 +6,10 @@
 //! this one — so neither can afford to be caught half-written.
 
 use std::{
+    collections::hash_map::RandomState,
+    ffi::OsStr,
     fs,
+    hash::BuildHasher,
     io::{self, Write},
     path::{Path, PathBuf},
     process,
@@ -45,15 +48,25 @@ const NEW_FILE_MODE: u32 = 0o600;
 /// writing at once. Guarding a read-modify-write against a concurrent writer is
 /// a separate problem — see `config::store::update_config`.
 pub(crate) fn write_atomically(path: &Path, contents: &[u8]) -> io::Result<()> {
-    write_atomically_with_counter(path, contents, &TEMP_COUNTER)
+    write_atomically_with(path, contents, &TEMP_COUNTER, |seq| {
+        RandomState::new().hash_one(seq)
+    })
 }
 
-fn write_atomically_with_counter(
+fn write_atomically_with(
     path: &Path,
     contents: &[u8],
     counter: &AtomicU64,
+    next_nonce: impl FnMut(u64) -> u64,
 ) -> io::Result<()> {
-    let (guard, file) = create_temp_file(path, counter)?;
+    let Some(file_name) = path.file_name() else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("atomic write target `{}` has no file name", path.display()),
+        ));
+    };
+
+    let (guard, file) = create_temp_file(path, file_name, counter, next_nonce)?;
 
     write_and_sync(path, file, contents)?;
 
@@ -64,16 +77,25 @@ fn write_atomically_with_counter(
 
 /// Writes `contents`, applies target permissions, and flushes to disk before
 /// dropping `file` so the handle is closed prior to `rename` or error cleanup.
+///
+/// Permissions are widened only after the payload is fully written so a
+/// partially written temp file stays `0o600` on Unix.
 fn write_and_sync(target: &Path, mut file: fs::File, contents: &[u8]) -> io::Result<()> {
-    apply_target_permissions(target, &file)?;
     file.write_all(contents)?;
+    apply_target_permissions(target, &file)?;
     file.sync_all()
 }
 
-fn create_temp_file(path: &Path, counter: &AtomicU64) -> io::Result<(TempFileGuard, fs::File)> {
+fn create_temp_file(
+    path: &Path,
+    file_name: &OsStr,
+    counter: &AtomicU64,
+    mut next_nonce: impl FnMut(u64) -> u64,
+) -> io::Result<(TempFileGuard, fs::File)> {
     for _ in 0..MAX_CREATE_ATTEMPTS {
         let seq = counter.fetch_add(1, Ordering::Relaxed);
-        let temp_path = temp_path_for(path, seq);
+        let nonce = next_nonce(seq);
+        let temp_path = temp_path_for(path, file_name, seq, nonce);
 
         match open_exclusive_temp_file(&temp_path) {
             Ok(file) => return Ok((TempFileGuard::new(temp_path), file)),
@@ -164,11 +186,12 @@ impl Drop for TempFileGuard {
 }
 
 /// A sibling path for the temporary file, in the same directory so the later
-/// `rename` stays on one filesystem. Both the process id and sequence number
-/// are included so neither sibling processes nor threads collide.
-fn temp_path_for(path: &Path, seq: u64) -> PathBuf {
-    let mut name = path.file_name().unwrap_or_default().to_os_string();
-    name.push(format!(".{}.{seq}.tmp", process::id()));
+/// `rename` stays on one filesystem. Combines the process id, monotonic
+/// sequence number, and per-attempt entropy nonce so neither sibling processes,
+/// threads, nor predictable pre-created names collide.
+fn temp_path_for(path: &Path, file_name: &OsStr, seq: u64, nonce: u64) -> PathBuf {
+    let mut name = file_name.to_os_string();
+    name.push(format!(".{}.{seq}.{nonce:016x}.tmp", process::id()));
     path.with_file_name(name)
 }
 
@@ -177,6 +200,18 @@ mod tests {
     use std::thread;
 
     use super::*;
+
+    fn deterministic_temp_path(path: &Path, seq: u64) -> PathBuf {
+        temp_path_for(path, path.file_name().unwrap(), seq, 0)
+    }
+
+    fn write_atomically_deterministic(
+        path: &Path,
+        contents: &[u8],
+        counter: &AtomicU64,
+    ) -> io::Result<()> {
+        write_atomically_with(path, contents, counter, |_| 0)
+    }
 
     #[test]
     fn replaces_existing_contents_and_leaves_no_temporary_file() {
@@ -257,13 +292,13 @@ mod tests {
 
         // Occupy slots 0 (live symlink) and 1 (dangling symlink) to prove
         // `O_EXCL` refuses both and never unlinks paths it did not create.
-        let live_link = temp_path_for(&path, 0);
-        let dangling_link = temp_path_for(&path, 1);
+        let live_link = deterministic_temp_path(&path, 0);
+        let dangling_link = deterministic_temp_path(&path, 1);
         symlink(&sentinel, &live_link).unwrap();
         symlink(dir.path().join("missing-target"), &dangling_link).unwrap();
 
         let counter = AtomicU64::new(0);
-        write_atomically_with_counter(&path, b"fresh-config", &counter).unwrap();
+        write_atomically_deterministic(&path, b"fresh-config", &counter).unwrap();
 
         assert_eq!(fs::read_to_string(&path).unwrap(), "fresh-config");
         assert_eq!(fs::read_to_string(&sentinel).unwrap(), "untouched");
@@ -279,7 +314,7 @@ mod tests {
                 .file_type()
                 .is_symlink()
         );
-        assert!(!temp_path_for(&path, 2).exists());
+        assert!(!deterministic_temp_path(&path, 2).exists());
     }
 
     #[cfg(unix)]
@@ -349,11 +384,11 @@ mod tests {
         fs::write(&path, b"original").unwrap();
 
         for seq in 0..MAX_CREATE_ATTEMPTS as u64 {
-            fs::write(temp_path_for(&path, seq), b"occupied").unwrap();
+            fs::write(deterministic_temp_path(&path, seq), b"occupied").unwrap();
         }
 
         let counter = AtomicU64::new(0);
-        let error = write_atomically_with_counter(&path, b"new", &counter)
+        let error = write_atomically_deterministic(&path, b"new", &counter)
             .expect_err("all candidate temp paths are occupied");
 
         assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
@@ -373,10 +408,52 @@ mod tests {
         let path = dir.path().join("missing-dir").join("config.json");
         let counter = AtomicU64::new(0);
 
-        let error = write_atomically_with_counter(&path, b"new", &counter)
+        let error = write_atomically_deterministic(&path, b"new", &counter)
             .expect_err("missing parent directory should fail fast");
 
         assert_eq!(error.kind(), io::ErrorKind::NotFound);
         assert_eq!(counter.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn pathless_targets_are_rejected_without_creating_temp_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let nested = dir.path().join("nested");
+        fs::create_dir(&nested).unwrap();
+
+        let parent_traversal = nested.join("..");
+        for target in [
+            Path::new(""),
+            Path::new("/"),
+            Path::new("."),
+            Path::new(".."),
+            parent_traversal.as_path(),
+        ] {
+            let counter = AtomicU64::new(0);
+            let error = write_atomically_deterministic(target, b"payload", &counter)
+                .expect_err("pathless target must be rejected");
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{target:?}");
+            assert_eq!(counter.load(Ordering::Relaxed), 0, "{target:?}");
+        }
+
+        let dir_entries: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(dir_entries, vec!["nested"]);
+        assert!(fs::read_dir(&nested).unwrap().next().is_none());
+    }
+
+    #[test]
+    fn production_writes_mix_entropy_past_predictable_slots() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        for seq in 0..MAX_CREATE_ATTEMPTS as u64 {
+            fs::write(deterministic_temp_path(&path, seq), b"occupied").unwrap();
+        }
+
+        write_atomically(&path, b"fresh").unwrap();
+
+        assert_eq!(fs::read_to_string(&path).unwrap(), "fresh");
     }
 }

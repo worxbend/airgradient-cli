@@ -65,15 +65,107 @@ fn blend_passes_through_non_rgb_colors() {
 }
 
 #[test]
-fn status_color_covers_every_status_distinctly_for_default_theme() {
-    let theme = Theme::default_theme();
-    let colors = Status::ALL.map(|status| theme.status_color(status));
-    for (i, a) in colors.iter().enumerate() {
-        for (j, b) in colors.iter().enumerate() {
-            if i != j {
-                assert_ne!(a, b, "status colors {i} and {j} should differ");
+fn status_color_covers_every_status_distinctly_for_every_theme() {
+    for theme in ALL {
+        let colors = Status::ALL.map(|status| theme.status_color(status));
+        for (i, a) in colors.iter().enumerate() {
+            for (j, b) in colors.iter().enumerate() {
+                if i != j {
+                    assert_ne!(
+                        a,
+                        b,
+                        "theme {} collapsed status colors {:?} and {:?} to {a:?}",
+                        theme.id,
+                        Status::ALL[i],
+                        Status::ALL[j]
+                    );
+                }
             }
         }
+    }
+}
+
+#[test]
+fn status_style_matches_status_color_for_every_theme_and_status() {
+    for theme in ALL {
+        for status in Status::ALL {
+            assert_eq!(
+                theme.status_style(status).fg,
+                Some(theme.status_color(status)),
+                "theme {} status {status:?} style fg drifted from status_color",
+                theme.id
+            );
+        }
+    }
+}
+
+#[test]
+fn mono_theme_never_emits_rgb_colors() {
+    let assert_not_rgb = |label: &str, color: Color| {
+        assert!(
+            !matches!(color, Color::Rgb(..)),
+            "mono {label} emitted RGB color {color:?}"
+        );
+    };
+
+    for (label, color) in [
+        ("bg", MONO.bg),
+        ("accent", MONO.accent),
+        ("accent_alt", MONO.accent_alt),
+        ("fg", MONO.fg),
+        ("muted", MONO.muted),
+        ("border", MONO.border),
+        ("border_focus", MONO.border_focus),
+        ("success", MONO.success),
+        ("warning", MONO.warning),
+        ("danger", MONO.danger),
+        ("info", MONO.info),
+        ("highlight_bg", MONO.highlight_bg),
+        ("highlight_fg", MONO.highlight_fg),
+        ("surface", MONO.surface()),
+        ("surface_hi", MONO.surface_hi()),
+        ("track", MONO.track()),
+    ] {
+        assert_not_rgb(label, color);
+    }
+
+    for status in Status::ALL {
+        assert_not_rgb("status_color", MONO.status_color(status));
+        if let Some(bg) = MONO.card_surface(status).bg {
+            assert_not_rgb("card_surface.bg", bg);
+        }
+    }
+    assert_eq!(MONO.status_color(Status::Elevated), Color::LightRed);
+    assert_eq!(MONO.status_color(Status::VeryUnhealthy), Color::Magenta);
+}
+
+#[test]
+fn trend_style_for_distinguishes_hazard_and_comfort_scales() {
+    for theme in ALL {
+        for trend in [Trend::Unknown, Trend::Stable, Trend::Up, Trend::Down] {
+            assert_eq!(theme.trend_style_for(trend, true), theme.trend_style(trend));
+        }
+        assert_eq!(
+            theme.trend_style_for(Trend::Up, true).fg,
+            Some(theme.danger)
+        );
+        assert_eq!(
+            theme.trend_style_for(Trend::Down, true).fg,
+            Some(theme.success)
+        );
+        assert_eq!(theme.trend_style_for(Trend::Up, false).fg, Some(theme.info));
+        assert_eq!(
+            theme.trend_style_for(Trend::Down, false).fg,
+            Some(theme.info)
+        );
+        assert_eq!(
+            theme.trend_style_for(Trend::Stable, false).fg,
+            Some(theme.muted)
+        );
+        assert_eq!(
+            theme.trend_style_for(Trend::Unknown, false).fg,
+            Some(theme.muted)
+        );
     }
 }
 

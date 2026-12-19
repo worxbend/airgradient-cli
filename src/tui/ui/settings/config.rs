@@ -153,27 +153,27 @@ fn render_config_fields(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, hits: &
             app.theme.value_style()
         };
         let label = config_field_label(field);
-        let value = config_field_display_value(app, field, editing);
         let cursor = Span::styled(if selected { "> " } else { "  " }, style);
-        let lines = if stacked {
-            vec![
-                Line::from(vec![cursor, Span::styled(label, label_style)]),
-                Line::from(Span::styled(value.clone(), value_style)),
-            ]
-        } else {
-            vec![Line::from(vec![
-                cursor,
-                Span::styled(format!("{label:<CONFIG_LABEL_WIDTH$}"), label_style),
-                Span::styled(value.clone(), value_style),
-            ])]
-        };
         // Values never wrap: click rectangles are exactly the rendered rows.
         let painted = Rect {
             height: painted_height,
             ..rect
         };
-        frame.render_widget(Paragraph::new(lines).style(style), painted);
         if editing {
+            // Omit `value` from the base paragraph while editing so `render_input`
+            // owns the input cells exclusively without double-rendering prefixes.
+            let lines = if stacked {
+                vec![
+                    Line::from(vec![cursor, Span::styled(label, label_style)]),
+                    Line::raw(""),
+                ]
+            } else {
+                vec![Line::from(vec![
+                    cursor,
+                    Span::styled(format!("{label:<CONFIG_LABEL_WIDTH$}"), label_style),
+                ])]
+            };
+            frame.render_widget(Paragraph::new(lines).style(style), painted);
             let offset = if stacked {
                 0
             } else {
@@ -185,7 +185,23 @@ fn render_config_fields(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, hits: &
                 painted.width.saturating_sub(offset),
                 1,
             );
+            let value = config_field_display_value(app, field, true);
             render_input(frame, value_area, Line::from(value), value_style);
+        } else {
+            let value = config_field_display_value(app, field, false);
+            let lines = if stacked {
+                vec![
+                    Line::from(vec![cursor, Span::styled(label, label_style)]),
+                    Line::from(Span::styled(value, value_style)),
+                ]
+            } else {
+                vec![Line::from(vec![
+                    cursor,
+                    Span::styled(format!("{label:<CONFIG_LABEL_WIDTH$}"), label_style),
+                    Span::styled(value, value_style),
+                ])]
+            };
+            frame.render_widget(Paragraph::new(lines).style(style), painted);
         }
     }
     hits.push_window(window, painted_height, HitTarget::ConfigRow);
@@ -391,5 +407,78 @@ mod tests {
             "{edit_output}"
         );
         assert!(!edit_output.contains("topsecret"), "{edit_output}");
+    }
+
+    #[test]
+    fn editing_wide_unicode_overflow_leaves_no_ghost_glyphs_or_dirty_continuations() {
+        for theme in [Theme::default_theme(), Theme::by_id("mono")] {
+            let mut app = TuiApp::new(None, RefreshInterval::clamping(Duration::from_secs(30)));
+            app.theme = theme;
+            app.open_config_editor();
+            app.config_editor_editing = Some(format!("http://example.com/{}", "界".repeat(20)));
+
+            // Width 60 gives an even value_area width (30), so 14 wide CJK chars
+            // (28 cols) + 1-col cursor stop 1 cell short of the right edge.
+            let mut terminal = Terminal::new(TestBackend::new(60, 24)).expect("terminal");
+            let mut hits = HitMap::default();
+            let mut frame_buffer = None;
+            terminal
+                .draw(|frame| {
+                    render_config_editor(frame, frame.area(), &app, &mut hits);
+                    frame_buffer = Some(frame.buffer_mut().clone());
+                })
+                .expect("render");
+            // Inspect the rendered frame buffer directly: `TestBackend` diffs
+            // skip wide-char continuation cells, whereas Ratatui requires the
+            // frame buffer itself to keep continuation cells blank and themed.
+            let buffer = frame_buffer.expect("captured frame buffer");
+            let flushed = terminal.backend().buffer();
+            let cursor_glyph = if theme.nerd_icons { "█" } else { "_" };
+
+            let edit_y = (0..24)
+                .find(|&y| {
+                    let row: String = (0..60).map(|x| buffer[(x, y)].symbol()).collect();
+                    row.contains("Server URL")
+                })
+                .expect("Server URL row must be rendered");
+            let value_start = (0..60)
+                .find(|&x| buffer[(x, edit_y)].symbol() == "界")
+                .expect("wide CJK tail must be rendered");
+            let cursor_x = (value_start..60)
+                .find(|&x| buffer[(x, edit_y)].symbol() == cursor_glyph)
+                .expect("edit cursor must be visible");
+
+            let expected_bg = theme.selected_style().bg.expect("selected bg");
+            // Every wide character's continuation cell must be blank, never a
+            // leftover byte from the ASCII prefix.
+            let mut x = value_start;
+            while x < cursor_x {
+                assert_eq!(buffer[(x, edit_y)].symbol(), "界", "theme {}", theme.id);
+                assert_eq!(buffer[(x + 1, edit_y)].symbol(), " ", "theme {}", theme.id);
+                assert_eq!(buffer[(x, edit_y)].bg, expected_bg, "theme {}", theme.id);
+                assert_eq!(
+                    buffer[(x + 1, edit_y)].bg,
+                    expected_bg,
+                    "theme {}",
+                    theme.id
+                );
+                x += 2;
+            }
+            // The trailing cell past the cursor inside the field must be blank
+            // with the selected background in both the frame and flushed buffers.
+            for trailing in [
+                &buffer[(cursor_x + 1, edit_y)],
+                &flushed[(cursor_x + 1, edit_y)],
+            ] {
+                assert_eq!(
+                    trailing.symbol(),
+                    " ",
+                    "ghost glyph after cursor in theme {}",
+                    theme.id
+                );
+                assert_eq!(trailing.bg, expected_bg, "theme {}", theme.id);
+                assert!(theme.is_background(trailing.bg));
+            }
+        }
     }
 }

@@ -11,7 +11,7 @@
 //! doing the other thing. Once built it is in range, and nothing downstream
 //! re-checks.
 
-use std::{fmt, time::Duration};
+use std::{fmt, num::ParseIntError, str::FromStr, time::Duration};
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as _};
 use thiserror::Error;
@@ -31,9 +31,24 @@ const STEP_SECS: u64 = 5;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct RefreshInterval(u64);
 
-#[derive(Debug, Error, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Error, PartialEq, Eq)]
 #[error("refresh interval must be between {MIN_SECS} and {MAX_SECS} seconds, got {0}")]
 pub struct OutOfRange(pub u64);
+
+#[derive(Debug, Clone, Error, PartialEq, Eq)]
+pub enum ParseRefreshIntervalError {
+    #[error(
+        "invalid refresh interval `{input}`: expected an integer between {MIN_SECS} and {MAX_SECS} seconds"
+    )]
+    InvalidInteger {
+        input: String,
+        #[source]
+        source: ParseIntError,
+    },
+
+    #[error(transparent)]
+    OutOfRange(#[from] OutOfRange),
+}
 
 impl RefreshInterval {
     pub const MIN: Self = Self(MIN_SECS);
@@ -109,6 +124,20 @@ impl TryFrom<u64> for RefreshInterval {
 
     fn try_from(seconds: u64) -> Result<Self, Self::Error> {
         Self::from_secs(seconds)
+    }
+}
+
+impl FromStr for RefreshInterval {
+    type Err = ParseRefreshIntervalError;
+
+    fn from_str(input: &str) -> Result<Self, Self::Err> {
+        let seconds = input.trim().parse::<u64>().map_err(|source| {
+            ParseRefreshIntervalError::InvalidInteger {
+                input: input.to_owned(),
+                source,
+            }
+        })?;
+        Ok(Self::from_secs(seconds)?)
     }
 }
 
@@ -277,5 +306,49 @@ mod tests {
         set.insert(RefreshInterval::from_secs(60).unwrap());
         set.insert(RefreshInterval::DEFAULT);
         assert_eq!(set.len(), 2);
+    }
+
+    #[test]
+    fn from_str_trims_outer_whitespace_and_enforces_bounds() {
+        assert_eq!("5".parse::<RefreshInterval>(), Ok(RefreshInterval::MIN));
+        assert_eq!(
+            "  45 \t\n".parse::<RefreshInterval>(),
+            Ok(RefreshInterval::from_secs(45).unwrap())
+        );
+        assert_eq!("3600".parse::<RefreshInterval>(), Ok(RefreshInterval::MAX));
+
+        let below_min = " 4 "
+            .parse::<RefreshInterval>()
+            .expect_err("below min should fail");
+        assert_eq!(
+            below_min,
+            ParseRefreshIntervalError::OutOfRange(OutOfRange(4))
+        );
+        assert!(below_min.to_string().contains("between 5 and 3600"));
+
+        let above_max = "3601"
+            .parse::<RefreshInterval>()
+            .expect_err("above max should fail");
+        assert_eq!(
+            above_max,
+            ParseRefreshIntervalError::OutOfRange(OutOfRange(3601))
+        );
+    }
+
+    #[test]
+    fn from_str_reports_input_and_bounds_for_non_integer_values() {
+        for raw in ["", "   ", "abc", "-10", "12.5", "99999999999999999999999"] {
+            let err = raw
+                .parse::<RefreshInterval>()
+                .expect_err("non-integer should be rejected");
+            assert!(
+                matches!(err, ParseRefreshIntervalError::InvalidInteger { ref input, .. } if input == raw),
+                "raw={raw:?}: got {err:?}"
+            );
+            let message = err.to_string();
+            assert!(message.contains(raw), "{message}");
+            assert!(message.contains("between 5 and 3600"), "{message}");
+            assert!(std::error::Error::source(&err).is_some());
+        }
     }
 }

@@ -1,33 +1,22 @@
-mod common;
+//! End-to-end PTY fetch-lifecycle contract tests for `--tui`.
+//!
+//! Exercises the compiled binary against a local HTTP `/measures/current` test
+//! server inside a real PTY, verifying rendered sensor readings on success,
+//! visible error / `--` missing placeholders (never fresh zeros) on HTTP 503
+//! failure, manual and scheduled refreshes, and CLI precedence over config.
 
-use std::{
-    error::Error,
-    fs,
-    io::{self, Read, Write},
-    net::{SocketAddr, TcpListener, TcpStream},
-    path::{Path, PathBuf},
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
-    },
-    thread,
-    time::{Duration, Instant},
-};
+#[path = "../common/mod.rs"]
+mod common;
+mod harness;
+
+use std::{error::Error, thread};
 
 use airgradient_cli::tui::runtime::TUI_TEST_REFRESH_INTERVAL_MS_ENV;
-use common::pty::{
-    PtyRunResult, PtyTui, assert_terminal_lifecycle_sequences, report_conditional_skip,
+use harness::{
+    INTERVAL_REFRESH_TIMEOUT, NO_EARLY_INTERVAL_REFRESH_OBSERVATION, PRODUCTION_REFRESH_SECS,
+    STARTUP_TIMEOUT, ServerResponse, TEST_REFRESH_INTERVAL_MS, TestConfig, TestServer,
+    assert_completed_cleanly, run_tui_until, run_tui_until_with_env, strip_ansi_csi,
 };
-use tempfile::TempDir;
-
-const NON_TTY_ERROR: &str = "TUI requires an interactive terminal";
-const PTY_SKIP_PREFIX: &str = "conditional PTY fetch contract coverage skipped";
-const STARTUP_TIMEOUT: Duration = Duration::from_secs(4);
-const EXIT_TIMEOUT: Duration = Duration::from_secs(3);
-const INTERVAL_REFRESH_TIMEOUT: Duration = Duration::from_secs(4);
-const NO_EARLY_INTERVAL_REFRESH_OBSERVATION: Duration = Duration::from_millis(350);
-const TEST_REFRESH_INTERVAL_MS: &str = "250";
-const PRODUCTION_REFRESH_SECS: &str = "3600";
 
 #[test]
 fn tui_startup_success_requests_current_measures_endpoint() -> Result<(), Box<dyn Error>> {
@@ -50,6 +39,16 @@ fn tui_startup_success_requests_current_measures_endpoint() -> Result<(), Box<dy
                 server.wait_for_current_count(1, STARTUP_TIMEOUT),
                 "TUI did not request /measures/current; observed paths: {:?}",
                 server.paths()
+            );
+            assert!(
+                tui.wait_for_output(b"612", STARTUP_TIMEOUT),
+                "TUI did not render fetched CO2 reading 612; output:\n{}",
+                String::from_utf8_lossy(tui.output())
+            );
+            assert!(
+                tui.wait_for_output(b"7.4", STARTUP_TIMEOUT),
+                "TUI did not render fetched PM2.5 reading 7.4; output:\n{}",
+                String::from_utf8_lossy(tui.output())
             );
             tui.press_q();
         },
@@ -81,11 +80,38 @@ fn tui_startup_failure_still_requests_current_measures_endpoint() -> Result<(), 
                 "TUI did not request /measures/current for failed startup fetch; observed paths: {:?}",
                 server.paths()
             );
+            assert!(
+                tui.wait_for_output(b"Current Error", STARTUP_TIMEOUT),
+                "TUI did not render Current Error panel on HTTP 503; output:\n{}",
+                String::from_utf8_lossy(tui.output())
+            );
+            assert!(
+                tui.wait_for_output(b"503", STARTUP_TIMEOUT),
+                "TUI did not surface HTTP 503 status in failure UI; output:\n{}",
+                String::from_utf8_lossy(tui.output())
+            );
+            assert!(
+                tui.wait_for_output(b"--", STARTUP_TIMEOUT),
+                "TUI did not render missing-value placeholder '--' on HTTP 503; output:\n{}",
+                String::from_utf8_lossy(tui.output())
+            );
             tui.press_q();
         },
     );
 
-    let _ = assert_completed_cleanly(result);
+    if let Some((output, bounds)) = assert_completed_cleanly(result) {
+        let screen = strip_ansi_csi(&output[bounds.enter..bounds.leave]);
+        assert!(
+            screen.contains("503") && screen.contains("--"),
+            "failed startup frame missing 503 error or '--' placeholder:\n{screen}"
+        );
+        for fabricated_zero in ["AQI 0", "0 ppm", "0.0 ug/m3", "0.0 °C"] {
+            assert!(
+                !screen.contains(fabricated_zero),
+                "failed startup fetch must never fabricate {fabricated_zero:?}:\n{screen}"
+            );
+        }
+    }
     Ok(())
 }
 
@@ -220,7 +246,7 @@ fn tui_cli_url_and_refresh_overrides_take_precedence_over_config() -> Result<(),
         },
     );
 
-    if let Some(output) = assert_completed_cleanly(result) {
+    if let Some((output, _)) = assert_completed_cleanly(result) {
         assert!(
             String::from_utf8_lossy(&output).contains("1h"),
             "TUI did not render the CLI --refresh override; output:\n{}",
@@ -282,231 +308,4 @@ fn assert_tui_refresh_hook_value_does_not_trigger_early_second_request(
 
     let _ = assert_completed_cleanly(result);
     Ok(())
-}
-
-fn assert_completed_cleanly(result: PtyRunResult) -> Option<Vec<u8>> {
-    match result {
-        PtyRunResult::Skipped(reason) => {
-            report_conditional_skip(
-                PTY_SKIP_PREFIX,
-                &reason,
-                "Runtime harness tests cover TUI fetch lifecycle behavior without a platform PTY.",
-            );
-            None
-        }
-        PtyRunResult::Completed { status, output } => {
-            assert!(
-                status.success(),
-                "TUI exited unsuccessfully: {status}; output:\n{}",
-                String::from_utf8_lossy(&output)
-            );
-            assert!(
-                !String::from_utf8_lossy(&output).contains(NON_TTY_ERROR),
-                "TUI reported non-interactive terminal inside a PTY; output:\n{}",
-                String::from_utf8_lossy(&output)
-            );
-            assert!(
-                !output.is_empty(),
-                "completed PTY run produced empty output"
-            );
-            let _ = assert_terminal_lifecycle_sequences(&output);
-            Some(output)
-        }
-    }
-}
-
-fn run_tui_until(args: &[&str], exercise: impl FnOnce(&mut PtyTui)) -> PtyRunResult {
-    let mut tui = match PtyTui::spawn_or_skip(args, "starting TUI fetch contract test") {
-        Ok(tui) => tui,
-        Err(reason) => return PtyRunResult::Skipped(reason),
-    };
-
-    exercise(&mut tui);
-    tui.wait_for_exit(EXIT_TIMEOUT)
-}
-
-fn run_tui_until_with_env(
-    args: &[&str],
-    env_vars: &[(&str, &str)],
-    exercise: impl FnOnce(&mut PtyTui),
-) -> PtyRunResult {
-    let mut tui =
-        match PtyTui::spawn_or_skip_with_env(args, env_vars, "starting TUI fetch contract test") {
-            Ok(tui) => tui,
-            Err(reason) => return PtyRunResult::Skipped(reason),
-        };
-
-    exercise(&mut tui);
-    tui.wait_for_exit(EXIT_TIMEOUT)
-}
-
-struct TestConfig {
-    _dir: TempDir,
-    path: PathBuf,
-}
-
-impl TestConfig {
-    fn missing() -> Self {
-        let dir = tempfile::tempdir().expect("temp config dir should be created");
-        let path = dir.path().join("missing-config.json");
-        Self { _dir: dir, path }
-    }
-
-    fn with_server_url_and_refresh(
-        server_url: &str,
-        refresh_interval_secs: u64,
-    ) -> Result<Self, Box<dyn Error>> {
-        let dir = tempfile::tempdir()?;
-        let path = dir.path().join("config.json");
-        fs::write(
-            &path,
-            serde_json::json!({
-                "server_url": server_url,
-                "refresh_interval_secs": refresh_interval_secs,
-                "notifications_enabled": true,
-                "start_minimized": false
-            })
-            .to_string(),
-        )?;
-        Ok(Self { _dir: dir, path })
-    }
-
-    fn path_str(&self) -> &str {
-        path_str(&self.path)
-    }
-}
-
-#[derive(Debug, Clone, Copy)]
-enum ServerResponse {
-    Success,
-    Failure,
-}
-
-struct TestServer {
-    addr: SocketAddr,
-    current_count: Arc<AtomicUsize>,
-    paths: Arc<Mutex<Vec<String>>>,
-    shutdown: Arc<AtomicBool>,
-    thread: Option<thread::JoinHandle<()>>,
-}
-
-impl TestServer {
-    fn start(response: ServerResponse) -> Result<Self, Box<dyn Error>> {
-        let listener = TcpListener::bind("127.0.0.1:0")?;
-        listener.set_nonblocking(true)?;
-        let addr = listener.local_addr()?;
-        let current_count = Arc::new(AtomicUsize::new(0));
-        let paths = Arc::new(Mutex::new(Vec::new()));
-        let shutdown = Arc::new(AtomicBool::new(false));
-
-        Ok(Self {
-            addr,
-            current_count: Arc::clone(&current_count),
-            paths: Arc::clone(&paths),
-            shutdown: Arc::clone(&shutdown),
-            thread: Some(thread::spawn(move || {
-                serve_http(listener, response, current_count, paths, shutdown);
-            })),
-        })
-    }
-
-    fn uri(&self) -> String {
-        format!("http://{}", self.addr)
-    }
-
-    fn current_count(&self) -> usize {
-        self.current_count.load(Ordering::SeqCst)
-    }
-
-    fn paths(&self) -> Vec<String> {
-        self.paths.lock().expect("paths lock not poisoned").clone()
-    }
-
-    fn wait_for_current_count(&self, expected: usize, timeout: Duration) -> bool {
-        let started = Instant::now();
-        while started.elapsed() < timeout {
-            if self.current_count() >= expected {
-                return true;
-            }
-            thread::sleep(Duration::from_millis(20));
-        }
-
-        self.current_count() >= expected
-    }
-}
-
-impl Drop for TestServer {
-    fn drop(&mut self) {
-        self.shutdown.store(true, Ordering::SeqCst);
-        let _ = TcpStream::connect(self.addr);
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
-    }
-}
-
-fn serve_http(
-    listener: TcpListener,
-    response: ServerResponse,
-    current_count: Arc<AtomicUsize>,
-    paths: Arc<Mutex<Vec<String>>>,
-    shutdown: Arc<AtomicBool>,
-) {
-    while !shutdown.load(Ordering::SeqCst) {
-        match listener.accept() {
-            Ok((mut stream, _)) => {
-                handle_connection(&mut stream, response, &current_count, &paths);
-            }
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                thread::sleep(Duration::from_millis(10));
-            }
-            Err(_) => break,
-        }
-    }
-}
-
-fn handle_connection(
-    stream: &mut TcpStream,
-    response: ServerResponse,
-    current_count: &AtomicUsize,
-    paths: &Mutex<Vec<String>>,
-) {
-    let mut request = [0; 2048];
-    let Ok(read) = stream.read(&mut request) else {
-        return;
-    };
-
-    let request = String::from_utf8_lossy(&request[..read]);
-    let path = request
-        .lines()
-        .next()
-        .and_then(|line| line.split_whitespace().nth(1))
-        .unwrap_or("")
-        .to_owned();
-
-    paths
-        .lock()
-        .expect("paths lock not poisoned")
-        .push(path.clone());
-    if path == "/measures/current" {
-        current_count.fetch_add(1, Ordering::SeqCst);
-    }
-
-    let (status, body) = match response {
-        ServerResponse::Success => (
-            "200 OK",
-            r#"{"rco2":612,"pm02":7.4,"atmpCompensated":21.8}"#,
-        ),
-        ServerResponse::Failure => ("503 Service Unavailable", r#"{"error":"offline"}"#),
-    };
-    let response = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    );
-    let _ = stream.write_all(response.as_bytes());
-    let _ = stream.flush();
-}
-
-fn path_str(path: &Path) -> &str {
-    path.to_str().expect("test path should be valid UTF-8")
 }

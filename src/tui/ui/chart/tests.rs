@@ -321,3 +321,96 @@ fn bounds_and_labels_handle_non_finite_and_extreme_finite_values_without_overflo
     let x_texts = label_texts(extreme_age.x_labels(theme));
     assert_eq!(x_texts.len(), 3);
 }
+
+#[test]
+fn plot_points_filters_non_finite_readings_and_chart_degrades_to_waiting_state() {
+    use std::time::{Duration, UNIX_EPOCH};
+
+    use crate::{
+        history::Reading, refresh_interval::RefreshInterval, sensors::SensorSnapshot,
+        tui::ui::hit::HitMap,
+    };
+
+    let now = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let mut app = TuiApp::new(None, RefreshInterval::clamping(Duration::from_secs(30)));
+    app.restore_history([
+        Reading::new(
+            now - Duration::from_secs(90),
+            SensorSnapshot {
+                aqi: Some(f64::NAN),
+                ..SensorSnapshot::default()
+            },
+        ),
+        Reading::new(
+            now - Duration::from_secs(60),
+            SensorSnapshot {
+                aqi: Some(f64::INFINITY),
+                ..SensorSnapshot::default()
+            },
+        ),
+        Reading::new(
+            now - Duration::from_secs(30),
+            SensorSnapshot {
+                aqi: Some(f64::NEG_INFINITY),
+                ..SensorSnapshot::default()
+            },
+        ),
+    ]);
+
+    let metric = app.history_metric();
+    assert!(plot_points(&app, &metric, now).is_empty());
+
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).expect("terminal");
+    let mut hits = HitMap::default();
+    terminal
+        .draw(|frame| render_history(frame, frame.area(), &app, &mut hits, now))
+        .expect("history view should render");
+    let buffer = terminal.backend().buffer();
+    let output: String = (0..24)
+        .map(|y| (0..80).map(|x| buffer[(x, y)].symbol()).collect::<String>())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        output.contains("No readings recorded for this metric yet."),
+        "non-finite-only history should degrade to waiting state:\n{output}"
+    );
+    assert!(
+        output.contains("Waiting for recorded telemetry"),
+        "{output}"
+    );
+    assert!(!output.contains("NaN") && !output.contains("inf"));
+
+    // Adding two finite readings alongside non-finite ones plots only the finite points.
+    app.restore_history([
+        Reading::new(
+            now - Duration::from_secs(90),
+            SensorSnapshot {
+                aqi: Some(f64::NAN),
+                ..SensorSnapshot::default()
+            },
+        ),
+        Reading::new(
+            now - Duration::from_secs(60),
+            SensorSnapshot {
+                aqi: Some(25.0),
+                ..SensorSnapshot::default()
+            },
+        ),
+        Reading::new(
+            now - Duration::from_secs(30),
+            SensorSnapshot {
+                aqi: Some(f64::INFINITY),
+                ..SensorSnapshot::default()
+            },
+        ),
+        Reading::new(
+            now,
+            SensorSnapshot {
+                aqi: Some(45.0),
+                ..SensorSnapshot::default()
+            },
+        ),
+    ]);
+    let points = plot_points(&app, &metric, now);
+    assert_eq!(points, vec![(-60.0, 25.0), (0.0, 45.0)]);
+}

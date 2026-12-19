@@ -33,31 +33,44 @@ struct TracingConfig {
     ansi: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TracingInputs {
+    verbose: u8,
+    tui: bool,
+    no_color_flag: bool,
+    stderr_is_tty: bool,
+    no_color_env: bool,
+}
+
 /// Decides whether to install stderr tracing and whether to emit ANSI escapes.
 ///
 /// Interactive `--tui` runs skip stderr tracing so `reqwest`/`hyper` logs never
 /// corrupt the raw-mode alternate screen; redirected stderr (`2>debug.log`)
 /// still captures plain logs, and post-exit `print_error` still honors `-v`.
-fn tracing_config(
-    verbose: u8,
-    no_color: bool,
-    tui: bool,
-    stderr_is_tty: bool,
-    no_color_env: bool,
-) -> Option<TracingConfig> {
-    if verbose == 0 || (tui && stderr_is_tty) {
+fn tracing_config(inputs: TracingInputs) -> Option<TracingConfig> {
+    if inputs.verbose == 0 || (inputs.tui && inputs.stderr_is_tty) {
         return None;
     }
 
-    let filter = if verbose > 1 { "trace" } else { "debug" };
-    let ansi = !no_color && stderr_is_tty && !no_color_env;
+    let filter = if inputs.verbose > 1 { "trace" } else { "debug" };
+    let ansi = cli::StreamColorPolicy {
+        no_color_flag: inputs.no_color_flag,
+        stream_is_tty: inputs.stderr_is_tty,
+        no_color_env: inputs.no_color_env,
+    }
+    .is_enabled();
     Some(TracingConfig { filter, ansi })
 }
 
-fn init_tracing(verbose: u8, no_color: bool, tui: bool) {
-    let stderr_is_tty = std::io::stderr().is_terminal();
-    let Some(config) = tracing_config(verbose, no_color, tui, stderr_is_tty, cli::no_color_env())
-    else {
+fn init_tracing(verbose: u8, no_color_flag: bool, tui: bool) {
+    let inputs = TracingInputs {
+        verbose,
+        tui,
+        no_color_flag,
+        stderr_is_tty: std::io::stderr().is_terminal(),
+        no_color_env: cli::no_color_env(),
+    };
+    let Some(config) = tracing_config(inputs) else {
         return;
     };
 
@@ -70,26 +83,65 @@ fn init_tracing(verbose: u8, no_color: bool, tui: bool) {
 
 #[cfg(test)]
 mod tests {
-    use super::{TracingConfig, tracing_config};
+    use super::{TracingConfig, TracingInputs, tracing_config};
 
     #[test]
     fn tracing_is_disabled_when_not_verbose_or_on_interactive_tui_stderr() {
-        assert_eq!(tracing_config(0, false, false, true, false), None);
-        assert_eq!(tracing_config(1, false, true, true, false), None);
-        assert_eq!(tracing_config(2, false, true, true, false), None);
+        assert_eq!(
+            tracing_config(TracingInputs {
+                verbose: 0,
+                tui: false,
+                no_color_flag: false,
+                stderr_is_tty: true,
+                no_color_env: false,
+            }),
+            None
+        );
+        assert_eq!(
+            tracing_config(TracingInputs {
+                verbose: 1,
+                tui: true,
+                no_color_flag: false,
+                stderr_is_tty: true,
+                no_color_env: false,
+            }),
+            None
+        );
+        assert_eq!(
+            tracing_config(TracingInputs {
+                verbose: 2,
+                tui: true,
+                no_color_flag: false,
+                stderr_is_tty: true,
+                no_color_env: false,
+            }),
+            None
+        );
     }
 
     #[test]
     fn tracing_allows_redirected_tui_stderr_without_ansi() {
         assert_eq!(
-            tracing_config(1, false, true, false, false),
+            tracing_config(TracingInputs {
+                verbose: 1,
+                tui: true,
+                no_color_flag: false,
+                stderr_is_tty: false,
+                no_color_env: false,
+            }),
             Some(TracingConfig {
                 filter: "debug",
                 ansi: false,
             })
         );
         assert_eq!(
-            tracing_config(2, false, true, false, false),
+            tracing_config(TracingInputs {
+                verbose: 2,
+                tui: true,
+                no_color_flag: false,
+                stderr_is_tty: false,
+                no_color_env: false,
+            }),
             Some(TracingConfig {
                 filter: "trace",
                 ansi: false,
@@ -100,28 +152,52 @@ mod tests {
     #[test]
     fn tracing_enables_ansi_only_for_color_capable_tty_stderr() {
         assert_eq!(
-            tracing_config(1, false, false, true, false),
+            tracing_config(TracingInputs {
+                verbose: 1,
+                tui: false,
+                no_color_flag: false,
+                stderr_is_tty: true,
+                no_color_env: false,
+            }),
             Some(TracingConfig {
                 filter: "debug",
                 ansi: true,
             })
         );
         assert_eq!(
-            tracing_config(1, true, false, true, false),
+            tracing_config(TracingInputs {
+                verbose: 1,
+                tui: false,
+                no_color_flag: true,
+                stderr_is_tty: true,
+                no_color_env: false,
+            }),
             Some(TracingConfig {
                 filter: "debug",
                 ansi: false,
             })
         );
         assert_eq!(
-            tracing_config(1, false, false, true, true),
+            tracing_config(TracingInputs {
+                verbose: 1,
+                tui: false,
+                no_color_flag: false,
+                stderr_is_tty: true,
+                no_color_env: true,
+            }),
             Some(TracingConfig {
                 filter: "debug",
                 ansi: false,
             })
         );
         assert_eq!(
-            tracing_config(2, false, false, false, false),
+            tracing_config(TracingInputs {
+                verbose: 2,
+                tui: false,
+                no_color_flag: false,
+                stderr_is_tty: false,
+                no_color_env: false,
+            }),
             Some(TracingConfig {
                 filter: "trace",
                 ansi: false,

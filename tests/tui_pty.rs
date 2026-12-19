@@ -9,6 +9,7 @@
 mod common;
 
 use std::{
+    fs,
     io::{self, Read, Write},
     net::TcpListener,
     path::Path,
@@ -19,8 +20,9 @@ use std::{
 use airgradient_cli::tui::theme;
 use common::pty::{
     AltScreenBounds, ENTER_ALT_SCREEN, PtyRunResult, PtyTui, assert_terminal_lifecycle_sequences,
-    report_conditional_skip,
+    compiled_binary_path, find_subslice, report_conditional_skip,
 };
+use portable_pty::CommandBuilder;
 use tempfile::tempdir;
 
 const NON_TTY_ERROR: &str = "TUI requires an interactive terminal";
@@ -100,23 +102,215 @@ fn history_view_motions_and_close_return_control_to_dashboard_in_pty() {
 #[test]
 fn config_editor_motions_and_close_return_control_to_dashboard_in_pty() {
     let result = drive_tui_in_pty(|tui| {
-        send_and_expect(tui, b"c", b"PREFERENCES", "config editor");
+        send_and_expect(tui, b"c", b"> Server URL", "config editor initial row");
         send_and_expect(
             tui,
             b"j",
-            b"Refresh interval",
+            b"> Refresh interval",
             "refresh row selection in config editor",
         );
         send_and_expect(
             tui,
-            b"k",
-            b"Server URL",
-            "server URL row selection in config editor",
+            b"G",
+            b"> [ Save & Close ]",
+            "last row selection in config editor",
+        );
+        send_and_expect(
+            tui,
+            b"gg",
+            b"> Server URL",
+            "first row selection in config editor",
         );
         send_and_expect(tui, b"q", b"Air Quality", "dashboard after closing config");
         tui.press_q();
     });
     let _ = assert_pty_run_exited_cleanly(result);
+}
+
+#[test]
+fn mono_theme_emits_no_rgb_sgr_or_non_tty_glyphs_in_pty() {
+    let tempdir = tempdir().expect("temp config dir should be created");
+    let config_path = tempdir.path().join("config.json");
+    let args = [
+        "--config",
+        path_str(&config_path),
+        "--tui",
+        "--theme",
+        "mono",
+    ];
+    let result = match PtyTui::spawn_or_skip(&args, "starting --theme mono PTY test") {
+        Ok(mut tui) => {
+            wait_for_alt_screen(&mut tui);
+            assert!(
+                tui.wait_for_output(b"Air Quality", READY_TIMEOUT),
+                "mono TUI did not render dashboard"
+            );
+            send_and_expect(&mut tui, b"h", b"Recorded readings", "mono history view");
+            send_and_expect(
+                &mut tui,
+                b"q",
+                b"Air Quality",
+                "mono dashboard after history",
+            );
+            send_and_expect(&mut tui, b"c", b"> Server URL", "mono config editor");
+            send_and_expect(
+                &mut tui,
+                b"q",
+                b"Air Quality",
+                "mono dashboard after config",
+            );
+            tui.press_q();
+            tui.wait_for_exit(EXIT_TIMEOUT)
+        }
+        Err(reason) => PtyRunResult::Skipped(reason),
+    };
+
+    if let Some((output, bounds)) = assert_pty_run_exited_cleanly(result) {
+        let alt_bytes = &output[bounds.enter..bounds.leave];
+        for rgb_sgr in [b"\x1b[38;2;".as_slice(), b"\x1b[48;2;".as_slice()] {
+            assert!(
+                find_subslice(alt_bytes, rgb_sgr).is_none(),
+                "--theme mono leaked 24-bit RGB SGR sequence {:?}",
+                String::from_utf8_lossy(rgb_sgr)
+            );
+        }
+        let alt_text = String::from_utf8_lossy(alt_bytes);
+        for ch in alt_text.chars() {
+            assert!(
+                !matches!(
+                    ch,
+                    '\u{e000}'..='\u{f8ff}'
+                        | '\u{f0000}'..='\u{fffff}'
+                        | '\u{100000}'..='\u{10ffff}'
+                        | '\u{2580}'..='\u{259f}'
+                        | '\u{2800}'..='\u{28ff}'
+                ),
+                "--theme mono leaked non-TTY glyph {ch:?} (U+{:04X}) in PTY output",
+                ch as u32
+            );
+        }
+    }
+}
+
+#[test]
+fn palette_refresh_command_persists_interval_to_config_in_pty() {
+    let tempdir = tempdir().expect("temp config dir should be created");
+    let config_path = tempdir.path().join("config.json");
+    let args = ["--config", path_str(&config_path), "--tui"];
+    let result = match PtyTui::spawn_or_skip(&args, "starting palette persistence PTY test") {
+        Ok(mut tui) => {
+            wait_for_alt_screen(&mut tui);
+            send_and_expect(
+                &mut tui,
+                b":",
+                b"COMMAND / Type a command",
+                "command palette",
+            );
+            send_and_expect(
+                &mut tui,
+                b"refresh 45\r",
+                b"refresh interval set: 45s",
+                "palette refresh confirmation",
+            );
+            tui.press_q();
+            tui.wait_for_exit(EXIT_TIMEOUT)
+        }
+        Err(reason) => PtyRunResult::Skipped(reason),
+    };
+
+    if assert_pty_run_exited_cleanly(result).is_some() {
+        let raw = fs::read_to_string(&config_path)
+            .expect("palette :refresh 45 should persist config.json on disk");
+        let parsed: serde_json::Value =
+            serde_json::from_str(&raw).expect("persisted config should be valid JSON");
+        assert_eq!(
+            parsed["refresh_interval_secs"], 45,
+            "unexpected config:\n{raw}"
+        );
+    }
+}
+
+const FORBIDDEN_ALT_SCREEN_TRACING: &[&str] = &[
+    " TRACE ",
+    " DEBUG ",
+    " INFO ",
+    " WARN ",
+    " ERROR ",
+    "reqwest::",
+    "hyper_util::",
+    "hyper::",
+];
+
+fn with_single_reading_server<T>(body: impl FnOnce(String) -> T) -> T {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("local server should bind");
+    let addr = listener.local_addr().expect("addr should resolve");
+    let server = thread::spawn(move || serve_single_reading(listener));
+    let result = body(format!("http://{addr}"));
+    // Unblock the single-request server thread if the PTY run skipped.
+    let _ = std::net::TcpStream::connect(addr);
+    let _ = server.join();
+    result
+}
+
+fn assert_no_tracing_on_alt_screen(output: &[u8], bounds: AltScreenBounds, context: &str) {
+    let alt_screen = String::from_utf8_lossy(&output[bounds.enter..bounds.leave]);
+    for forbidden in FORBIDDEN_ALT_SCREEN_TRACING {
+        assert!(
+            !alt_screen.contains(forbidden),
+            "{context} leaked tracing token {forbidden:?} onto the alternate screen:\n{alt_screen}"
+        );
+    }
+}
+
+fn wait_for_co2_and_quit(mut tui: PtyTui, context: &str) -> PtyRunResult {
+    wait_for_alt_screen(&mut tui);
+    assert!(
+        tui.wait_for_output(b"612", Duration::from_secs(4)),
+        "TUI did not render fetched CO2 reading ({context}); output:\n{}",
+        String::from_utf8_lossy(tui.output())
+    );
+    tui.press_q();
+    tui.wait_for_exit(EXIT_TIMEOUT)
+}
+
+#[cfg(unix)]
+#[test]
+fn very_verbose_tui_writes_plain_tracing_to_redirected_stderr_log_in_pty() {
+    let tempdir = tempdir().expect("temp config dir should be created");
+    let config_path = tempdir.path().join("config.json");
+    let log_path = tempdir.path().join("stderr.log");
+    let binary = compiled_binary_path().expect("compiled binary path should resolve");
+
+    let result = with_single_reading_server(|url| {
+        let mut command = CommandBuilder::new("sh");
+        command.args([
+            "-c",
+            "exec \"$1\" -vv --config \"$2\" --tui --url \"$3\" --refresh 3600 2>\"$4\"",
+            "_",
+            path_str(&binary),
+            path_str(&config_path),
+            &url,
+            path_str(&log_path),
+        ]);
+        match PtyTui::spawn_command_or_skip(command, &[], "starting -vv redirected-stderr PTY test")
+        {
+            Ok(tui) => wait_for_co2_and_quit(tui, "redirected stderr"),
+            Err(reason) => PtyRunResult::Skipped(reason),
+        }
+    });
+
+    if let Some((output, bounds)) = assert_pty_run_exited_cleanly(result) {
+        assert_no_tracing_on_alt_screen(&output, bounds, "redirected -vv --tui");
+        let log = fs::read_to_string(&log_path).expect("redirected stderr log should exist");
+        assert!(
+            log.contains(" TRACE ") || log.contains(" DEBUG "),
+            "redirected -vv --tui stderr log missing tracing records:\n{log}"
+        );
+        assert!(
+            !log.contains('\x1b'),
+            "redirected -vv --tui stderr log should not emit ANSI escapes:\n{log}"
+        );
+    }
 }
 
 #[test]
@@ -137,59 +331,28 @@ fn leader_menu_routes_to_history_and_returns_control_to_dashboard_in_pty() {
 
 #[test]
 fn very_verbose_tui_emits_no_tracing_logs_on_alternate_screen() {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("local server should bind");
-    let addr = listener.local_addr().expect("addr should resolve");
-    let server = thread::spawn(move || serve_single_reading(listener));
-
     let tempdir = tempdir().expect("temp config dir should be created");
     let config_path = tempdir.path().join("config.json");
-    let url = format!("http://{addr}");
-    let args = [
-        "-vv",
-        "--config",
-        path_str(&config_path),
-        "--tui",
-        "--url",
-        &url,
-        "--refresh",
-        "3600",
-    ];
 
-    let result = match PtyTui::spawn_or_skip(&args, "starting -vv --tui clean-screen test") {
-        Ok(mut tui) => {
-            wait_for_alt_screen(&mut tui);
-            assert!(
-                tui.wait_for_output(b"612", Duration::from_secs(4)),
-                "TUI did not render fetched CO2 reading under -vv; output:\n{}",
-                String::from_utf8_lossy(tui.output())
-            );
-            tui.press_q();
-            tui.wait_for_exit(EXIT_TIMEOUT)
+    let result = with_single_reading_server(|url| {
+        let args = [
+            "-vv",
+            "--config",
+            path_str(&config_path),
+            "--tui",
+            "--url",
+            &url,
+            "--refresh",
+            "3600",
+        ];
+        match PtyTui::spawn_or_skip(&args, "starting -vv --tui clean-screen test") {
+            Ok(tui) => wait_for_co2_and_quit(tui, "-vv clean screen"),
+            Err(reason) => PtyRunResult::Skipped(reason),
         }
-        Err(reason) => PtyRunResult::Skipped(reason),
-    };
-
-    // Unblock the single-request server thread if the PTY run skipped.
-    let _ = std::net::TcpStream::connect(addr);
-    let _ = server.join();
+    });
 
     if let Some((output, bounds)) = assert_pty_run_exited_cleanly(result) {
-        let alt_screen = String::from_utf8_lossy(&output[bounds.enter..bounds.leave]);
-        for forbidden in [
-            " TRACE ",
-            " DEBUG ",
-            " INFO ",
-            " WARN ",
-            " ERROR ",
-            "reqwest::",
-            "hyper_util::",
-            "hyper::",
-        ] {
-            assert!(
-                !alt_screen.contains(forbidden),
-                "-vv --tui leaked tracing token {forbidden:?} onto the alternate screen:\n{alt_screen}"
-            );
-        }
+        assert_no_tracing_on_alt_screen(&output, bounds, "-vv --tui");
     }
 }
 

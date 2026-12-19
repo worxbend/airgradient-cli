@@ -137,7 +137,7 @@ fn trend_spans(theme: Theme, metric: &Metric) -> Vec<Span<'static>> {
     vec![
         Span::styled(
             metric.trend.display_symbol(),
-            theme.trend_style(metric.trend),
+            theme.trend_style_for(metric.trend, metric.scale.is_hazard()),
         ),
         Span::styled(" from last reading", theme.muted_style()),
     ]
@@ -149,9 +149,13 @@ fn render_metric_gauge(frame: &mut Frame<'_>, area: Rect, theme: Theme, metric: 
     if area.height == 0 || area.width == 0 {
         return;
     }
-    let value = metric.value.unwrap_or(0.0).clamp(0.0, metric.scale.max());
-    let share = match metric.value {
-        Some(_) => format!("{:>3.0}% ", (value / metric.scale.max()) * 100.0),
+    let max = metric.scale.max();
+    let ratio = metric
+        .value
+        .filter(|value| value.is_finite() && max.is_finite() && max > 0.0)
+        .map(|value| (value.clamp(0.0, max) / max).clamp(0.0, 1.0));
+    let share = match ratio {
+        Some(ratio) => format!("{:>3.0}% ", ratio * 100.0),
         None => format!("{MISSING_VALUE:>4} "),
     };
     let [label, bar] = Layout::default()
@@ -163,7 +167,10 @@ fn render_metric_gauge(frame: &mut Frame<'_>, area: Rect, theme: Theme, metric: 
         label,
     );
     let width = usize::from(bar.width);
-    let filled = ((value / metric.scale.max()) * f64::from(bar.width)).round() as usize;
+    let filled = ratio
+        .map(|ratio| (ratio * f64::from(bar.width)).round() as usize)
+        .unwrap_or(0)
+        .min(width);
     let (filled_symbol, empty_symbol) = if theme.nerd_icons {
         ("━", "─")
     } else {
@@ -296,5 +303,64 @@ mod tests {
                     .expect("surface background")
             );
         }
+    }
+
+    #[test]
+    fn non_finite_metric_values_render_missing_gauge_without_nan_or_fill() {
+        let theme = Theme::default_theme();
+        let base = metrics(
+            &SensorSnapshot {
+                co2: Some(600.0),
+                ..SensorSnapshot::default()
+            },
+            None,
+        )
+        .get(MetricId::Co2)
+        .clone();
+
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut metric = base.clone();
+            metric.value = Some(bad);
+
+            let mut terminal = Terminal::new(TestBackend::new(20, 1)).expect("terminal");
+            terminal
+                .draw(|frame| render_metric_gauge(frame, frame.area(), theme, &metric))
+                .expect("render");
+            let buffer = terminal.backend().buffer();
+            let output: String = (0..20).map(|x| buffer[(x, 0)].symbol()).collect();
+
+            assert!(output.starts_with("  -- "), "bad value {bad:?}: {output:?}");
+            assert!(!output.contains('%'), "bad value {bad:?}: {output:?}");
+            assert!(!output.contains("NaN"), "bad value {bad:?}: {output:?}");
+            assert!(!output.contains("inf"), "bad value {bad:?}: {output:?}");
+            assert!(!output.contains('━'), "bad value {bad:?}: {output:?}");
+        }
+    }
+
+    #[test]
+    fn comfort_metric_trends_use_neutral_info_style_while_hazards_use_danger_and_success() {
+        let theme = Theme::default_theme();
+        let previous = SensorSnapshot {
+            co2: Some(600.0),
+            temperature_c: Some(20.0),
+            humidity: Some(50.0),
+            ..SensorSnapshot::default()
+        };
+        let current = SensorSnapshot {
+            co2: Some(750.0),
+            temperature_c: Some(22.0),
+            humidity: Some(45.0),
+            ..SensorSnapshot::default()
+        };
+        let built = metrics(&current, Some(&previous));
+
+        let co2_spans = trend_spans(theme, built.get(MetricId::Co2));
+        assert_eq!(co2_spans[0].style.fg, Some(theme.danger));
+
+        let temp_spans = trend_spans(theme, built.get(MetricId::TemperatureC));
+        assert_eq!(temp_spans[0].style.fg, Some(theme.info));
+
+        let humidity_spans = trend_spans(theme, built.get(MetricId::Humidity));
+        assert_eq!(humidity_spans[0].style.fg, Some(theme.info));
     }
 }

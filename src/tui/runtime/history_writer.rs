@@ -22,8 +22,12 @@ pub(super) const HISTORY_QUEUE_CAPACITY: usize = 64;
 const SHUTDOWN_FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub(super) struct HistoryWriter {
-    sender: Option<mpsc::Sender<Reading>>,
-    worker: Option<JoinHandle<()>>,
+    // Field order is load-bearing: Rust drops struct fields in declaration
+    // order, so `sender` drops before `worker`. That closes the channel and
+    // lets the blocking worker drain queued readings and exit cleanly even if
+    // a caller drops `HistoryWriter` without awaiting `shutdown`.
+    sender: mpsc::Sender<Reading>,
+    worker: JoinHandle<()>,
 }
 
 impl HistoryWriter {
@@ -41,10 +45,7 @@ impl HistoryWriter {
             }
         });
 
-        Self {
-            sender: Some(sender),
-            worker: Some(worker),
-        }
+        Self { sender, worker }
     }
 
     /// Enqueues one reading for background persistence without blocking.
@@ -52,11 +53,7 @@ impl HistoryWriter {
     /// If the bounded queue is full or the worker has exited, the reading is
     /// dropped with a warning rather than stalling the event loop.
     pub(super) fn record(&self, reading: Reading) {
-        let Some(sender) = &self.sender else {
-            return;
-        };
-
-        match sender.try_send(reading) {
+        match self.sender.try_send(reading) {
             Ok(()) => {}
             Err(TrySendError::Full(_)) => {
                 tracing::warn!("history persistence queue is full; dropping reading");
@@ -72,14 +69,11 @@ impl HistoryWriter {
         self.shutdown_with_timeout(SHUTDOWN_FLUSH_TIMEOUT).await;
     }
 
-    pub(super) async fn shutdown_with_timeout(mut self, timeout: Duration) {
+    pub(super) async fn shutdown_with_timeout(self, timeout: Duration) {
         // Dropping the sender closes the channel so the blocking worker drains
         // already-queued entries and exits its receive loop.
-        drop(self.sender.take());
-
-        let Some(worker) = self.worker.take() else {
-            return;
-        };
+        let Self { sender, worker } = self;
+        drop(sender);
 
         match tokio::time::timeout(timeout, worker).await {
             Ok(Ok(())) => {}
@@ -88,19 +82,11 @@ impl HistoryWriter {
             }
             Err(_) => {
                 tracing::warn!(
-                    timeout_ms = timeout.as_millis() as u64,
+                    timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
                     "timed out waiting for history persistence worker to flush"
                 );
             }
         }
-    }
-}
-
-impl Drop for HistoryWriter {
-    fn drop(&mut self) {
-        // Closing the channel lets the worker finish queued work and exit even
-        // if the caller dropped the writer without awaiting `shutdown`.
-        drop(self.sender.take());
     }
 }
 
@@ -142,13 +128,36 @@ mod tests {
     async fn drops_overflow_without_blocking_when_queue_is_full() {
         let (sender, _receiver) = mpsc::channel::<Reading>(1);
         let writer = HistoryWriter {
-            sender: Some(sender),
-            worker: None,
+            sender,
+            worker: tokio::spawn(async {}),
         };
 
         writer.record(reading(100, 10.0));
         // Second send hits capacity 1 and must return immediately without blocking.
         writer.record(reading(200, 20.0));
+    }
+
+    #[tokio::test]
+    async fn dropping_writer_without_shutdown_closes_channel_for_worker() {
+        let (sender, mut receiver) = mpsc::channel::<Reading>(2);
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<usize>();
+        let worker = tokio::task::spawn_blocking(move || {
+            let mut count = 0;
+            while receiver.blocking_recv().is_some() {
+                count += 1;
+            }
+            let _ = done_tx.send(count);
+        });
+        let writer = HistoryWriter { sender, worker };
+        writer.record(reading(100, 15.0));
+
+        drop(writer);
+
+        let drained = tokio::time::timeout(Duration::from_secs(1), done_rx)
+            .await
+            .expect("dropping HistoryWriter must close channel so worker exits")
+            .expect("worker should report drained count");
+        assert_eq!(drained, 1);
     }
 
     #[tokio::test]
@@ -159,10 +168,7 @@ mod tests {
             let _ = receiver.blocking_recv();
             let _ = release_rx.recv();
         });
-        let writer = HistoryWriter {
-            sender: Some(sender),
-            worker: Some(worker),
-        };
+        let writer = HistoryWriter { sender, worker };
         writer.record(reading(100, 10.0));
 
         writer

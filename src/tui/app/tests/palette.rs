@@ -3,6 +3,14 @@
 
 use super::*;
 
+fn submit_palette(app: &mut TuiApp, command: &str) -> PaletteOutcome {
+    app.open_command_palette();
+    for c in command.chars() {
+        app.palette_push_char(c);
+    }
+    app.palette_submit()
+}
+
 #[test]
 fn palette_submit_sets_url_and_persists() {
     let temp_dir = tempfile::tempdir().unwrap();
@@ -281,4 +289,144 @@ fn format_error_chain_joins_sources_without_duplicating_transparent_wrappers() {
         1,
         "transparent wrapper should not duplicate message: {formatted}"
     );
+}
+
+#[test]
+fn palette_save_without_configured_url_preserves_stored_url_and_unknown_keys() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let (mut app, path) = app_with_config(temp_dir.path());
+    std::fs::write(
+        &path,
+        r#"{
+            "server_url": "http://192.168.1.9/",
+            "refresh_interval_secs": 30,
+            "theme": "airgradient",
+            "desktop_only_key": "keep-me"
+        }"#,
+    )
+    .unwrap();
+
+    assert_eq!(app.configured_url, None);
+    app.refresh_interval = refresh(45);
+    app.theme = theme::Theme::by_id("nord");
+
+    assert_eq!(submit_palette(&mut app, "save"), PaletteOutcome::Continue);
+    let message = app.palette_message.as_ref().expect("message should be set");
+    assert_eq!(
+        message.kind,
+        PaletteMessageKind::Success,
+        "{}",
+        message.text
+    );
+
+    let saved: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(saved["server_url"], "http://192.168.1.9/");
+    assert_eq!(saved["desktop_only_key"], "keep-me");
+    assert_eq!(saved["refresh_interval_secs"], 45);
+    assert_eq!(saved["theme"], "nord");
+}
+
+#[test]
+fn palette_opens_config_settings_and_themes_views_and_returns_to_dashboard() {
+    let mut app = app_with_refresh(refresh(30));
+
+    for verb in ["config", "settings"] {
+        assert_eq!(submit_palette(&mut app, verb), PaletteOutcome::Continue);
+        assert_eq!(
+            app.view,
+            View::ConfigEditor,
+            "{verb} should open ConfigEditor"
+        );
+        assert!(app.palette_input.is_empty());
+        app.close_config_editor();
+        assert_eq!(app.view, View::Dashboard);
+    }
+
+    assert_eq!(submit_palette(&mut app, "themes"), PaletteOutcome::Continue);
+    assert_eq!(app.view, View::ThemeSettings);
+    assert_eq!(app.theme_settings_return, View::Dashboard);
+    app.close_theme_settings();
+    assert_eq!(app.view, View::Dashboard);
+}
+
+#[test]
+fn palette_refresh_and_theme_verbs_apply_and_persist_successfully() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let (mut app, path) = app_with_config(temp_dir.path());
+
+    assert_eq!(
+        submit_palette(&mut app, "refresh 45"),
+        PaletteOutcome::Continue
+    );
+    assert_eq!(app.refresh_interval, refresh(45));
+    let refresh_msg = app.palette_message.as_ref().expect("refresh message");
+    assert_eq!(
+        refresh_msg.kind,
+        PaletteMessageKind::Success,
+        "{}",
+        refresh_msg.text
+    );
+    assert!(refresh_msg.text.contains("45s"), "{}", refresh_msg.text);
+    assert_eq!(
+        config::read_config(&path).unwrap().refresh_interval,
+        refresh(45)
+    );
+
+    assert_eq!(
+        submit_palette(&mut app, "theme nord"),
+        PaletteOutcome::Continue
+    );
+    assert_eq!(app.theme.id, "nord");
+    let theme_msg = app.palette_message.as_ref().expect("theme message");
+    assert_eq!(
+        theme_msg.kind,
+        PaletteMessageKind::Success,
+        "{}",
+        theme_msg.text
+    );
+    assert!(
+        theme_msg.text.contains(app.theme.label),
+        "{}",
+        theme_msg.text
+    );
+    assert_eq!(config::read_config(&path).unwrap().theme, "nord");
+}
+
+#[test]
+fn palette_close_backspace_and_ctrl_w_handle_trailing_whitespace_and_utf8() {
+    let mut app = app_with_refresh(refresh(30));
+
+    app.open_command_palette();
+    for c in "theme café".chars() {
+        app.palette_push_char(c);
+    }
+    app.palette_backspace();
+    assert_eq!(app.palette_input, "theme caf");
+
+    app.close_command_palette();
+    assert_eq!(app.view, View::Dashboard);
+    assert!(app.palette_input.is_empty());
+
+    // Backspace on an empty buffer is a safe no-op.
+    app.palette_backspace();
+    assert!(app.palette_input.is_empty());
+
+    // Ctrl-W strips trailing whitespace before deleting the preceding word,
+    // including multi-byte UTF-8 characters.
+    app.open_command_palette();
+    for c in "theme café   ".chars() {
+        app.palette_push_char(c);
+    }
+    app.palette_delete_word();
+    assert_eq!(app.palette_input, "theme ");
+
+    for c in "日本語\t ".chars() {
+        app.palette_push_char(c);
+    }
+    app.palette_delete_word();
+    assert_eq!(app.palette_input, "theme ");
+
+    app.palette_delete_word();
+    assert_eq!(app.palette_input, "");
 }

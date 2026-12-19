@@ -6,34 +6,33 @@
 //! stale/offline fallbacks live in [`super`].
 
 use std::iter::Peekable;
-use std::str::Chars;
+use std::str::{Chars, FromStr};
 
 use crate::sensors::{MetricId, Metrics};
 
 pub(super) const KNOWN_PLACEHOLDERS: &str =
     "aqi, co2, pm25, pm2p5, pm1, pm10, pm03, tvoc, nox, temp, humidity";
 
-/// Alias paired with the typed metric it resolves to.
-pub(super) const PLACEHOLDERS: &[(&str, MetricId)] = &[
-    ("aqi", MetricId::Aqi),
-    ("co2", MetricId::Co2),
-    ("pm25", MetricId::Pm25),
-    ("pm2p5", MetricId::Pm25),
-    ("pm2.5", MetricId::Pm25),
-    ("pm1", MetricId::Pm1),
-    ("pm1.0", MetricId::Pm1),
-    ("pm10", MetricId::Pm10),
-    ("pm03", MetricId::Pm03Count),
-    ("pm03_count", MetricId::Pm03Count),
-    ("tvoc", MetricId::Tvoc),
-    ("nox", MetricId::Nox),
-    ("temp", MetricId::TemperatureC),
-    ("temperature", MetricId::TemperatureC),
-    ("temperature_c", MetricId::TemperatureC),
-    ("humidity", MetricId::Humidity),
-];
+/// Accepted `--waybar-format` placeholder names for each [`MetricId`].
+///
+/// Exhaustive over [`MetricId`] so adding a new metric fails to compile until
+/// its Waybar placeholder aliases are registered.
+pub(super) const fn aliases_for(id: MetricId) -> &'static [&'static str] {
+    match id {
+        MetricId::Aqi => &["aqi"],
+        MetricId::Co2 => &["co2"],
+        MetricId::Pm25 => &["pm25", "pm2p5", "pm2.5"],
+        MetricId::Pm1 => &["pm1", "pm1.0"],
+        MetricId::Pm10 => &["pm10"],
+        MetricId::Pm03Count => &["pm03", "pm03_count"],
+        MetricId::Tvoc => &["tvoc"],
+        MetricId::Nox => &["nox"],
+        MetricId::TemperatureC => &["temp", "temperature", "temperature_c"],
+        MetricId::Humidity => &["humidity"],
+    }
+}
 
-#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum WaybarFormatError {
     #[error(
         "unknown waybar placeholder `{{{0}}}`. Known placeholders: {known}",
@@ -46,8 +45,9 @@ pub enum WaybarFormatError {
 
 /// A validated `--waybar-format` template ready to render against any reading.
 ///
-/// Built only via [`WaybarTemplate::parse`], so holding one proves every
-/// placeholder is closed and maps to a known [`MetricId`].
+/// Built only via [`WaybarTemplate::parse`] (or [`FromStr`] / [`TryFrom`]), so
+/// holding one proves every placeholder is closed and maps to a known
+/// [`MetricId`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WaybarTemplate {
     parts: Vec<TemplatePart>,
@@ -61,6 +61,7 @@ enum TemplatePart {
 }
 
 impl WaybarTemplate {
+    /// Parses and validates a `--waybar-format` template string.
     pub fn parse(template: &str) -> Result<Self, WaybarFormatError> {
         let mut parts = Vec::new();
         let mut literal = String::new();
@@ -105,8 +106,25 @@ impl WaybarTemplate {
         text
     }
 
-    pub(super) fn referenced_metrics(&self) -> &[MetricId] {
+    /// Unique metrics referenced by this template, in first-seen order.
+    pub fn referenced_metrics(&self) -> &[MetricId] {
         &self.metrics
+    }
+}
+
+impl FromStr for WaybarTemplate {
+    type Err = WaybarFormatError;
+
+    fn from_str(template: &str) -> Result<Self, Self::Err> {
+        Self::parse(template)
+    }
+}
+
+impl TryFrom<&str> for WaybarTemplate {
+    type Error = WaybarFormatError;
+
+    fn try_from(template: &str) -> Result<Self, Self::Error> {
+        Self::parse(template)
     }
 }
 
@@ -129,9 +147,8 @@ fn read_placeholder_key(chars: &mut Peekable<Chars<'_>>) -> Result<MetricId, Way
 }
 
 fn resolve_placeholder(name: &str) -> Result<MetricId, WaybarFormatError> {
-    PLACEHOLDERS
-        .iter()
-        .find(|(alias, _)| *alias == name)
-        .map(|(_, id)| *id)
+    MetricId::ALL
+        .into_iter()
+        .find(|&id| aliases_for(id).contains(&name))
         .ok_or_else(|| WaybarFormatError::UnknownPlaceholder(name.to_owned()))
 }

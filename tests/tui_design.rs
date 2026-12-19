@@ -3,13 +3,21 @@
 #[path = "../examples/tui_preview.rs"]
 mod preview;
 
+use std::collections::HashSet;
 use std::time::Duration;
 
-use airgradient_cli::tui::{
-    app::{PaletteMessageKind, PaletteOutcome, View},
-    theme, ui,
+use airgradient_cli::{
+    device_url::DeviceUrl,
+    refresh_interval::RefreshInterval,
+    tui::{
+        app::{PaletteMessageKind, PaletteOutcome, TuiApp, View},
+        theme, ui,
+    },
 };
-use ratatui::{buffer::Buffer, style::Modifier};
+use ratatui::{
+    buffer::Buffer,
+    style::{Color, Modifier},
+};
 
 fn assert_backgrounds(buffer: &Buffer, candidate: theme::Theme, scene: &str) {
     for y in 0..buffer.area.height {
@@ -24,8 +32,87 @@ fn assert_backgrounds(buffer: &Buffer, candidate: theme::Theme, scene: &str) {
                 cell.symbol(),
                 cell.bg
             );
+            if candidate.id == "mono" {
+                assert_eq!(
+                    cell.bg,
+                    Color::Reset,
+                    "mono / {scene} / {}x{} / ({x},{y}) {:?}: expected Color::Reset bg, got {:?}",
+                    buffer.area.width,
+                    buffer.area.height,
+                    cell.symbol(),
+                    cell.bg
+                );
+            }
         }
     }
+}
+
+struct AlertOverlayCase {
+    label: &'static str,
+    open_view: fn(&mut TuiApp),
+    allow_swatch_rgb: bool,
+}
+
+fn alert_overlay_views() -> [AlertOverlayCase; 4] {
+    [
+        AlertOverlayCase {
+            label: "alert over themes",
+            open_view: TuiApp::open_theme_settings,
+            allow_swatch_rgb: true,
+        },
+        AlertOverlayCase {
+            label: "alert over config",
+            open_view: TuiApp::open_config_editor,
+            allow_swatch_rgb: false,
+        },
+        AlertOverlayCase {
+            label: "alert over history",
+            open_view: TuiApp::open_history,
+            allow_swatch_rgb: false,
+        },
+        AlertOverlayCase {
+            label: "alert over palette",
+            open_view: TuiApp::open_command_palette,
+            allow_swatch_rgb: false,
+        },
+    ]
+}
+
+fn extra_modal_and_error_states(candidate: theme::Theme) -> Vec<(&'static str, TuiApp)> {
+    let url = DeviceUrl::parse("http://synthetic.invalid/").expect("fixture URL");
+    let refresh = RefreshInterval::clamping(Duration::from_secs(30));
+
+    let mut config_editing = preview::fixture(candidate, "wide");
+    config_editing.open_config_editor();
+    config_editing.config_editor_confirm();
+
+    let mut config_error = preview::fixture(candidate, "wide");
+    config_error.open_config_editor();
+    config_error.config_editor_error =
+        Some("Refresh interval must be between 5 and 3600 seconds".into());
+
+    let mut retrying_with_snapshot = preview::fixture(candidate, "error");
+    retrying_with_snapshot.is_fetching = true;
+    retrying_with_snapshot.animation_frame = 2;
+
+    let mut retrying_without_snapshot = TuiApp::new(Some(url.clone()), refresh);
+    retrying_without_snapshot.theme = candidate;
+    retrying_without_snapshot
+        .finish_fetch_failure("Synthetic fixture: 503", Duration::from_secs(1));
+    retrying_without_snapshot.is_fetching = true;
+    retrying_without_snapshot.animation_frame = 2;
+
+    let mut empty_history = TuiApp::new(Some(url), refresh);
+    empty_history.theme = candidate;
+    empty_history.open_history();
+
+    vec![
+        ("config editing", config_editing),
+        ("config error", config_error),
+        ("retrying after error", retrying_with_snapshot),
+        ("retrying without snapshot", retrying_without_snapshot),
+        ("empty history", empty_history),
+    ]
 }
 
 #[test]
@@ -39,17 +126,18 @@ fn every_theme_view_and_overlay_uses_only_semantic_backgrounds() {
             }
         }
         // Alerts must be opaque and theme-safe above every full-screen view too.
-        for view in [
-            View::ThemeSettings,
-            View::ConfigEditor,
-            View::History,
-            View::CommandPalette,
-        ] {
+        for case in alert_overlay_views() {
             let mut app = preview::fixture(candidate, "alerts");
-            app.view = view;
+            (case.open_view)(&mut app);
             for (width, height) in [(36, 20), (100, 40)] {
                 let (buffer, _) = preview::render(&app, width, height).unwrap();
-                assert_backgrounds(&buffer, candidate, "alert over full-screen view");
+                assert_backgrounds(&buffer, candidate, case.label);
+            }
+        }
+        for (label, app) in extra_modal_and_error_states(candidate) {
+            for (width, height) in [(36, 20), (60, 24), (100, 40), (144, 46)] {
+                let (buffer, _) = preview::render(&app, width, height).unwrap();
+                assert_backgrounds(&buffer, candidate, label);
             }
         }
     }
@@ -92,7 +180,6 @@ fn selected_last_theme_is_visible_and_clickable_at_its_rendered_label() {
                     if suffix.starts_with(candidate.label)
                         && hits.hit(x, y) == Some(ui::HitTarget::ThemeRow(last))
                     {
-                        assert_eq!(hits.hit(x, y), Some(ui::HitTarget::ThemeRow(last)));
                         assert_eq!(buffer[(x, y)].bg, candidate.selected_style().bg.unwrap());
                         assert!(buffer[(x, y)].modifier.contains(Modifier::BOLD));
                         found = true;
@@ -225,10 +312,28 @@ fn is_braille(ch: char) -> bool {
     ('\u{2800}'..='\u{28ff}').contains(&ch)
 }
 
-fn assert_mono_tty_safe(buffer: &Buffer, label: &str) {
+fn assert_mono_tty_safe(buffer: &Buffer, label: &str, allow_swatch_rgb: bool) {
     for y in 0..buffer.area.height {
         for x in 0..buffer.area.width {
-            let symbol = buffer[(x, y)].symbol();
+            let cell = &buffer[(x, y)];
+            let symbol = cell.symbol();
+            assert_eq!(
+                cell.bg,
+                Color::Reset,
+                "mono / {label} / {}x{} / ({x},{y}) {symbol:?}: expected Color::Reset bg, got {:?}",
+                buffer.area.width,
+                buffer.area.height,
+                cell.bg
+            );
+            if !allow_swatch_rgb {
+                assert!(
+                    !matches!(cell.fg, Color::Rgb(..)),
+                    "mono / {label} / {}x{} / ({x},{y}) {symbol:?}: leaked 24-bit RGB fg {:?}",
+                    buffer.area.width,
+                    buffer.area.height,
+                    cell.fg
+                );
+            }
             assert!(
                 !symbol.chars().any(is_pua),
                 "mono / {label} / {}x{} / ({x},{y}) emitted PUA glyph {symbol:?}",
@@ -252,26 +357,117 @@ fn assert_mono_tty_safe(buffer: &Buffer, label: &str) {
 }
 
 #[test]
-fn mono_theme_emits_zero_pua_block_or_braille_glyphs_across_all_scenes_and_sizes() {
+fn mono_theme_emits_zero_pua_block_braille_or_rgb_across_all_scenes_and_states() {
     let mono = theme::Theme::by_id("mono");
     assert_eq!(preview::SCENES.len(), 12);
 
     for scene in preview::SCENES {
         let app = preview::fixture(mono, scene);
+        let allow_swatch_rgb = *scene == "themes";
         for (width, height) in [(36, 20), (60, 24), (100, 40), (144, 46)] {
             let (buffer, _) = preview::render(&app, width, height).unwrap();
-            assert_mono_tty_safe(&buffer, scene);
+            assert_mono_tty_safe(&buffer, scene, allow_swatch_rgb);
         }
     }
 
-    // Active fetch spinner must also stay TTY-safe across animation frames.
-    for frame_no in 0..4 {
-        let mut fetching = preview::fixture(mono, "compact");
-        fetching.is_fetching = true;
-        fetching.animation_frame = frame_no;
-        for (width, height) in [(36, 20), (60, 24), (144, 46)] {
-            let (buffer, _) = preview::render(&fetching, width, height).unwrap();
-            assert_mono_tty_safe(&buffer, &format!("fetching frame {frame_no}"));
+    for case in alert_overlay_views() {
+        let mut app = preview::fixture(mono, "alerts");
+        (case.open_view)(&mut app);
+        for (width, height) in [(36, 20), (100, 40)] {
+            let (buffer, _) = preview::render(&app, width, height).unwrap();
+            assert_mono_tty_safe(&buffer, case.label, case.allow_swatch_rgb);
+        }
+    }
+
+    for (label, app) in extra_modal_and_error_states(mono) {
+        for (width, height) in [(36, 20), (60, 24), (100, 40), (144, 46)] {
+            let (buffer, _) = preview::render(&app, width, height).unwrap();
+            assert_mono_tty_safe(&buffer, label, false);
+        }
+    }
+}
+
+#[test]
+fn extra_modal_and_error_states_render_expected_indicators() {
+    let candidate = theme::Theme::default_theme();
+    let expected = [
+        ("config editing", "█"),
+        ("config error", "error:"),
+        ("retrying after error", "Retrying After Error"),
+        ("retrying without snapshot", "Retrying After Error"),
+        ("empty history", "No readings recorded for this metric yet."),
+    ];
+
+    for ((label, app), (expected_label, needle)) in extra_modal_and_error_states(candidate)
+        .into_iter()
+        .zip(expected)
+    {
+        assert_eq!(label, expected_label);
+        let (buffer, _) = preview::render(&app, 100, 40).unwrap();
+        let rendered = preview::text(&buffer);
+        assert!(
+            rendered.contains(needle),
+            "{label} missing expected text {needle:?}:\n{rendered}"
+        );
+    }
+}
+
+#[test]
+fn active_fetch_spinner_advances_in_compact_and_wide_layouts() {
+    for candidate in [theme::Theme::by_id("mono"), theme::Theme::default_theme()] {
+        for (width, height) in [(60, 24), (144, 46)] {
+            let frames: Vec<Buffer> = (0..4)
+                .map(|frame_no| {
+                    let mut fetching = preview::fixture(candidate, "compact");
+                    fetching.is_fetching = true;
+                    fetching.animation_frame = frame_no;
+                    let (buffer, _) = preview::render(&fetching, width, height).unwrap();
+                    assert_backgrounds(&buffer, candidate, "active fetch spinner");
+                    if candidate.id == "mono" {
+                        assert_mono_tty_safe(&buffer, &format!("fetching frame {frame_no}"), false);
+                    }
+                    buffer
+                })
+                .collect();
+
+            // Locate the spinner cell on the status bar (top 4 rows) as the cell
+            // whose rendered glyph advances across consecutive animation frames.
+            let changing_cells: Vec<(u16, u16)> = (0..4u16)
+                .flat_map(|y| (0..width).map(move |x| (x, y)))
+                .filter(|&(x, y)| {
+                    let first = frames[0][(x, y)].symbol();
+                    frames[1..].iter().any(|buf| buf[(x, y)].symbol() != first)
+                })
+                .collect();
+            assert_eq!(
+                changing_cells.len(),
+                1,
+                "{} / {width}x{height} expected one advancing spinner cell, found {changing_cells:?}",
+                candidate.id
+            );
+
+            let pos = changing_cells[0];
+            let glyphs: Vec<&str> = frames.iter().map(|buf| buf[pos].symbol()).collect();
+            if candidate.nerd_icons {
+                assert!(
+                    glyphs.iter().all(|g| g.chars().any(is_braille)),
+                    "{} / {width}x{height} expected Braille spinner glyphs, got {glyphs:?}",
+                    candidate.id
+                );
+                let unique: HashSet<&str> = glyphs.iter().copied().collect();
+                assert_eq!(
+                    unique.len(),
+                    4,
+                    "{} / {width}x{height} spinner did not advance across frames: {glyphs:?}",
+                    candidate.id
+                );
+            } else {
+                assert_eq!(
+                    glyphs,
+                    vec!["-", "\\", "|", "/"],
+                    "mono / {width}x{height} ASCII spinner did not cycle cleanly"
+                );
+            }
         }
     }
 }

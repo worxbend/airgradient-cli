@@ -10,7 +10,7 @@
 
 use crate::tui::{
     app::{PaletteOutcome, TuiApp, View},
-    runtime::event::RuntimeEvent,
+    runtime::event::ViewEvent,
 };
 
 /// What the loop should do after applying an event to the app model.
@@ -30,16 +30,8 @@ pub(super) enum EventOutcome {
 /// round matters: this used to be a match on the *event* with a nested match on
 /// `app.view` inside eleven of its arms, so adding a view meant finding and
 /// editing all eleven.
-pub(super) fn apply_view_event(event: RuntimeEvent, app: &mut TuiApp) -> EventOutcome {
-    // Non-input events (resizes, key releases, focus changes) must not cancel a
-    // half-typed `g` prefix.
-    let had_pending_g = if matches!(event, RuntimeEvent::Resize | RuntimeEvent::Ignored) {
-        app.pending_g
-    } else {
-        std::mem::take(&mut app.pending_g)
-    };
-
-    if let Some(outcome) = apply_global_event(event, app, had_pending_g) {
+pub(super) fn apply_view_event(event: ViewEvent, app: &mut TuiApp) -> EventOutcome {
+    if let Some(outcome) = apply_global_event(event, app) {
         return outcome;
     }
 
@@ -52,20 +44,15 @@ pub(super) fn apply_view_event(event: RuntimeEvent, app: &mut TuiApp) -> EventOu
     }
 }
 
-/// The events that mean the same thing in every view, plus the ones no view
-/// binds. `None` means "not a global event" and hands over to the view.
-fn apply_global_event(
-    event: RuntimeEvent,
-    app: &mut TuiApp,
-    had_pending_g: bool,
-) -> Option<EventOutcome> {
+/// The events that mean the same thing in every view. `None` hands the event
+/// to the active view handler below.
+fn apply_global_event(event: ViewEvent, app: &mut TuiApp) -> Option<EventOutcome> {
     match event {
-        RuntimeEvent::Quit => Some(EventOutcome::Quit),
-        RuntimeEvent::OpenPalette => {
+        ViewEvent::OpenPalette => {
             app.open_command_palette();
             Some(EventOutcome::Redraw)
         }
-        RuntimeEvent::ToggleThemeSettings => {
+        ViewEvent::ToggleThemeSettings => {
             if app.view == View::ThemeSettings {
                 app.close_theme_settings();
             } else {
@@ -73,7 +60,7 @@ fn apply_global_event(
             }
             Some(EventOutcome::Redraw)
         }
-        RuntimeEvent::ToggleConfigEditor => {
+        ViewEvent::ToggleConfigEditor => {
             if app.view == View::ConfigEditor {
                 app.close_config_editor();
             } else {
@@ -81,7 +68,7 @@ fn apply_global_event(
             }
             Some(EventOutcome::Redraw)
         }
-        RuntimeEvent::ToggleHistory => {
+        ViewEvent::ToggleHistory => {
             if app.view == View::History {
                 app.close_history();
             } else {
@@ -89,15 +76,15 @@ fn apply_global_event(
             }
             Some(EventOutcome::Redraw)
         }
-        RuntimeEvent::ToggleLeader => {
+        ViewEvent::ToggleLeader => {
             app.toggle_leader();
             Some(EventOutcome::Redraw)
         }
-        RuntimeEvent::Escape if app.leader_pending => {
+        ViewEvent::Escape if app.leader_pending => {
             app.cancel_leader();
             Some(EventOutcome::Redraw)
         }
-        RuntimeEvent::Escape => {
+        ViewEvent::Escape => {
             match app.view {
                 View::ThemeSettings => app.close_theme_settings(),
                 View::ConfigEditor if app.config_editor_editing.is_some() => {
@@ -110,52 +97,45 @@ fn apply_global_event(
             }
             Some(EventOutcome::Redraw)
         }
-        // The first `g` of `gg` only arms the prefix; the second reaches the
-        // view below as a jump-to-first.
-        RuntimeEvent::GPrefix if !had_pending_g => {
-            app.pending_g = true;
-            Some(EventOutcome::Unchanged)
-        }
-        RuntimeEvent::Resize => Some(EventOutcome::Redraw),
-        RuntimeEvent::Ignored | RuntimeEvent::DismissSplash => Some(EventOutcome::Unchanged),
-        // Handled by `LoopContext::handle_event`, which needs the clock, the
-        // scheduler, and the terminal's hit map.
-        RuntimeEvent::Refresh
-        | RuntimeEvent::IncreaseRefreshInterval
-        | RuntimeEvent::DecreaseRefreshInterval
-        | RuntimeEvent::LeaderKey(_)
-        | RuntimeEvent::MouseClick(_, _) => Some(EventOutcome::Unchanged),
-        _ => None,
+        ViewEvent::NavUp
+        | ViewEvent::NavDown
+        | ViewEvent::NavFirst
+        | ViewEvent::NavLast
+        | ViewEvent::NavHalfPage(_)
+        | ViewEvent::Confirm
+        | ViewEvent::PaletteChar(_)
+        | ViewEvent::PaletteBackspace
+        | ViewEvent::DeleteWordBefore
+        | ViewEvent::ClearLine => None,
     }
 }
 
-fn apply_theme_settings_event(event: RuntimeEvent, app: &mut TuiApp) -> EventOutcome {
+fn apply_theme_settings_event(event: ViewEvent, app: &mut TuiApp) -> EventOutcome {
     match event {
-        RuntimeEvent::NavUp => app.theme_cursor_up(),
-        RuntimeEvent::NavDown => app.theme_cursor_down(),
-        // A `GPrefix` reaching a view is the second `g` of `gg`.
-        RuntimeEvent::NavFirst | RuntimeEvent::GPrefix => app.theme_cursor_first(),
-        RuntimeEvent::NavLast => app.theme_cursor_last(),
-        RuntimeEvent::NavHalfPage(direction) => app.theme_cursor_half_page(direction),
-        RuntimeEvent::Confirm => app.confirm_theme_settings(),
+        ViewEvent::NavUp => app.theme_cursor_up(),
+        ViewEvent::NavDown => app.theme_cursor_down(),
+        ViewEvent::NavFirst => app.theme_cursor_first(),
+        ViewEvent::NavLast => app.theme_cursor_last(),
+        ViewEvent::NavHalfPage(direction) => app.theme_cursor_half_page(direction.as_sign()),
+        ViewEvent::Confirm => app.confirm_theme_settings(),
         _ => return EventOutcome::Unchanged,
     }
 
     EventOutcome::Redraw
 }
 
-fn apply_config_editor_event(event: RuntimeEvent, app: &mut TuiApp) -> EventOutcome {
+fn apply_config_editor_event(event: ViewEvent, app: &mut TuiApp) -> EventOutcome {
     match event {
-        RuntimeEvent::NavUp => app.config_editor_nav_up(),
-        RuntimeEvent::NavDown => app.config_editor_nav_down(),
-        RuntimeEvent::NavFirst | RuntimeEvent::GPrefix => app.config_editor_nav_first(),
-        RuntimeEvent::NavLast => app.config_editor_nav_last(),
-        RuntimeEvent::NavHalfPage(direction) => app.config_editor_half_page(direction),
-        RuntimeEvent::Confirm => app.config_editor_confirm(),
-        RuntimeEvent::PaletteChar(c) => app.config_editor_push_char(c),
-        RuntimeEvent::PaletteBackspace => app.config_editor_backspace(),
-        RuntimeEvent::DeleteWordBefore => app.config_editor_delete_word(),
-        RuntimeEvent::ClearLine => app.config_editor_clear_line(),
+        ViewEvent::NavUp => app.config_editor_nav_up(),
+        ViewEvent::NavDown => app.config_editor_nav_down(),
+        ViewEvent::NavFirst => app.config_editor_nav_first(),
+        ViewEvent::NavLast => app.config_editor_nav_last(),
+        ViewEvent::NavHalfPage(direction) => app.config_editor_half_page(direction.as_sign()),
+        ViewEvent::Confirm => app.config_editor_confirm(),
+        ViewEvent::PaletteChar(c) => app.config_editor_push_char(c),
+        ViewEvent::PaletteBackspace => app.config_editor_backspace(),
+        ViewEvent::DeleteWordBefore => app.config_editor_delete_word(),
+        ViewEvent::ClearLine => app.config_editor_clear_line(),
         _ => return EventOutcome::Unchanged,
     }
 
@@ -164,30 +144,30 @@ fn apply_config_editor_event(event: RuntimeEvent, app: &mut TuiApp) -> EventOutc
 
 /// The chart binds the same motions as the other modal views; here they move
 /// between metrics rather than between rows of a list.
-fn apply_history_event(event: RuntimeEvent, app: &mut TuiApp) -> EventOutcome {
+fn apply_history_event(event: ViewEvent, app: &mut TuiApp) -> EventOutcome {
     match event {
-        RuntimeEvent::NavUp => app.history_previous_metric(),
-        RuntimeEvent::NavDown => app.history_next_metric(),
-        RuntimeEvent::NavFirst | RuntimeEvent::GPrefix => app.history_first_metric(),
-        RuntimeEvent::NavLast => app.history_last_metric(),
-        RuntimeEvent::NavHalfPage(direction) => app.history_half_page(direction),
+        ViewEvent::NavUp => app.history_previous_metric(),
+        ViewEvent::NavDown => app.history_next_metric(),
+        ViewEvent::NavFirst => app.history_first_metric(),
+        ViewEvent::NavLast => app.history_last_metric(),
+        ViewEvent::NavHalfPage(direction) => app.history_half_page(direction.as_sign()),
         _ => return EventOutcome::Unchanged,
     }
 
     EventOutcome::Redraw
 }
 
-fn apply_command_palette_event(event: RuntimeEvent, app: &mut TuiApp) -> EventOutcome {
+fn apply_command_palette_event(event: ViewEvent, app: &mut TuiApp) -> EventOutcome {
     match event {
-        RuntimeEvent::Confirm => {
+        ViewEvent::Confirm => {
             if app.palette_submit() == PaletteOutcome::Quit {
                 return EventOutcome::Quit;
             }
         }
-        RuntimeEvent::PaletteChar(c) => app.palette_push_char(c),
-        RuntimeEvent::PaletteBackspace => app.palette_backspace(),
-        RuntimeEvent::DeleteWordBefore => app.palette_delete_word(),
-        RuntimeEvent::ClearLine => app.palette_clear_line(),
+        ViewEvent::PaletteChar(c) => app.palette_push_char(c),
+        ViewEvent::PaletteBackspace => app.palette_backspace(),
+        ViewEvent::DeleteWordBefore => app.palette_delete_word(),
+        ViewEvent::ClearLine => app.palette_clear_line(),
         _ => return EventOutcome::Unchanged,
     }
 

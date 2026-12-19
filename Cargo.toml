@@ -22,9 +22,11 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 tokio = { version = "1.42", features = ["macros", "rt-multi-thread", "sync", "time"] }
 url = "2.5"
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 assert_cmd = "2.0"
-libc = "0.2"
 portable-pty = "0.9"
 predicates = "3.1"
 tempfile = "3.14"

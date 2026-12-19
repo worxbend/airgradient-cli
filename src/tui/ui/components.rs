@@ -2,6 +2,7 @@
 
 use ratatui::{
     Frame,
+    buffer::CellDiffOption,
     layout::Rect,
     style::{Color, Style},
     symbols,
@@ -176,6 +177,24 @@ pub(super) fn dialog(frame: &mut Frame<'_>, area: Rect, spec: Dialog<'_>) -> Rec
 /// Keep the cursor visible without starting a viewport inside a wide grapheme.
 /// Cell-offset scrolling can round across that boundary and clip the final cell.
 pub(super) fn render_input(frame: &mut Frame<'_>, area: Rect, line: Line<'_>, style: Style) {
+    let clamped = area.intersection(frame.area());
+    if clamped.width == 0 || clamped.height == 0 {
+        return;
+    }
+
+    // Blank every cell in `area` with `style` before drawing so a shorter
+    // cropped tail cannot leave behind stale glyphs or wide-char continuation
+    // cells, without introducing `Clear`'s `Color::Reset` holes.
+    let buffer = frame.buffer_mut();
+    for y in clamped.top()..clamped.bottom() {
+        for x in clamped.left()..clamped.right() {
+            buffer[(x, y)]
+                .set_symbol(" ")
+                .set_diff_option(CellDiffOption::None)
+                .set_style(style);
+        }
+    }
+
     if line.width() <= usize::from(area.width) {
         frame.render_widget(Paragraph::new(line).style(style), area);
         return;
@@ -303,5 +322,47 @@ mod tests {
         let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
         assert!(text.contains("bad url next"), "{text:?}");
         assert!(!text.chars().any(char::is_control), "{text:?}");
+    }
+
+    #[test]
+    fn render_input_blanks_stale_cells_and_wide_continuations_without_reset_holes() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let theme = Theme::default_theme();
+        let style = theme.selected_style();
+        let expected_bg = style.bg.expect("selected bg");
+        let area = Rect::new(0, 0, 10, 1);
+
+        let mut terminal = Terminal::new(TestBackend::new(10, 1)).expect("terminal");
+        let mut frame_buffer = None;
+        terminal
+            .draw(|frame| {
+                // Pre-populate stale ASCII glyphs across the entire area.
+                frame.render_widget(
+                    Paragraph::new("ABCDEFGHIJ").style(theme.panel_style()),
+                    area,
+                );
+                // 4 wide CJK chars (8 cols) + 1-col cursor = 9 cols (1 short of width 10).
+                render_input(
+                    frame,
+                    area,
+                    Line::from(format!("prefix{}█", "界".repeat(8))),
+                    style,
+                );
+                frame_buffer = Some(frame.buffer_mut().clone());
+            })
+            .expect("render");
+
+        let buffer = frame_buffer.expect("captured frame buffer");
+        for x in [0u16, 2, 4, 6] {
+            assert_eq!(buffer[(x, 0)].symbol(), "界");
+            assert_eq!(buffer[(x + 1, 0)].symbol(), " ");
+            assert_eq!(buffer[(x, 0)].bg, expected_bg);
+            assert_eq!(buffer[(x + 1, 0)].bg, expected_bg);
+        }
+        assert_eq!(buffer[(8, 0)].symbol(), "█");
+        assert_eq!(buffer[(8, 0)].bg, expected_bg);
+        assert_eq!(buffer[(9, 0)].symbol(), " ");
+        assert_eq!(buffer[(9, 0)].bg, expected_bg);
     }
 }

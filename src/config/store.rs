@@ -22,6 +22,13 @@ use super::{
     lossy::{config_from_object_lossy, display_config_from_object},
 };
 
+/// Upper bound on `config.json` reads.
+///
+/// A real desktop config is a few hundred bytes; capping reads prevents an
+/// oversized file or special device (such as `--config /dev/zero`) from
+/// causing an unbounded allocation and OOM abort.
+pub(super) const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
+
 /// Reads the config strictly: any malformed field is an error.
 ///
 /// Use [`read_display_config`] instead when the caller should show a broken
@@ -105,13 +112,29 @@ fn open_config_file(path: &Path) -> Result<Option<fs::File>, ConfigError> {
 }
 
 fn read_open_file_to_string(file: &mut fs::File, path: &Path) -> Result<String, ConfigError> {
-    let mut contents = String::new();
-    file.read_to_string(&mut contents)
+    let mut bytes = Vec::new();
+    file.by_ref()
+        .take(MAX_CONFIG_BYTES + 1)
+        .read_to_end(&mut bytes)
         .map_err(|source| ConfigError::Read {
             path: path.to_path_buf(),
             source,
         })?;
-    Ok(contents)
+
+    if bytes.len() as u64 > MAX_CONFIG_BYTES {
+        return Err(ConfigError::Read {
+            path: path.to_path_buf(),
+            source: io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("config file exceeds maximum size of {MAX_CONFIG_BYTES} bytes"),
+            ),
+        });
+    }
+
+    String::from_utf8(bytes).map_err(|source| ConfigError::Read {
+        path: path.to_path_buf(),
+        source: io::Error::new(io::ErrorKind::InvalidData, source),
+    })
 }
 
 fn parse_config_object(contents: &str, path: &Path) -> Result<Map<String, Value>, ConfigError> {
