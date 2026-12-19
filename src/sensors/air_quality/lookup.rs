@@ -1,9 +1,11 @@
-//! Recursive JSON payload lookup with exact-before-fuzzy key matching.
+//! Breadth-first JSON payload lookup with exact-before-fuzzy key matching.
 //!
 //! Owns generic priority-ordered search across nested JSON objects and arrays,
 //! zero-allocation fuzzy key matching, and scalar decoders for booleans and
 //! domain-bounded numbers. It does not own AirGradient field alias lists,
 //! firmware display-switch policy, or [`super::SensorSnapshot`] assembly.
+
+use std::collections::VecDeque;
 
 use serde_json::{Map, Value};
 
@@ -16,7 +18,7 @@ pub(super) fn find_bool(value: &Value, wanted: &str) -> Option<bool> {
 }
 
 /// Finds the first number in `value` reachable under any of `keys` and within
-/// `bounds`, searching nested objects and arrays.
+/// `bounds`, searching nested objects and arrays level by level.
 pub(super) fn find_bounded_number(
     value: &Value,
     keys: &[&str],
@@ -26,8 +28,8 @@ pub(super) fn find_bounded_number(
 }
 
 /// Searches `key_groups` in priority order at each object level before
-/// descending into nested objects or arrays, returning the first number within
-/// `bounds` (with `-0.0` canonicalized to `0.0`).
+/// descending to deeper nested objects or arrays, returning the first number
+/// within `bounds` (with `-0.0` canonicalized to `0.0`).
 pub(super) fn find_bounded_number_in_groups(
     value: &Value,
     key_groups: &[&[&str]],
@@ -38,43 +40,64 @@ pub(super) fn find_bounded_number_in_groups(
     })
 }
 
-/// Searches `key_groups` in priority order at each object level before
-/// descending into nested objects or arrays, returning the first value
-/// accepted by `decode`.
+/// Searches `key_groups` in priority order across all objects at depth `d`
+/// before descending to depth `d + 1`, preserving array element order.
 fn find_in_groups<T>(
     value: &Value,
     key_groups: &[&[&str]],
     decode: impl Fn(&Value) -> Option<T> + Copy,
 ) -> Option<T> {
-    match value {
-        Value::Object(map) => key_groups
-            .iter()
-            .flat_map(|group| group.iter().copied())
-            .find_map(|wanted| find_in_map(map, wanted, decode))
-            .or_else(|| {
-                map.values()
-                    .filter(|child| matches!(child, Value::Object(_) | Value::Array(_)))
-                    .find_map(|child| find_in_groups(child, key_groups, decode))
-            }),
-        Value::Array(items) => items
-            .iter()
-            .find_map(|child| find_in_groups(child, key_groups, decode)),
-        _ => None,
+    let mut queue = VecDeque::from([value]);
+
+    while let Some(current) = queue.pop_front() {
+        match current {
+            Value::Object(map) => {
+                if let Some(found) = key_groups
+                    .iter()
+                    .find_map(|group| find_in_map_group(map, group, decode))
+                {
+                    return Some(found);
+                }
+                enqueue_containers(&mut queue, map.values());
+            }
+            Value::Array(items) => enqueue_containers(&mut queue, items.iter()),
+            _ => {}
+        }
     }
+
+    None
 }
 
-/// Prefers the exact canonical key before fuzzy siblings so ASCII-earlier
-/// variants (such as uppercase or punctuation spellings in `serde_json::Map`'s
-/// `BTreeMap`) cannot shadow the canonical field.
-fn find_in_map<T>(
+fn enqueue_containers<'a>(
+    queue: &mut VecDeque<&'a Value>,
+    children: impl Iterator<Item = &'a Value>,
+) {
+    queue.extend(children.filter(|child| matches!(child, Value::Object(_) | Value::Array(_))));
+}
+
+/// Checks every exact canonical key across `group` before falling back to
+/// fuzzy matches across `group`, so ASCII-earlier fuzzy siblings cannot shadow
+/// a canonical alias or invert declared alias precedence.
+fn find_in_map_group<T>(
+    map: &Map<String, Value>,
+    group: &[&str],
+    decode: impl Fn(&Value) -> Option<T> + Copy,
+) -> Option<T> {
+    group
+        .iter()
+        .find_map(|&wanted| map.get(wanted).and_then(decode))
+        .or_else(|| {
+            group
+                .iter()
+                .find_map(|&wanted| find_fuzzy_in_map(map, wanted, decode))
+        })
+}
+
+fn find_fuzzy_in_map<T>(
     map: &Map<String, Value>,
     wanted: &str,
     decode: impl Fn(&Value) -> Option<T> + Copy,
 ) -> Option<T> {
-    if let Some(found) = map.get(wanted).and_then(decode) {
-        return Some(found);
-    }
-
     map.iter()
         .filter(|(key, _)| key.as_str() != wanted && keys_match(wanted, key))
         .find_map(|(_, value)| decode(value))
@@ -105,6 +128,13 @@ fn value_as_number(value: &Value) -> Option<f64> {
     }
 }
 
+/// Restricts fuzzy matching to ASCII identifiers and benign separator
+/// punctuation so unit or operator suffixes (`℉`, `%`, `Δ`, `±`) cannot be
+/// silently stripped and misparsed as canonical readings.
+fn is_fuzzy_key_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.' | b' ')
+}
+
 /// Compares a wanted key against a payload key without heap allocation.
 ///
 /// Both the ASCII-alphanumeric lowercase stream and the ordered digit runs
@@ -112,7 +142,8 @@ fn value_as_number(value: &Value) -> Option<f64> {
 /// or `pm025`.
 fn keys_match(expected: &str, actual: &str) -> bool {
     actual.eq_ignore_ascii_case(expected)
-        || (normalized_bytes(expected).eq(normalized_bytes(actual))
+        || (actual.bytes().all(is_fuzzy_key_byte)
+            && normalized_bytes(expected).eq(normalized_bytes(actual))
             && NumericRuns::new(expected).eq(NumericRuns::new(actual)))
 }
 

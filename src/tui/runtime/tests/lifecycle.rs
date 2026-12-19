@@ -1,9 +1,8 @@
-//! Lifecycle invariants: URL switching/clearing mid-fetch, generation
-//! correlation, scheduler error/discard cleanup, drop-time task cancellation,
-//! off-loop history persistence, and error sanitization.
+//! Session lifecycle invariants: URL switching/clearing mid-fetch, startup
+//! state loading, off-loop history persistence, error sanitization, and
+//! [`RuntimeOptions`] construction.
 
-use std::collections::VecDeque;
-use std::time::SystemTime;
+use std::{path::PathBuf, time::SystemTime};
 
 use crate::{
     device::FetchSettings,
@@ -13,39 +12,6 @@ use crate::{
 };
 
 use super::*;
-
-fn second_url() -> DeviceUrl {
-    DeviceUrl::parse("http://192.168.1.202/").expect("second test URL should parse")
-}
-
-/// Worker that yields explicitly stamped completions (or injected recv errors)
-/// so scheduler generation-correlation and failure-cleanup tests can control
-/// each poll deterministically.
-#[derive(Default)]
-struct StampedFetcher {
-    calls: Vec<(FetchGeneration, DeviceUrl)>,
-    ready: VecDeque<Result<FetchCompletion, RuntimeError>>,
-    cancellations: usize,
-}
-
-impl MeasureFetchWorker for StampedFetcher {
-    fn start_fetch(&mut self, generation: FetchGeneration, base_url: DeviceUrl) {
-        self.calls.push((generation, base_url));
-    }
-
-    async fn recv_ready_fetch(&mut self) -> Result<Option<FetchCompletion>, RuntimeError> {
-        match self.ready.pop_front() {
-            Some(Ok(completion)) => Ok(Some(completion)),
-            Some(Err(error)) => Err(error),
-            None => Ok(None),
-        }
-    }
-
-    async fn cancel_fetch(&mut self) -> Result<(), RuntimeError> {
-        self.cancellations += 1;
-        Ok(())
-    }
-}
 
 #[tokio::test]
 async fn switching_url_via_palette_mid_fetch_cancels_old_request_and_fetches_new_device() {
@@ -76,16 +42,16 @@ async fn switching_url_via_palette_mid_fetch_cancels_old_request_and_fetches_new
     app.history_path = None;
 
     let mut shutdown = ShutdownSignal::never();
-    run_with_adapters_with_refresh_interval(
-        &mut terminal,
+    let mut clock = FakeClock::new(test_clock_start());
+    run_session(
         &mut app,
-        &mut fetcher,
-        AdapterRunOptions {
-            refresh_schedule_interval: Duration::from_secs(30),
-            show_splash: false,
-            history_writer: Some(&writer),
-            shutdown: &mut shutdown,
+        LoopAdapters {
+            terminal: &mut terminal,
+            fetcher: &mut fetcher,
+            clock: &mut clock,
         },
+        AdapterRunOptions::new(Duration::from_secs(30), &mut shutdown)
+            .with_history_writer(Some(&writer)),
     )
     .await
     .expect("runtime should switch URLs and quit cleanly");
@@ -166,96 +132,6 @@ async fn switching_url_while_idle_fetches_new_device_immediately() {
     );
 }
 
-#[tokio::test]
-async fn stale_generation_completion_is_discarded_while_newer_fetch_stays_in_flight() {
-    let url_a = configured_url();
-    let url_b = second_url();
-    let mut app = app(Some(url_a.clone()));
-    let mut fetcher = StampedFetcher::default();
-    let mut scheduler = FetchScheduler::default();
-
-    scheduler.request_refresh(&mut app, &mut fetcher);
-    scheduler
-        .cancel_pending_fetch(&mut app, &mut fetcher)
-        .await
-        .expect("cancel should succeed");
-
-    app.configured_url = Some(url_b.clone());
-    scheduler.request_refresh(&mut app, &mut fetcher);
-
-    // Inject a late completion from generation 1 while generation 2 is active.
-    fetcher.ready.push_back(Ok(FetchCompletion {
-        generation: FetchGeneration::from_raw(1),
-        result: Ok(successful_payload()),
-        duration: Duration::from_millis(10),
-        completed_at: SystemTime::UNIX_EPOCH + Duration::from_secs(60),
-    }));
-
-    assert_eq!(
-        scheduler
-            .apply_ready_results(&mut app, &mut fetcher, None)
-            .await
-            .expect("stale completion should be discarded"),
-        ApplyOutcome::default(),
-    );
-    assert_eq!(app.current_snapshot, None);
-    assert!(app.is_fetching, "generation 2 must remain in flight");
-
-    // Now generation 2 lands and is applied cleanly.
-    fetcher.ready.push_back(Ok(FetchCompletion {
-        generation: FetchGeneration::from_raw(2),
-        result: Ok(later_successful_payload()),
-        duration: Duration::from_millis(15),
-        completed_at: SystemTime::UNIX_EPOCH + Duration::from_secs(90),
-    }));
-
-    assert!(
-        scheduler
-            .apply_ready_results(&mut app, &mut fetcher, None)
-            .await
-            .expect("matching generation should apply")
-            .applied,
-    );
-    assert_eq!(
-        app.current_snapshot.as_ref().and_then(|s| s.aqi),
-        Some(55.0)
-    );
-    assert!(!app.is_fetching);
-}
-
-#[tokio::test]
-async fn background_measure_fetcher_aborts_active_task_on_drop() {
-    struct DropSignal(Option<tokio::sync::oneshot::Sender<()>>);
-
-    impl Drop for DropSignal {
-        fn drop(&mut self) {
-            if let Some(tx) = self.0.take() {
-                let _ = tx.send(());
-            }
-        }
-    }
-
-    let (dropped_tx, dropped_rx) = tokio::sync::oneshot::channel::<()>();
-    let handle = tokio::spawn(async move {
-        let _signal = DropSignal(Some(dropped_tx));
-        std::future::pending::<FetchCompletion>().await
-    });
-
-    let client = FetchSettings::default()
-        .build_client()
-        .expect("default client should build");
-    let fetcher = BackgroundMeasureFetcher::with_active_handle_for_test(client, handle);
-
-    // Give the spawned task one poll so its DropSignal guard is live.
-    tokio::task::yield_now().await;
-    drop(fetcher);
-
-    tokio::time::timeout(Duration::from_secs(1), dropped_rx)
-        .await
-        .expect("dropping BackgroundMeasureFetcher must abort its active task promptly")
-        .expect("drop signal should be delivered");
-}
-
 #[tokio::test(flavor = "current_thread")]
 async fn runtime_loop_records_history_via_background_writer_without_app_history_path() {
     let temp_dir = tempfile::tempdir().unwrap();
@@ -271,16 +147,16 @@ async fn runtime_loop_records_history_via_background_writer_without_app_history_
     assert_eq!(app.history_path, None);
 
     let mut shutdown = ShutdownSignal::never();
-    run_with_adapters_with_refresh_interval(
-        &mut terminal,
+    let mut clock = FakeClock::new(test_clock_start());
+    run_session(
         &mut app,
-        &mut fetcher,
-        AdapterRunOptions {
-            refresh_schedule_interval: Duration::from_secs(30),
-            show_splash: false,
-            history_writer: Some(&writer),
-            shutdown: &mut shutdown,
+        LoopAdapters {
+            terminal: &mut terminal,
+            fetcher: &mut fetcher,
+            clock: &mut clock,
         },
+        AdapterRunOptions::new(Duration::from_secs(30), &mut shutdown)
+            .with_history_writer(Some(&writer)),
     )
     .await
     .expect("runtime should finish cleanly");
@@ -314,15 +190,7 @@ async fn load_startup_state_resolves_config_and_restores_history() {
     )
     .unwrap();
 
-    let options = RuntimeOptions {
-        config_path,
-        history_path: Some(history_path),
-        record_path: None,
-        url_override: None,
-        refresh_override_secs: None,
-        theme_override: None,
-        fetch_settings: FetchSettings::default(),
-    };
+    let options = RuntimeOptions::new(config_path).with_history_paths(history_path, None);
 
     let (effective, restored) = load_startup_state(&options)
         .await
@@ -335,116 +203,43 @@ async fn load_startup_state_resolves_config_and_restores_history() {
     assert_eq!(restored[0].snapshot.aqi, Some(33.0));
 }
 
-#[tokio::test]
-async fn fetch_scheduler_clears_tracking_state_on_recv_error() {
-    let url = configured_url();
-    let mut app = app(Some(url.clone()));
-    let mut fetcher = StampedFetcher::default();
-    let mut scheduler = FetchScheduler::default();
+#[test]
+fn runtime_options_builder_populates_defaults_and_overrides() {
+    let defaults = RuntimeOptions::new("/tmp/config.json");
+    assert_eq!(defaults.config_path, PathBuf::from("/tmp/config.json"));
+    assert_eq!(defaults.history_path, None);
+    assert_eq!(defaults.record_path, None);
+    assert_eq!(defaults.url_override, None);
+    assert_eq!(defaults.refresh_override_secs, None);
+    assert_eq!(defaults.theme_override, None);
+    assert_eq!(defaults.fetch_settings, FetchSettings::default());
 
-    scheduler.request_refresh(&mut app, &mut fetcher);
-    // Coalesce a follow-up while the first request is in flight.
-    scheduler.request_refresh(&mut app, &mut fetcher);
-    assert!(app.is_fetching);
-    assert_eq!(fetcher.calls.len(), 1);
+    let custom_fetch = FetchSettings::new(Duration::from_secs(12));
+    let configured = RuntimeOptions::new("/tmp/config.json")
+        .with_history_paths(
+            PathBuf::from("/tmp/read.jsonl"),
+            PathBuf::from("/tmp/write.jsonl"),
+        )
+        .with_url_override("http://192.168.1.201".to_owned())
+        .with_refresh_override_secs(45)
+        .with_theme_override("nord".to_owned())
+        .with_fetch_settings(custom_fetch);
 
-    fetcher
-        .ready
-        .push_back(Err(RuntimeError::FetchTask("worker panicked".to_owned())));
-
-    let error = scheduler
-        .apply_ready_results(&mut app, &mut fetcher, None)
-        .await
-        .expect_err("recv error should propagate");
-    assert!(error.to_string().contains("worker panicked"));
-    assert!(
-        !app.is_fetching,
-        "is_fetching must be cleared on recv error"
-    );
-
-    // Because in_flight and follow_up_requested were cleared, a new refresh
-    // starts immediately as generation 2 and its completion does not kick off
-    // a stale generation 3 follow-up.
-    scheduler.request_refresh(&mut app, &mut fetcher);
     assert_eq!(
-        fetcher.calls,
-        vec![
-            (FetchGeneration::from_raw(1), url.clone()),
-            (FetchGeneration::from_raw(2), url),
-        ]
-    );
-    fetcher.ready.push_back(Ok(FetchCompletion {
-        generation: FetchGeneration::from_raw(2),
-        result: Ok(successful_payload()),
-        duration: Duration::from_millis(10),
-        completed_at: SystemTime::UNIX_EPOCH + Duration::from_secs(60),
-    }));
-    assert!(
-        scheduler
-            .apply_ready_results(&mut app, &mut fetcher, None)
-            .await
-            .expect("new fetch should complete cleanly")
-            .applied
+        configured.history_path,
+        Some(PathBuf::from("/tmp/read.jsonl"))
     );
     assert_eq!(
-        fetcher.calls.len(),
-        2,
-        "stale follow_up_requested must not fire after a prior recv error"
-    );
-}
-
-#[tokio::test]
-async fn fetch_scheduler_url_mismatch_discard_clears_coalesced_follow_up() {
-    let url_a = configured_url();
-    let url_b = second_url();
-    let mut app = app(Some(url_a.clone()));
-    let mut fetcher = StampedFetcher::default();
-    let mut scheduler = FetchScheduler::default();
-
-    scheduler.request_refresh(&mut app, &mut fetcher);
-    scheduler.request_refresh(&mut app, &mut fetcher); // sets follow_up_requested
-    app.set_configured_url(Some(url_b.clone()));
-
-    // Generation 1 finishes for url_a after url changed to url_b -> discarded.
-    fetcher.ready.push_back(Ok(FetchCompletion {
-        generation: FetchGeneration::from_raw(1),
-        result: Ok(successful_payload()),
-        duration: Duration::from_millis(10),
-        completed_at: SystemTime::UNIX_EPOCH + Duration::from_secs(60),
-    }));
-    assert!(
-        !scheduler
-            .apply_ready_results(&mut app, &mut fetcher, None)
-            .await
-            .expect("URL-mismatch completion should be discarded")
-            .applied
-    );
-    assert!(!app.is_fetching);
-
-    // Starting and completing a fetch for url_b must not inherit the discarded
-    // follow-up from url_a.
-    scheduler.request_refresh(&mut app, &mut fetcher);
-    fetcher.ready.push_back(Ok(FetchCompletion {
-        generation: FetchGeneration::from_raw(2),
-        result: Ok(later_successful_payload()),
-        duration: Duration::from_millis(10),
-        completed_at: SystemTime::UNIX_EPOCH + Duration::from_secs(90),
-    }));
-    assert!(
-        scheduler
-            .apply_ready_results(&mut app, &mut fetcher, None)
-            .await
-            .expect("url_b completion should apply")
-            .applied
+        configured.record_path,
+        Some(PathBuf::from("/tmp/write.jsonl"))
     );
     assert_eq!(
-        fetcher.calls,
-        vec![
-            (FetchGeneration::from_raw(1), url_a),
-            (FetchGeneration::from_raw(2), url_b),
-        ],
-        "coalesced follow-up from url_a must not trigger a spurious second fetch on url_b"
+        configured.url_override.as_deref(),
+        Some("http://192.168.1.201")
     );
+    assert_eq!(configured.refresh_override_secs, Some(45));
+    assert_eq!(configured.theme_override.as_deref(), Some("nord"));
+    assert_eq!(configured.fetch_settings, custom_fetch);
 }
 
 #[tokio::test]

@@ -14,6 +14,7 @@ use crate::{
         app::TuiApp,
         runtime::{
             RuntimeError,
+            config_io::ConfigIo,
             event::{LoopAction, RuntimeEvent, apply_hit, input_mode, resolve_loop_action},
             fetch::{FetchScheduler, MeasureFetchWorker},
             history_writer::HistoryWriter,
@@ -34,11 +35,22 @@ pub(super) const FETCH_RESULT_POLL_INTERVAL: Duration = Duration::from_millis(10
 /// [`TuiApp::is_animating`] holds.
 pub(super) const ANIMATION_FRAME_INTERVAL: Duration = Duration::from_millis(100);
 
+/// External seams driven by [`run_loop`] and [`super::run_session`].
+///
+/// Grouping the three injected adapters keeps session and loop constructors at
+/// three parameters instead of threading each trait object separately.
+pub(super) struct LoopAdapters<'a, T, F, C> {
+    pub(super) terminal: &'a mut T,
+    pub(super) fetcher: &'a mut F,
+    pub(super) clock: &'a mut C,
+}
+
 /// Startup options threaded into [`run_loop`].
 pub(super) struct LoopConfig<'a> {
     pub(super) initial_refresh_schedule_interval: Duration,
     pub(super) priming_event: Option<RuntimeEvent>,
     pub(super) history_writer: Option<&'a HistoryWriter>,
+    pub(super) config_io: Option<&'a ConfigIo>,
     pub(super) shutdown: &'a mut ShutdownSignal,
 }
 
@@ -49,10 +61,8 @@ pub(super) struct LoopConfig<'a> {
 /// that cancellation also fails, both errors are reported together rather
 /// than the later one replacing the one that actually ended the loop.
 pub(super) async fn run_loop<T, F, C>(
-    terminal: &mut T,
     app: &mut TuiApp,
-    fetcher: &mut F,
-    clock: &mut C,
+    adapters: LoopAdapters<'_, T, F, C>,
     config: LoopConfig<'_>,
 ) -> Result<(), RuntimeError>
 where
@@ -60,16 +70,8 @@ where
     F: MeasureFetchWorker,
     C: RuntimeClock,
 {
-    let mut loop_context = LoopContext::new(
-        terminal,
-        app,
-        fetcher,
-        clock,
-        config.shutdown,
-        config.initial_refresh_schedule_interval,
-        config.history_writer,
-    );
-    let result = loop_context.drive(config.priming_event).await;
+    let mut loop_context = LoopContext::new(app, adapters, config);
+    let result = loop_context.drive().await;
     let cancel_result = loop_context.cancel_pending_fetch().await;
 
     match (result, cancel_result) {
@@ -83,15 +85,21 @@ where
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum HandleOutcome {
-    Quit,
-    Redraw,
-    Unchanged,
+enum StepOutcome {
+    Continue,
+    Exit,
 }
 
 enum NextEvent {
     Event(RuntimeEvent),
     Timeout,
+    Shutdown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConfigDrainOutcome {
+    Idle,
+    Applied,
     Shutdown,
 }
 
@@ -107,10 +115,19 @@ struct LoopContext<'a, T, F, C> {
     fetcher: &'a mut F,
     clock: &'a mut C,
     shutdown: &'a mut ShutdownSignal,
+    priming_event: Option<RuntimeEvent>,
     fetch_scheduler: FetchScheduler,
     schedule: RefreshSchedule,
+    /// The interval and URL the scheduler was last told about. Compared
+    /// against, rather than assigned from, `app` every iteration, because
+    /// the schedule interval is allowed to differ at startup (tests hand
+    /// the loop a short schedule interval while the app displays the
+    /// configured one).
+    scheduled_app_interval: RefreshInterval,
+    scheduled_url: Option<DeviceUrl>,
     next_animation_at: Option<Instant>,
     history_writer: Option<&'a HistoryWriter>,
+    config_io: Option<&'a ConfigIo>,
 }
 
 impl<'a, T, F, C> LoopContext<'a, T, F, C>
@@ -120,96 +137,103 @@ where
     C: RuntimeClock,
 {
     fn new(
-        terminal: &'a mut T,
         app: &'a mut TuiApp,
-        fetcher: &'a mut F,
-        clock: &'a mut C,
-        shutdown: &'a mut ShutdownSignal,
-        initial_refresh_schedule_interval: Duration,
-        history_writer: Option<&'a HistoryWriter>,
+        adapters: LoopAdapters<'a, T, F, C>,
+        config: LoopConfig<'a>,
     ) -> Self {
-        let next_at = clock.now() + initial_refresh_schedule_interval;
+        let next_at = adapters.clock.now() + config.initial_refresh_schedule_interval;
+        let scheduled_app_interval = app.refresh_interval;
+        let scheduled_url = app.configured_url.clone();
 
         Self {
-            terminal,
+            terminal: adapters.terminal,
             app,
-            fetcher,
-            clock,
-            shutdown,
+            fetcher: adapters.fetcher,
+            clock: adapters.clock,
+            shutdown: config.shutdown,
+            priming_event: config.priming_event,
             fetch_scheduler: FetchScheduler::default(),
             schedule: RefreshSchedule {
-                interval: initial_refresh_schedule_interval,
+                interval: config.initial_refresh_schedule_interval,
                 next_at,
             },
+            scheduled_app_interval,
+            scheduled_url,
             next_animation_at: None,
-            history_writer,
+            history_writer: config.history_writer,
+            config_io: config.config_io,
         }
     }
 
-    async fn drive(&mut self, priming_event: Option<RuntimeEvent>) -> Result<(), RuntimeError> {
+    async fn drive(&mut self) -> Result<(), RuntimeError> {
         if self.shutdown.is_triggered().await {
             return Ok(());
         }
 
-        let mut pending_priming = match priming_event {
+        match self.priming_event {
             // A quit key or termination signal during splash exits immediately
             // without launching an initial HTTP fetch or flashing the dashboard.
             Some(RuntimeEvent::Quit) => return Ok(()),
             // A manual refresh during splash is satisfied once by the initial
             // fetch below rather than launching two back-to-back requests.
-            Some(RuntimeEvent::Refresh) => None,
-            other => other,
-        };
+            Some(RuntimeEvent::Refresh) => self.priming_event = None,
+            _ => {}
+        }
 
         self.start_refresh_if_configured().await?;
         self.draw()?;
 
-        // The interval and URL the scheduler was last told about. Compared
-        // against, rather than assigned from, `app` every iteration, because
-        // the schedule interval is allowed to differ at startup (tests hand
-        // the loop a short schedule interval while the app displays the
-        // configured one).
-        let mut scheduled_app_interval = self.app.refresh_interval;
-        let mut scheduled_url = self.app.configured_url.clone();
-
-        loop {
-            if self.tick_background_state().await? {
-                self.draw()?;
-            }
-
-            let poll_timeout = self.next_poll_timeout();
-
-            match self
-                .poll_next_event(&mut pending_priming, poll_timeout)
-                .await?
-            {
-                NextEvent::Shutdown => break,
-                NextEvent::Event(event) => {
-                    let needs_redraw = match self.handle_event(event).await? {
-                        HandleOutcome::Quit => break,
-                        HandleOutcome::Redraw => true,
-                        HandleOutcome::Unchanged => false,
-                    };
-
-                    // Reconcile URL/interval changes before drawing so the
-                    // screen never renders a transient pre-reconciliation frame
-                    // (such as `configured_url == None` with `is_fetching == true`)
-                    // or double-draws on URL switches.
-                    let reconciled = self
-                        .reconcile_config_changes(&mut scheduled_app_interval, &mut scheduled_url)
-                        .await?;
-
-                    if needs_redraw || reconciled {
-                        self.draw()?;
-                    }
-                }
-                NextEvent::Timeout => {}
-            }
-
-            self.refresh_if_due().await?;
-        }
+        while self.step().await? == StepOutcome::Continue {}
 
         Ok(())
+    }
+
+    async fn step(&mut self) -> Result<StepOutcome, RuntimeError> {
+        if self.tick_background_state().await? {
+            self.draw()?;
+        }
+
+        let poll_timeout = self.next_poll_timeout();
+        match self.poll_next_event(poll_timeout).await? {
+            NextEvent::Shutdown => return Ok(StepOutcome::Exit),
+            NextEvent::Event(event) => {
+                if self.apply_polled_event(event).await? == StepOutcome::Exit {
+                    return Ok(StepOutcome::Exit);
+                }
+            }
+            NextEvent::Timeout => {}
+        }
+
+        self.refresh_if_due().await?;
+        Ok(StepOutcome::Continue)
+    }
+
+    async fn apply_polled_event(
+        &mut self,
+        event: RuntimeEvent,
+    ) -> Result<StepOutcome, RuntimeError> {
+        let mut needs_redraw = match self.handle_event(event).await? {
+            EventOutcome::Quit => return Ok(StepOutcome::Exit),
+            EventOutcome::Redraw => true,
+            EventOutcome::Unchanged => false,
+        };
+
+        match self.execute_pending_config_ops().await? {
+            ConfigDrainOutcome::Shutdown => return Ok(StepOutcome::Exit),
+            ConfigDrainOutcome::Applied => needs_redraw = true,
+            ConfigDrainOutcome::Idle => {}
+        }
+
+        // Reconcile URL/interval changes before drawing so the screen never
+        // renders a transient pre-reconciliation frame (such as
+        // `configured_url == None` with `is_fetching == true`) or double-draws
+        // on URL switches.
+        let reconciled = self.reconcile_config_changes().await?;
+        if needs_redraw || reconciled {
+            self.draw()?;
+        }
+
+        Ok(StepOutcome::Continue)
     }
 
     /// Drains ready fetch completions, expires due alerts, and advances active
@@ -245,16 +269,12 @@ where
 
     /// Returns the next event to process, honoring any splash-priming event
     /// first and racing blocking terminal I/O against termination signals.
-    async fn poll_next_event(
-        &mut self,
-        pending_priming: &mut Option<RuntimeEvent>,
-        poll_timeout: Duration,
-    ) -> Result<NextEvent, RuntimeError> {
+    async fn poll_next_event(&mut self, poll_timeout: Duration) -> Result<NextEvent, RuntimeError> {
         if self.shutdown.is_triggered().await {
             return Ok(NextEvent::Shutdown);
         }
 
-        if let Some(event) = pending_priming.take() {
+        if let Some(event) = self.priming_event.take() {
             return Ok(NextEvent::Event(event));
         }
 
@@ -315,28 +335,24 @@ where
     /// Close). Changing or clearing the URL cancels any in-flight request for
     /// the old device immediately, resets the schedule, and starts a fresh
     /// fetch right away when a new URL is present.
-    async fn reconcile_config_changes(
-        &mut self,
-        scheduled_app_interval: &mut RefreshInterval,
-        scheduled_url: &mut Option<DeviceUrl>,
-    ) -> Result<bool, RuntimeError> {
+    async fn reconcile_config_changes(&mut self) -> Result<bool, RuntimeError> {
         let mut reconciled = false;
 
-        if self.app.refresh_interval != *scheduled_app_interval {
-            *scheduled_app_interval = self.app.refresh_interval;
-            self.schedule.interval = scheduled_app_interval.as_duration();
+        if self.app.refresh_interval != self.scheduled_app_interval {
+            self.scheduled_app_interval = self.app.refresh_interval;
+            self.schedule.interval = self.scheduled_app_interval.as_duration();
             let now = self.clock.now();
             self.schedule.restart_from(now);
             reconciled = true;
         }
 
-        if self.app.configured_url != *scheduled_url {
+        if self.app.configured_url != self.scheduled_url {
             self.cancel_pending_fetch().await?;
             self.app.clear_live_device_state();
-            *scheduled_url = self.app.configured_url.clone();
+            self.scheduled_url = self.app.configured_url.clone();
             let now = self.clock.now();
             self.schedule.restart_from(now);
-            if scheduled_url.is_some() {
+            if self.scheduled_url.is_some() {
                 self.start_refresh_if_configured().await?;
             }
             reconciled = true;
@@ -350,13 +366,13 @@ where
     }
 
     /// Applies one event, returning whether the loop should quit, redraw, or
-    /// leave the screen untouched. Drawing is deferred to `drive` so config
-    /// reconciliation completes before the frame is painted.
-    async fn handle_event(&mut self, event: RuntimeEvent) -> Result<HandleOutcome, RuntimeError> {
+    /// leave the screen untouched. Drawing is deferred to `apply_polled_event`
+    /// so config reconciliation completes before the frame is painted.
+    async fn handle_event(&mut self, event: RuntimeEvent) -> Result<EventOutcome, RuntimeError> {
         let outcome = match resolve_loop_action(event, self.app) {
-            LoopAction::Quit => HandleOutcome::Quit,
-            LoopAction::Redraw => HandleOutcome::Redraw,
-            LoopAction::Noop => HandleOutcome::Unchanged,
+            LoopAction::Quit => EventOutcome::Quit,
+            LoopAction::Redraw => EventOutcome::Redraw,
+            LoopAction::Noop => EventOutcome::Unchanged,
             // The timing-sensitive actions restart the refresh countdown from
             // the moment the key was handled, so a manual refresh or interval
             // change does not leave a stale deadline that fires again immediately.
@@ -364,30 +380,26 @@ where
                 let now = self.clock.now();
                 self.start_refresh_if_configured().await?;
                 self.schedule.restart_from(now);
-                HandleOutcome::Redraw
+                EventOutcome::Redraw
             }
             LoopAction::IncreaseRefreshInterval => {
                 self.adjust_refresh_interval(TuiApp::increase_refresh_interval);
-                HandleOutcome::Redraw
+                EventOutcome::Redraw
             }
             LoopAction::DecreaseRefreshInterval => {
                 self.adjust_refresh_interval(TuiApp::decrease_refresh_interval);
-                HandleOutcome::Redraw
+                EventOutcome::Redraw
             }
             LoopAction::MouseClick(column, row) => {
                 if let Some(target) = self.terminal.hit_test(column, row)
                     && apply_hit(self.app, target)
                 {
-                    HandleOutcome::Redraw
+                    EventOutcome::Redraw
                 } else {
-                    HandleOutcome::Unchanged
+                    EventOutcome::Unchanged
                 }
             }
-            LoopAction::View(view_event) => match apply_view_event(view_event, self.app) {
-                EventOutcome::Quit => HandleOutcome::Quit,
-                EventOutcome::Redraw => HandleOutcome::Redraw,
-                EventOutcome::Unchanged => HandleOutcome::Unchanged,
-            },
+            LoopAction::View(view_event) => apply_view_event(view_event, self.app),
         };
 
         Ok(outcome)
@@ -439,6 +451,30 @@ where
             self.schedule.restart_from(now);
         }
         Ok(())
+    }
+
+    /// Runs any deferred config-file reads/writes recorded by the last event
+    /// off the Tokio event-loop thread, racing each operation against
+    /// termination signals so shutdown never stalls behind slow disk I/O.
+    async fn execute_pending_config_ops(&mut self) -> Result<ConfigDrainOutcome, RuntimeError> {
+        let Some(config_io) = self.config_io else {
+            return Ok(ConfigDrainOutcome::Idle);
+        };
+        let ops = self.app.take_pending_config_ops();
+        if ops.is_empty() {
+            return Ok(ConfigDrainOutcome::Idle);
+        }
+
+        for op in ops {
+            let result = tokio::select! {
+                biased;
+                () = self.shutdown.wait() => return Ok(ConfigDrainOutcome::Shutdown),
+                completed = config_io.execute(op) => completed?,
+            };
+            self.app.apply_config_op_result(result);
+        }
+
+        Ok(ConfigDrainOutcome::Applied)
     }
 
     async fn cancel_pending_fetch(&mut self) -> Result<(), RuntimeError> {

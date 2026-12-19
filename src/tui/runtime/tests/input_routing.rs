@@ -342,11 +342,7 @@ async fn mouse_clicks_ignore_mismatched_views_and_skip_no_op_redraws() {
     assert_eq!(mismatch_app.theme_cursor(), 0);
     assert_eq!(mismatch_app.theme, theme::Theme::default_theme());
     assert_eq!(
-        mismatch_terminal
-            .calls
-            .iter()
-            .filter(|call| **call == RuntimeCall::Draw)
-            .count(),
+        mismatch_terminal.draw_count(),
         1,
         "mismatched hit target must not trigger a redraw"
     );
@@ -365,11 +361,7 @@ async fn mouse_clicks_ignore_mismatched_views_and_skip_no_op_redraws() {
         .expect("loop should finish cleanly");
 
     assert_eq!(
-        noop_terminal
-            .calls
-            .iter()
-            .filter(|call| **call == RuntimeCall::Draw)
-            .count(),
+        noop_terminal.draw_count(),
         2,
         "initial draw plus open-picker draw only; no-op click must not redraw"
     );
@@ -391,11 +383,7 @@ async fn mouse_clicks_ignore_mismatched_views_and_skip_no_op_redraws() {
 
     assert_eq!(editing_app.config_field_cursor(), 0);
     assert_eq!(
-        editing_terminal
-            .calls
-            .iter()
-            .filter(|call| **call == RuntimeCall::Draw)
-            .count(),
+        editing_terminal.draw_count(),
         3,
         "initial draw, open config editor, begin edit — click while editing must not redraw"
     );
@@ -412,12 +400,11 @@ async fn idle_resize_redraws_without_mutating_state_or_clearing_pending_g() {
         .await
         .expect("idle resize loop should finish cleanly");
 
-    let idle_draws = idle_terminal
-        .calls
-        .iter()
-        .filter(|call| **call == RuntimeCall::Draw)
-        .count();
-    assert_eq!(idle_draws, 2, "initial draw plus resize redraw");
+    assert_eq!(
+        idle_terminal.draw_count(),
+        2,
+        "initial draw plus resize redraw"
+    );
     assert_eq!(idle_app.view, View::Dashboard);
 
     // Non-input events (`Resize`, `Ignored`) between the two `g` presses of

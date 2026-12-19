@@ -2,8 +2,9 @@
 //! which mode.
 //!
 //! Kept apart from the loop that consumes these so the key bindings in
-//! [`super::terminal`] and the handlers in [`super::event_loop`] can be read
-//! against one shared definition.
+//! [`super::keymap`], the pure view handlers in [`super::view_events`], and
+//! the loop actions in [`super::event_loop`] can all be read against one
+//! shared definition.
 //!
 //! Bindings follow vim, and AstroNvim where it has a convention: `j`/`k` and
 //! arrows move, `gg`/`G` jump to the ends, `<C-d>`/`<C-u>` scroll a half page,

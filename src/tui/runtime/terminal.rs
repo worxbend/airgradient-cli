@@ -1,11 +1,12 @@
-//! The crossterm/ratatui terminal adapter, plus the key-to-event mapping.
+//! The crossterm/ratatui terminal adapter and raw-mode session owner.
 //!
 //! [`TerminalRuntime`] is the seam the event loop is written against;
 //! [`CrosstermRuntime`] is the only production implementation, and
-//! [`TerminalSession`] owns the raw-mode/alternate-screen state that must be
-//! undone in the right order no matter how the process leaves the loop.
-//! Teardown step ordering, RAII setup rollback, and the panic hook live in
-//! [`super::terminal_teardown`].
+//! [`TerminalSession`] owns the raw-mode/alternate-screen/mouse-capture
+//! session plus hit-map updates on draw. Key and mouse bindings live in
+//! [`super::keymap`], the dedicated OS input-reader thread lives in
+//! [`super::terminal_input`], and teardown step ordering, RAII setup rollback,
+//! and the panic hook live in [`super::terminal_teardown`].
 
 use std::{
     io::{self, Stdout},
@@ -13,7 +14,7 @@ use std::{
 };
 
 use crossterm::{
-    event::{self, DisableMouseCapture, EnableMouseCapture, Event, KeyEventKind},
+    event::{DisableMouseCapture, EnableMouseCapture, Event, KeyEventKind},
     execute,
     terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
 };
@@ -28,18 +29,11 @@ use super::{
     RuntimeError,
     event::{InputMode, RuntimeEvent},
     keymap,
+    terminal_input::TerminalInput,
     terminal_teardown::{
-        active_terminal_state, cleanup_failed_terminal_setup, install_panic_hook,
-        sync_active_terminal_state,
+        SetupGuard, TerminalCleanupStep, TerminalState, active_terminal_state, install_panic_hook,
+        rollback_active_terminal_setup, run_cleanup_steps, sync_active_terminal_state,
     },
-};
-
-pub(super) use super::terminal_teardown::{
-    SetupGuard, TerminalCleanupStep, TerminalState, run_cleanup_steps,
-};
-#[cfg(test)]
-pub(super) use super::terminal_teardown::{
-    sync_terminal_state_to, take_terminal_state_from, terminal_cleanup_steps,
 };
 
 pub(super) trait TerminalRuntime {
@@ -78,14 +72,11 @@ impl TerminalRuntime for CrosstermRuntime {
     }
 
     async fn poll_event(&mut self, timeout: Duration) -> Result<bool, RuntimeError> {
-        blocking_terminal_call(move || event::poll(timeout)).await
+        self.session_mut()?.poll_event(timeout).await
     }
 
     async fn read_event(&mut self, mode: InputMode) -> Result<RuntimeEvent, RuntimeError> {
-        Ok(map_crossterm_event(
-            blocking_terminal_call(event::read).await?,
-            mode,
-        ))
+        self.session_mut()?.read_event(mode).await
     }
 
     fn cleanup(&mut self) -> Result<(), RuntimeError> {
@@ -118,21 +109,6 @@ pub(super) fn map_crossterm_event(event: Event, mode: InputMode) -> RuntimeEvent
     }
 }
 
-/// Runs a blocking crossterm call off the async executor. `event::poll` and
-/// `event::read` park the thread, which would stall the fetch tasks sharing a
-/// current-thread runtime.
-pub(super) async fn blocking_terminal_call<T>(
-    call: impl FnOnce() -> io::Result<T> + Send + 'static,
-) -> Result<T, RuntimeError>
-where
-    T: Send + 'static,
-{
-    tokio::task::spawn_blocking(call)
-        .await
-        .map_err(|error| io::Error::other(format!("terminal task failed: {error}")))?
-        .map_err(RuntimeError::from)
-}
-
 impl CrosstermRuntime {
     fn session_mut(&mut self) -> Result<&mut TerminalSession, RuntimeError> {
         self.session
@@ -160,6 +136,9 @@ impl CrosstermRuntime {
 struct TerminalSession {
     terminal: Terminal<CrosstermBackend<Stdout>>,
     state: TerminalState,
+    /// Dedicated input-reader thread stopped *before* `disable_raw_mode()` so
+    /// crossterm's reader lock never races with termios restoration.
+    input: Option<TerminalInput>,
     /// Click targets from the most recent frame, used to resolve mouse
     /// coordinates back to the row the user clicked.
     hits: HitMap,
@@ -181,6 +160,7 @@ impl TerminalSession {
         Self {
             terminal,
             state: TerminalState::NONE,
+            input: None,
             hits: HitMap::default(),
         }
     }
@@ -199,14 +179,7 @@ impl TerminalSession {
         sync_active_terminal_state(initial_state);
 
         let mut guard = SetupGuard::new(initial_state, |state| {
-            // If unwinding after the panic hook already restored the terminal,
-            // avoid re-emitting escape sequences on top of the panic output.
-            if std::thread::panicking() && active_terminal_state() == TerminalState::NONE {
-                return;
-            }
-            let mut stdout = io::stdout();
-            cleanup_failed_terminal_setup(&mut stdout, state);
-            sync_active_terminal_state(TerminalState::NONE);
+            rollback_active_terminal_setup(state, std::thread::panicking());
         });
 
         let mut stdout = io::stdout();
@@ -222,13 +195,35 @@ impl TerminalSession {
 
         let backend = CrosstermBackend::new(stdout);
         let terminal = Terminal::new(backend)?;
+        let input = TerminalInput::spawn()?;
         let state = guard.disarm();
 
         Ok(Self {
             terminal,
             state,
+            input: Some(input),
             hits: HitMap::default(),
         })
+    }
+
+    async fn poll_event(&mut self, timeout: Duration) -> Result<bool, RuntimeError> {
+        self.input_mut()?.poll_event(timeout).await
+    }
+
+    async fn read_event(&mut self, mode: InputMode) -> Result<RuntimeEvent, RuntimeError> {
+        self.input_mut()?.read_event(mode).await
+    }
+
+    fn input_mut(&mut self) -> Result<&mut TerminalInput, RuntimeError> {
+        self.input
+            .as_mut()
+            .ok_or_else(|| io::Error::other("terminal input worker was not initialized").into())
+    }
+
+    fn stop_input(&mut self) {
+        if let Some(mut input) = self.input.take() {
+            input.stop();
+        }
     }
 
     fn draw(&mut self, app: &TuiApp) -> Result<(), RuntimeError> {
@@ -242,6 +237,9 @@ impl TerminalSession {
     /// reports the first error. Stopping at the first failure would strand the
     /// terminal in a worse state than finishing the teardown.
     fn restore(&mut self) -> Result<(), RuntimeError> {
+        // Stop the input thread before `disable_raw_mode()` so crossterm's
+        // internal event reader never races with termios restoration.
+        self.stop_input();
         if self.state == TerminalState::NONE {
             return Ok(());
         }
@@ -262,16 +260,19 @@ impl TerminalSession {
 }
 
 /// Last line of defense: a panic unwinding past the runtime still restores
-/// the terminal when the panic hook has not already done so, because `restore`
+/// any terminal step the panic hook did not already undo, because `restore`
 /// is idempotent through its own flags.
 impl Drop for TerminalSession {
     fn drop(&mut self) {
+        self.stop_input();
         if self.state == TerminalState::NONE {
             return;
         }
-        if std::thread::panicking() && active_terminal_state() == TerminalState::NONE {
-            self.state = TerminalState::NONE;
-            return;
+        if std::thread::panicking() {
+            self.state = self.state.intersect(active_terminal_state());
+            if self.state == TerminalState::NONE {
+                return;
+            }
         }
         let _ = self.restore();
     }

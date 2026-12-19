@@ -130,10 +130,6 @@ const FOOTER_HEIGHT: u16 = 3;
 /// around the message and the hint beneath it.
 const ERROR_PANEL_HEIGHT: u16 = 5;
 
-/// Least the dashboard itself may be squeezed to before the surrounding bands
-/// stop giving way. Below this there is no room for a card and its gauge.
-const MIN_DASHBOARD_HEIGHT: u16 = 10;
-
 /// Renders one frame of whatever screen the app is currently showing.
 ///
 /// Screens are mutually exclusive and checked in priority order: splash wins
@@ -191,7 +187,7 @@ pub fn draw_with_hits_at(frame: &mut Frame<'_>, app: &TuiApp, hits: &mut HitMap,
             render_dashboard_screen(frame, area, app, now);
 
             // Drawn last so the which-key popup sits above the dashboard.
-            if app.leader_pending {
+            if app.leader_pending && app.view == View::Dashboard {
                 leader::render_leader_popup(frame, area, app);
             }
         }
@@ -204,6 +200,12 @@ pub fn draw_with_hits_at(frame: &mut Frame<'_>, app: &TuiApp, hits: &mut HitMap,
 }
 
 /// Dashboard bands keep their geometry while dialogs float above the readings.
+///
+/// Fixed chrome heights (status, optional error panel, and footer) are
+/// satisfied before the dashboard absorbs the remaining rows via
+/// `Constraint::Fill(1)`. Using `Constraint::Min` here outweighs
+/// `Constraint::Length` in ratatui 0.30 and crushes a 3-row chrome band at
+/// 36x20 when an error panel is active (`3 + 10 + 5 + 3 = 21 > 20`).
 fn render_dashboard_screen(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, now: SystemTime) {
     let has_error = app.current_error.is_some();
     let side_gap = widget_gap(area);
@@ -227,7 +229,7 @@ fn render_dashboard_screen(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, now:
         .constraints([
             Constraint::Length(STATUS_LINE_HEIGHT),
             Constraint::Length(band_gap),
-            Constraint::Min(MIN_DASHBOARD_HEIGHT),
+            Constraint::Fill(1),
             Constraint::Length(if has_error { band_gap } else { 0 }),
             Constraint::Length(if has_error { ERROR_PANEL_HEIGHT } else { 0 }),
             Constraint::Length(band_gap),

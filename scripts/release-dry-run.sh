@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 
 set -euo pipefail
+unset CDPATH
 
 DEFAULT_TARGET="x86_64-unknown-linux-gnu"
 SUPPORTED_TARGETS=(
@@ -105,7 +106,7 @@ else
   BINARY_OVERRIDE_PATH=""
 fi
 
-cd "$REPO_ROOT"
+cd -- "$REPO_ROOT"
 
 [[ -f "LICENSE" ]] || fail "missing checked-in LICENSE at $REPO_ROOT/LICENSE"
 [[ -f "Cargo.toml" ]] || fail "missing Cargo.toml at $REPO_ROOT/Cargo.toml"
@@ -156,9 +157,6 @@ else
 fi
 
 ARTIFACT_NAME="$BIN_NAME-v$VERSION-$TARGET.tar.gz"
-OUTPUT_DIR_ABS="$(mkdir -p -- "$OUTPUT_DIR_PATH" && cd -- "$OUTPUT_DIR_PATH" && pwd)"
-ARTIFACT_PATH="$OUTPUT_DIR_ABS/$ARTIFACT_NAME"
-CHECKSUMS_PATH="$OUTPUT_DIR_ABS/SHA256SUMS"
 STAGING_DIR="$(mktemp -d)"
 
 cleanup() {
@@ -166,15 +164,28 @@ cleanup() {
 }
 trap cleanup EXIT HUP INT TERM
 
-cp -- "$BINARY_PATH" "$STAGING_DIR/$BIN_NAME"
-cp -- "LICENSE" "$STAGING_DIR/LICENSE"
+PAYLOAD_DIR="$STAGING_DIR/payload"
+mkdir -p -- "$PAYLOAD_DIR"
+cp -- "$BINARY_PATH" "$PAYLOAD_DIR/$BIN_NAME"
+cp -- "LICENSE" "$PAYLOAD_DIR/LICENSE"
 
-tar -C "$STAGING_DIR" -cz -- "$BIN_NAME" "LICENSE" >"$ARTIFACT_PATH"
+STAGED_ARTIFACT="$STAGING_DIR/$ARTIFACT_NAME"
+STAGED_CHECKSUMS="$STAGING_DIR/SHA256SUMS"
+
+tar -C "$PAYLOAD_DIR" -cz -- "$BIN_NAME" "LICENSE" >"$STAGED_ARTIFACT"
 
 (
-  cd "$OUTPUT_DIR_ABS"
-  "${CHECKSUM_CMD[@]}" "$ARTIFACT_NAME" >"$CHECKSUMS_PATH"
+  cd -- "$STAGING_DIR"
+  "${CHECKSUM_CMD[@]}" "$ARTIFACT_NAME" >"$STAGED_CHECKSUMS"
 )
+
+mkdir -p -- "$OUTPUT_DIR_PATH"
+OUTPUT_DIR_ABS="$(cd -- "$OUTPUT_DIR_PATH" && pwd)"
+ARTIFACT_PATH="$OUTPUT_DIR_ABS/$ARTIFACT_NAME"
+CHECKSUMS_PATH="$OUTPUT_DIR_ABS/SHA256SUMS"
+
+mv -- "$STAGED_ARTIFACT" "$ARTIFACT_PATH"
+mv -- "$STAGED_CHECKSUMS" "$CHECKSUMS_PATH"
 
 printf 'Staged release dry run artifact: %s\n' "$ARTIFACT_PATH"
 printf 'Staged release dry run checksums: %s\n' "$CHECKSUMS_PATH"

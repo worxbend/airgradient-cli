@@ -37,10 +37,10 @@ pub(super) fn render(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     ])
     .areas(inner);
 
-    let safe_input = sanitize_terminal_text(&app.palette_input).into_owned();
+    let safe_input = sanitize_terminal_text(&app.palette_input);
     let line = Line::from(vec![
         Span::styled(": ", theme.key_style()),
-        Span::styled(safe_input, theme.value_style()),
+        Span::styled(safe_input.as_ref(), theme.value_style()),
         Span::styled(
             if theme.nerd_icons { "▎" } else { "_" },
             theme.title_style(),
@@ -48,7 +48,7 @@ pub(super) fn render(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     ]);
     components::render_input(frame, input, line, theme.selected_style());
 
-    let query = app.palette_input.split_whitespace().next().unwrap_or("");
+    let query = safe_input.split_whitespace().next().unwrap_or("");
     let narrow = reference.width < 48;
     let rows = COMMAND_SPECS
         .iter()
@@ -151,6 +151,14 @@ mod tests {
         assert!(output.contains("http://host"), "{output}");
         assert!(!output.contains('\x1b'), "{output:?}");
         assert!(!output.contains("ZGF0YQ=="), "{output}");
+    }
+
+    #[test]
+    fn palette_filtering_uses_sanitized_input_so_display_and_matches_agree() {
+        let output = render_palette("\x1b[31murl");
+        assert!(output.contains(": url"), "{output}");
+        assert!(output.contains("url <URL>"), "{output}");
+        assert!(!output.contains("Return to your terminal"), "{output}");
     }
 
     #[test]

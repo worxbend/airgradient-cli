@@ -114,7 +114,10 @@ fn render_compact_dashboard(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         .spacing(vertical_gap(area))
         .constraints([
             Constraint::Length(AQI_PANEL_HEIGHT + sparkline_rows),
-            Constraint::Min(3),
+            // Allow the grid to yield below one cell height so a 9-row
+            // dashboard (36x20 with an active error panel) keeps the 7-row AQI
+            // panel intact while `render_metric_grid` cleanly skips rows.
+            Constraint::Min(0),
         ])
         .split(area);
 

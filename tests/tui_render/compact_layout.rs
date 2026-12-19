@@ -268,3 +268,44 @@ fn renders_long_fetch_error_with_last_success_on_narrow_width() {
     assert!(output.output.contains("AQI"));
     assert!(output.output.contains("42"));
 }
+
+#[test]
+fn renders_minimum_36x20_with_active_error_without_crushing_chrome_or_aqi() {
+    let mut app = app(Some(device_url()));
+    app.finish_fetch_success(
+        populated_snapshot(),
+        Duration::from_millis(110),
+        fixed_now(),
+    );
+    app.finish_fetch_failure(
+        "failed to fetch http://192.168.1.201/measures/current: connection timed out after local retry",
+        Duration::from_millis(250),
+    );
+
+    let output = render_at(&app, 36, 20);
+
+    assert_nonblank(&output);
+    assert_region_contains(&output, "top bar", 0, 0, 36, 3, "AirGradient");
+    assert_region_contains(&output, "AQI panel", 0, 3, 36, 7, "Air Quality");
+    assert_region_contains(&output, "AQI panel", 0, 3, 36, 7, "AQI 42");
+    assert_region_contains(&output, "AQI panel", 0, 3, 36, 7, "Good");
+    assert!(
+        output.lines[9].starts_with('╰') && output.lines[9].ends_with('╯'),
+        "AQI panel bottom border was clipped at 36x20 with active error:\n{}",
+        output.output
+    );
+
+    assert_region_contains(&output, "error panel", 0, 12, 36, 5, "Current Error");
+    assert_region_contains(&output, "error panel", 0, 12, 36, 5, "ERROR");
+    assert_region_contains(&output, "error panel", 0, 12, 36, 5, "r retry");
+    assert_region_contains(&output, "error panel", 0, 12, 36, 5, "c configure");
+
+    assert_region_contains(&output, "footer", 0, 17, 36, 3, "r refresh");
+    assert_region_contains(&output, "footer", 0, 17, 36, 3, "q quit");
+    assert_region_contains(&output, "footer", 0, 17, 36, 3, "Esc quit");
+    assert!(
+        output.lines[17].starts_with('╭') && output.lines[19].ends_with('╯'),
+        "footer borders were crushed at 36x20 with active error:\n{}",
+        output.output
+    );
+}

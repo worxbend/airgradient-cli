@@ -7,7 +7,10 @@
 
 use serde_json::{Map, Value};
 
-use crate::device_url::{DeviceUrl, redact_userinfo};
+use crate::{
+    device_url::{DeviceUrl, redact_userinfo},
+    terminal_text::{format_error_chain, sanitize_terminal_text},
+};
 
 use super::{
     Config, DEFAULT_REFRESH_INTERVAL_SECS, DisplayConfig, MAX_REFRESH_INTERVAL_SECS,
@@ -100,12 +103,15 @@ fn normalize_parsed_url(server_url: Option<String>, warnings: &mut Vec<String>) 
     match DeviceUrl::parse(&server_url) {
         Ok(normalized) => Some(normalized.as_str().to_owned()),
         Err(error) => {
-            // Redact userinfo before emitting the warning so a hand-edited
-            // credentialed URL does not leak into stderr or TUI error panels,
+            // Redact userinfo and strip terminal escapes from the URL and error
+            // chain separately so a hand-edited credentialed or escape-bearing
+            // URL cannot leak secrets or truncate the normalization diagnostic,
             // while still preserving the stored value on `Config::server_url`.
             let redacted = redact_userinfo(&server_url);
+            let display_url = sanitize_terminal_text(&redacted);
+            let reason = format_error_chain(&error);
             warnings.push(format!(
-                "stored server_url `{redacted}` could not be normalized: {error}"
+                "stored server_url `{display_url}` could not be normalized: {reason}"
             ));
             Some(server_url)
         }

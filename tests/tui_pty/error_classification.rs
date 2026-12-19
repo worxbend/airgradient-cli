@@ -3,7 +3,11 @@
 //! Hosted in one integration-test crate so these checks run once per workspace
 //! test run rather than once per crate that includes `tests/common`.
 
-use std::{io, net::TcpStream, thread, time::Duration};
+use std::{
+    io::{self, Write},
+    net::{Shutdown, TcpStream},
+    time::Duration,
+};
 
 use crate::common::{
     http_server::{ServerResponse, TestServer},
@@ -181,16 +185,29 @@ fn skipped_run_result_only_carries_unavailable_pty_support() {
 #[test]
 fn test_server_ignores_empty_eof_connections_without_recording_empty_path() {
     let server = TestServer::start(ServerResponse::Success).expect("local server should start");
-    let stream = TcpStream::connect(server.addr()).expect("TCP connect should succeed");
-    drop(stream);
+    let empty_stream = TcpStream::connect(server.addr()).expect("TCP connect should succeed");
+    drop(empty_stream);
 
-    // Give the accept loop a moment to process the closed socket.
-    thread::sleep(Duration::from_millis(50));
+    // Send a real follow-up request on the single-threaded accept loop as a
+    // happens-before barrier so the closed EOF connection is guaranteed to have
+    // been accepted and ignored before asserting on recorded paths.
+    let mut probe_stream =
+        TcpStream::connect(server.addr()).expect("follow-up TCP connect should succeed");
+    probe_stream
+        .write_all(b"GET /measures/current HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .expect("probe request should write");
+    probe_stream.flush().expect("probe request should flush");
+    let _ = probe_stream.shutdown(Shutdown::Write);
 
     assert!(
-        server.paths().is_empty(),
-        "EOF connection should not record an empty path: {:?}",
+        server.wait_for_current_count(1, Duration::from_secs(2)),
+        "follow-up request was not observed; recorded paths: {:?}",
         server.paths()
     );
-    assert_eq!(server.current_count(), 0);
+    assert_eq!(
+        server.paths(),
+        vec!["/measures/current".to_owned()],
+        "EOF connection should not record an empty path before the follow-up request"
+    );
+    assert_eq!(server.current_count(), 1);
 }

@@ -82,15 +82,19 @@ impl Config {
         DeviceUrl::parse_optional(self.server_url.as_deref())
     }
 
-    /// Returns a clone with any embedded credentials in `server_url` masked so
+    /// Returns a copy with any embedded credentials in `server_url` masked so
     /// hand-edited URLs cannot leak passwords into CLI output or JSON.
     pub fn redacted_for_display(&self) -> Self {
-        let mut redacted = self.clone();
-        redacted.server_url = redacted
-            .server_url
-            .as_deref()
-            .map(crate::device_url::redact_userinfo);
-        redacted
+        Self {
+            server_url: self
+                .server_url
+                .as_deref()
+                .map(crate::device_url::redact_userinfo),
+            refresh_interval: self.refresh_interval,
+            notifications_enabled: self.notifications_enabled,
+            start_minimized: self.start_minimized,
+            theme: self.theme.clone(),
+        }
     }
 }
 

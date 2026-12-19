@@ -62,11 +62,12 @@ fn render_compact_status_line(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, n
     // rather than trying to thread an animated glyph through a `Line`. The
     // cell is only taken while a fetch is in flight; the rest of the time the
     // text simply has it.
+    let is_fetching = app.acquisition_state().is_fetching();
     let [text_area, spinner_area] = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([
             Constraint::Min(0),
-            Constraint::Length(if app.is_fetching { 2 } else { 0 }),
+            Constraint::Length(if is_fetching { 2 } else { 0 }),
         ])
         .areas(inner);
 
@@ -110,7 +111,7 @@ fn wordmark(app: &TuiApp) -> Vec<Span<'static>> {
 /// animating — so this costs repaints during a fetch and nothing at all
 /// between them.
 fn render_fetch_spinner(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
-    if !app.is_fetching || area.width == 0 || area.height == 0 {
+    if !app.acquisition_state().is_fetching() || area.width == 0 || area.height == 0 {
         return;
     }
 
@@ -148,9 +149,10 @@ fn render_showcase_status_line(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, 
         .title_top(tabs);
     let inner = block.inner(area);
     frame.render_widget(block, area);
+    let is_fetching = app.acquisition_state().is_fetching();
     let [brand, spinner_area, state, timing] = Layout::horizontal([
         Constraint::Length(24),
-        Constraint::Length(if app.is_fetching { 2 } else { 0 }),
+        Constraint::Length(if is_fetching { 2 } else { 0 }),
         Constraint::Min(15),
         Constraint::Length(46),
     ])
@@ -208,11 +210,18 @@ mod tests {
     use ratatui::{Terminal, backend::TestBackend};
 
     use super::*;
-    use crate::{refresh_interval::RefreshInterval, tui::theme::Theme};
+    use crate::{device_url::DeviceUrl, refresh_interval::RefreshInterval, tui::theme::Theme};
+
+    fn configured_url() -> DeviceUrl {
+        DeviceUrl::parse("http://192.168.1.201").expect("url")
+    }
 
     #[test]
     fn mono_fetch_spinner_cycles_ascii_without_braille_glyphs() {
-        let mut app = TuiApp::new(None, RefreshInterval::clamping(Duration::from_secs(30)));
+        let mut app = TuiApp::new(
+            Some(configured_url()),
+            RefreshInterval::clamping(Duration::from_secs(30)),
+        );
         app.theme = Theme::by_id("mono");
         app.is_fetching = true;
 
@@ -240,7 +249,10 @@ mod tests {
 
     #[test]
     fn unicode_fetch_spinner_renders_braille_and_idle_renders_nothing() {
-        let mut app = TuiApp::new(None, RefreshInterval::clamping(Duration::from_secs(30)));
+        let mut app = TuiApp::new(
+            Some(configured_url()),
+            RefreshInterval::clamping(Duration::from_secs(30)),
+        );
         app.theme = Theme::default_theme();
         app.is_fetching = true;
         app.animation_frame = 2;
@@ -262,6 +274,35 @@ mod tests {
             .draw(|frame| render_fetch_spinner(frame, frame.area(), &app))
             .expect("idle render");
         assert_eq!(idle_terminal.backend().buffer()[(0, 0)].symbol(), " ");
+    }
+
+    #[test]
+    fn unconfigured_status_line_never_draws_spinner_even_when_is_fetching_is_set() {
+        use std::time::UNIX_EPOCH;
+
+        let now = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let mut app = TuiApp::new(None, RefreshInterval::clamping(Duration::from_secs(30)));
+        app.is_fetching = true;
+        app.animation_frame = 2;
+
+        assert!(!app.is_animating());
+
+        for width in [80, 120] {
+            let mut terminal = Terminal::new(TestBackend::new(width, 3)).expect("terminal");
+            terminal
+                .draw(|frame| render_status_line(frame, frame.area(), &app, now))
+                .expect("unconfigured status line should render");
+            let buf = terminal.backend().buffer();
+            let row: String = (0..width).map(|x| buf[(x, 1)].symbol()).collect();
+            assert!(row.contains("missing config"), "width {width}: {row:?}");
+            assert!(
+                !buf.content.iter().any(|cell| cell
+                    .symbol()
+                    .chars()
+                    .any(|ch| ('\u{2800}'..='\u{28ff}').contains(&ch))),
+                "unconfigured status line at width {width} must not draw spinner"
+            );
+        }
     }
 
     #[test]

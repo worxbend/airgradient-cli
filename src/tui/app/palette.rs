@@ -17,7 +17,7 @@ use crate::{
     },
 };
 
-use super::{PaletteOutcome, TuiApp, View};
+use super::{ConfigOp, PaletteOutcome, TuiApp, View};
 
 /// Whether a palette message reports something that worked or something that
 /// did not.
@@ -65,6 +65,7 @@ fn sanitize_owned(text: String) -> String {
 
 impl TuiApp {
     pub fn open_command_palette(&mut self) {
+        self.prepare_modal_transition(false);
         self.palette_input.clear();
         self.palette_message = None;
         self.view = View::CommandPalette;
@@ -76,6 +77,9 @@ impl TuiApp {
     }
 
     pub fn palette_push_char(&mut self, c: char) {
+        if c.is_control() {
+            return;
+        }
         self.palette_input.push(c);
     }
 
@@ -119,7 +123,7 @@ impl TuiApp {
                 PaletteOutcome::Continue
             }
             Ok(PaletteCommand::Save) => {
-                self.palette_message = Some(self.save_session());
+                self.palette_message = self.save_session();
                 PaletteOutcome::Continue
             }
             Ok(PaletteCommand::Quit) => PaletteOutcome::Quit,
@@ -134,10 +138,16 @@ impl TuiApp {
         match DeviceUrl::parse(url) {
             Ok(normalized) => {
                 self.set_configured_url(Some(normalized.clone()));
-                persistence_outcome_message(
-                    format!("url set: {normalized}"),
-                    self.persist_url(&normalized),
-                )
+                let summary = format!("url set: {normalized}");
+                if self.config_path.is_none() && self.is_deferred_config_io() {
+                    self.queue_config_op(ConfigOp::PersistPaletteUrl {
+                        url: normalized,
+                        applied_summary: summary.clone(),
+                    });
+                    PaletteMessage::success(summary)
+                } else {
+                    persistence_outcome_message(summary, self.persist_url(&normalized))
+                }
             }
             Err(error) => PaletteMessage::error(format_error_chain(&error)),
         }
@@ -147,10 +157,16 @@ impl TuiApp {
         match RefreshInterval::from_secs(seconds) {
             Ok(interval) => {
                 self.refresh_interval = interval;
-                persistence_outcome_message(
-                    format!("refresh interval set: {interval}"),
-                    self.persist_refresh(interval),
-                )
+                let summary = format!("refresh interval set: {interval}");
+                if self.config_path.is_none() && self.is_deferred_config_io() {
+                    self.queue_config_op(ConfigOp::PersistPaletteRefresh {
+                        interval,
+                        applied_summary: summary.clone(),
+                    });
+                    PaletteMessage::success(summary)
+                } else {
+                    persistence_outcome_message(summary, self.persist_refresh(interval))
+                }
             }
             Err(error) => PaletteMessage::error(format_error_chain(&error)),
         }
@@ -164,10 +180,16 @@ impl TuiApp {
         match Theme::find(id) {
             Some(resolved) => {
                 self.theme = resolved;
-                persistence_outcome_message(
-                    format!("theme set: {}", resolved.label),
-                    self.persist_theme(resolved.id),
-                )
+                let summary = format!("theme set: {}", resolved.label);
+                if self.config_path.is_none() && self.is_deferred_config_io() {
+                    self.queue_config_op(ConfigOp::PersistPaletteTheme {
+                        id: resolved.id,
+                        applied_summary: summary.clone(),
+                    });
+                    PaletteMessage::success(summary)
+                } else {
+                    persistence_outcome_message(summary, self.persist_theme(resolved.id))
+                }
             }
             None => PaletteMessage::error(format!("unknown theme: {}", redact_userinfo(id))),
         }
@@ -180,23 +202,33 @@ impl TuiApp {
     /// makes, so `:save` matters mainly when there is nothing to persist to
     /// yet -- and saying "config saved" when no file is configured would be a
     /// lie, which is why that case reports instead.
-    fn save_session(&self) -> PaletteMessage {
+    fn save_session(&mut self) -> Option<PaletteMessage> {
         let Some(path) = &self.config_path else {
-            return PaletteMessage::error("no config file to save to");
+            if self.is_deferred_config_io() {
+                self.queue_config_op(ConfigOp::SaveSession {
+                    server_url: self.configured_url.clone(),
+                    refresh_interval: self.refresh_interval,
+                    theme_id: self.theme.id,
+                });
+                return None;
+            }
+            return Some(PaletteMessage::error("no config file to save to"));
         };
 
-        match config::set_session_settings(
-            path,
-            self.configured_url.as_ref(),
-            self.refresh_interval,
-            self.theme.id,
-        ) {
-            Ok(_) => PaletteMessage::success(format!("config saved: {}", path.display())),
-            Err(error) => PaletteMessage::error(format!(
-                "could not save config: {}",
-                format_error_chain(&error)
-            )),
-        }
+        Some(
+            match config::set_session_settings(
+                path,
+                self.configured_url.as_ref(),
+                self.refresh_interval,
+                self.theme.id,
+            ) {
+                Ok(_) => PaletteMessage::success(format!("config saved: {}", path.display())),
+                Err(error) => PaletteMessage::error(format!(
+                    "could not save config: {}",
+                    format_error_chain(&error)
+                )),
+            },
+        )
     }
 
     /// Any repairs the write had to make are dropped on purpose: the TUI owns

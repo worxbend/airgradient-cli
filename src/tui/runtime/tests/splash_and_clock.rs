@@ -21,12 +21,7 @@ async fn run_splash_draws_every_frame_and_returns_none_when_no_key_arrives() {
 
     assert_eq!(priming, None);
     assert_eq!(app.splash_frame, None);
-    let draw_calls = terminal
-        .calls
-        .iter()
-        .filter(|call| **call == RuntimeCall::Draw)
-        .count();
-    assert_eq!(draw_calls as u64, SPLASH_TOTAL_FRAMES);
+    assert_eq!(terminal.draw_count() as u64, SPLASH_TOTAL_FRAMES);
 }
 
 #[tokio::test]
@@ -44,12 +39,7 @@ async fn run_splash_skips_immediately_and_returns_the_triggering_key() {
     assert_eq!(priming, Some(RuntimeEvent::Quit));
     assert_eq!(app.splash_frame, None);
     assert_eq!(terminal.read_modes, vec![InputMode::Splash]);
-    let draw_calls = terminal
-        .calls
-        .iter()
-        .filter(|call| **call == RuntimeCall::Draw)
-        .count();
-    assert_eq!(draw_calls, 1);
+    assert_eq!(terminal.draw_count(), 1);
 }
 
 #[tokio::test]
@@ -68,12 +58,7 @@ async fn run_splash_dismisses_cleanly_on_unbound_key_with_splash_mode() {
     assert_eq!(priming, None);
     assert_eq!(app.splash_frame, None);
     assert_eq!(terminal.read_modes, vec![InputMode::Splash]);
-    let draw_calls = terminal
-        .calls
-        .iter()
-        .filter(|call| **call == RuntimeCall::Draw)
-        .count();
-    assert_eq!(draw_calls, 1);
+    assert_eq!(terminal.draw_count(), 1);
 }
 
 #[tokio::test]
@@ -93,12 +78,7 @@ async fn run_splash_ignores_non_input_events_and_redraws_on_resize() {
     .await
     .expect("splash with Ignored event should succeed");
     assert_eq!(priming, None);
-    let ignored_draws = ignored_terminal
-        .calls
-        .iter()
-        .filter(|call| **call == RuntimeCall::Draw)
-        .count();
-    assert_eq!(ignored_draws as u64, SPLASH_TOTAL_FRAMES);
+    assert_eq!(ignored_terminal.draw_count() as u64, SPLASH_TOTAL_FRAMES);
 
     let clock_cell = test_clock_start();
     let mut clock = FakeClock::new(clock_cell.clone());
@@ -114,12 +94,7 @@ async fn run_splash_ignores_non_input_events_and_redraws_on_resize() {
     .await
     .expect("splash with Resize event should succeed");
     assert_eq!(priming, None);
-    let resize_draws = resize_terminal
-        .calls
-        .iter()
-        .filter(|call| **call == RuntimeCall::Draw)
-        .count();
-    assert_eq!(resize_draws as u64, SPLASH_TOTAL_FRAMES + 1);
+    assert_eq!(resize_terminal.draw_count() as u64, SPLASH_TOTAL_FRAMES + 1);
 
     let clock_cell = test_clock_start();
     let mut clock = FakeClock::new(clock_cell.clone());
@@ -139,13 +114,9 @@ async fn run_splash_ignores_non_input_events_and_redraws_on_resize() {
     .await
     .expect("splash with mixed events should break on Quit");
     assert_eq!(priming, Some(RuntimeEvent::Quit));
-    let mixed_draws = mixed_terminal
-        .calls
-        .iter()
-        .filter(|call| **call == RuntimeCall::Draw)
-        .count();
     assert_eq!(
-        mixed_draws, 2,
+        mixed_terminal.draw_count(),
+        2,
         "frame 0 draw plus resize redraw before Quit"
     );
 }
@@ -181,66 +152,100 @@ async fn run_splash_advances_frame_when_ignored_events_pass_frame_deadline() {
             SPLASH_FRAME_INTERVAL,
         ]
     );
-    let draws = terminal
-        .calls
-        .iter()
-        .filter(|call| **call == RuntimeCall::Draw)
-        .count();
-    assert_eq!(draws, 2, "frame 0 and frame 1 draws");
+    assert_eq!(terminal.draw_count(), 2, "frame 0 and frame 1 draws");
+}
+
+#[tokio::test]
+async fn session_with_injected_clock_completes_splash_then_runs_initial_fetch() {
+    let clock_cell = test_clock_start();
+    let mut clock = FakeClock::new(clock_cell.clone());
+    let mut terminal = HarnessTerminal::with_events([RuntimeEvent::Quit]).with_clock(clock_cell);
+    // Drive every splash frame via false polls advancing the injected clock,
+    // then hand Quit to the main loop once the dashboard opens.
+    for _ in 0..SPLASH_TOTAL_FRAMES {
+        terminal.polls.push_back(Ok(false));
+        terminal.poll_advances.push_back(SPLASH_FRAME_INTERVAL);
+    }
+    let url = configured_url();
+    let mut fetcher = HarnessFetcher::new([Ok(successful_payload())]);
+    let mut app = app(Some(url.clone()));
+    let refresh_interval = app.refresh_interval.as_duration();
+    let mut shutdown = ShutdownSignal::never();
+
+    run_session(
+        &mut app,
+        LoopAdapters {
+            terminal: &mut terminal,
+            fetcher: &mut fetcher,
+            clock: &mut clock,
+        },
+        AdapterRunOptions::new(refresh_interval, &mut shutdown).with_splash(true),
+    )
+    .await
+    .expect("session should transition cleanly from splash into event loop");
+
+    assert_eq!(app.splash_frame, None);
+    assert_eq!(fetcher.calls, [url]);
+    assert_eq!(
+        app.current_snapshot.as_ref().and_then(|s| s.aqi),
+        Some(42.0)
+    );
+    assert_eq!(
+        terminal.draw_count() as u64,
+        SPLASH_TOTAL_FRAMES + 1,
+        "all splash frames plus the initial dashboard draw"
+    );
+    assert!(terminal.cleanup_called);
 }
 
 #[tokio::test]
 async fn splash_priming_event_is_honored_as_first_loop_event() {
-    let mut terminal = HarnessTerminal::with_events([RuntimeEvent::Quit]);
+    let clock_cell = test_clock_start();
+    let mut clock = FakeClock::new(clock_cell.clone());
+    let mut terminal = HarnessTerminal::with_events([RuntimeEvent::Quit]).with_clock(clock_cell);
     let mut fetcher = HarnessFetcher::new([]);
     let mut app = app(None);
     let refresh_interval = app.refresh_interval.as_duration();
     let mut shutdown = ShutdownSignal::never();
 
-    run_with_adapters_with_refresh_interval(
-        &mut terminal,
+    run_session(
         &mut app,
-        &mut fetcher,
-        AdapterRunOptions {
-            refresh_schedule_interval: refresh_interval,
-            show_splash: true,
-            history_writer: None,
-            shutdown: &mut shutdown,
+        LoopAdapters {
+            terminal: &mut terminal,
+            fetcher: &mut fetcher,
+            clock: &mut clock,
         },
+        AdapterRunOptions::new(refresh_interval, &mut shutdown).with_splash(true),
     )
     .await
     .expect("runtime should quit cleanly via the priming event");
 
     assert_eq!(app.splash_frame, None);
-    let draw_calls = terminal
-        .calls
-        .iter()
-        .filter(|call| **call == RuntimeCall::Draw)
-        .count();
     assert_eq!(
-        draw_calls, 1,
+        terminal.draw_count(),
+        1,
         "splash-priming Quit must exit without flashing a dashboard frame"
     );
 }
 
 #[tokio::test]
 async fn splash_priming_quit_with_configured_url_skips_initial_fetch_and_dashboard_flash() {
-    let mut terminal = HarnessTerminal::with_events([RuntimeEvent::Quit]);
+    let clock_cell = test_clock_start();
+    let mut clock = FakeClock::new(clock_cell.clone());
+    let mut terminal = HarnessTerminal::with_events([RuntimeEvent::Quit]).with_clock(clock_cell);
     let mut fetcher = HarnessFetcher::new([Ok(successful_payload())]);
     let mut app = app(Some(configured_url()));
     let refresh_interval = app.refresh_interval.as_duration();
     let mut shutdown = ShutdownSignal::never();
 
-    run_with_adapters_with_refresh_interval(
-        &mut terminal,
+    run_session(
         &mut app,
-        &mut fetcher,
-        AdapterRunOptions {
-            refresh_schedule_interval: refresh_interval,
-            show_splash: true,
-            history_writer: None,
-            shutdown: &mut shutdown,
+        LoopAdapters {
+            terminal: &mut terminal,
+            fetcher: &mut fetcher,
+            clock: &mut clock,
         },
+        AdapterRunOptions::new(refresh_interval, &mut shutdown).with_splash(true),
     )
     .await
     .expect("splash Quit should exit cleanly");
@@ -249,35 +254,31 @@ async fn splash_priming_quit_with_configured_url_skips_initial_fetch_and_dashboa
         fetcher.calls.is_empty(),
         "splash Quit must not launch an unwanted HTTP fetch"
     );
-    let draw_calls = terminal
-        .calls
-        .iter()
-        .filter(|call| **call == RuntimeCall::Draw)
-        .count();
-    assert_eq!(draw_calls, 1);
+    assert_eq!(terminal.draw_count(), 1);
     assert!(terminal.cleanup_called);
 }
 
 #[tokio::test]
 async fn splash_priming_refresh_fires_only_one_fetch_and_modal_keys_still_prime() {
+    let refresh_clock_cell = test_clock_start();
+    let mut refresh_clock = FakeClock::new(refresh_clock_cell.clone());
     let mut refresh_terminal =
-        HarnessTerminal::with_events([RuntimeEvent::Refresh, RuntimeEvent::Quit]);
+        HarnessTerminal::with_events([RuntimeEvent::Refresh, RuntimeEvent::Quit])
+            .with_clock(refresh_clock_cell);
     let mut refresh_fetcher =
         HarnessFetcher::new([Ok(successful_payload()), Ok(later_successful_payload())]);
     let url = configured_url();
     let mut refresh_app = app(Some(url.clone()));
     let mut shutdown = ShutdownSignal::never();
 
-    run_with_adapters_with_refresh_interval(
-        &mut refresh_terminal,
+    run_session(
         &mut refresh_app,
-        &mut refresh_fetcher,
-        AdapterRunOptions {
-            refresh_schedule_interval: Duration::from_secs(30),
-            show_splash: true,
-            history_writer: None,
-            shutdown: &mut shutdown,
+        LoopAdapters {
+            terminal: &mut refresh_terminal,
+            fetcher: &mut refresh_fetcher,
+            clock: &mut refresh_clock,
         },
+        AdapterRunOptions::new(Duration::from_secs(30), &mut shutdown).with_splash(true),
     )
     .await
     .expect("splash Refresh should complete cleanly");
@@ -292,21 +293,22 @@ async fn splash_priming_refresh_fires_only_one_fetch_and_modal_keys_still_prime(
         Some(42.0)
     );
 
+    let modal_clock_cell = test_clock_start();
+    let mut modal_clock = FakeClock::new(modal_clock_cell.clone());
     let mut modal_terminal =
-        HarnessTerminal::with_events([RuntimeEvent::ToggleThemeSettings, RuntimeEvent::Quit]);
+        HarnessTerminal::with_events([RuntimeEvent::ToggleThemeSettings, RuntimeEvent::Quit])
+            .with_clock(modal_clock_cell);
     let mut modal_fetcher = HarnessFetcher::new([Ok(successful_payload())]);
     let mut modal_app = app(Some(url.clone()));
 
-    run_with_adapters_with_refresh_interval(
-        &mut modal_terminal,
+    run_session(
         &mut modal_app,
-        &mut modal_fetcher,
-        AdapterRunOptions {
-            refresh_schedule_interval: Duration::from_secs(30),
-            show_splash: true,
-            history_writer: None,
-            shutdown: &mut shutdown,
+        LoopAdapters {
+            terminal: &mut modal_terminal,
+            fetcher: &mut modal_fetcher,
+            clock: &mut modal_clock,
         },
+        AdapterRunOptions::new(Duration::from_secs(30), &mut shutdown).with_splash(true),
     )
     .await
     .expect("splash modal priming key should open modal cleanly");
@@ -317,21 +319,23 @@ async fn splash_priming_refresh_fires_only_one_fetch_and_modal_keys_still_prime(
 
 #[tokio::test]
 async fn splash_failure_still_restores_the_terminal() {
-    let mut terminal = HarnessTerminal::with_quit().fail_draw("splash draw failed");
+    let clock_cell = test_clock_start();
+    let mut clock = FakeClock::new(clock_cell.clone());
+    let mut terminal = HarnessTerminal::with_quit()
+        .with_clock(clock_cell)
+        .fail_draw("splash draw failed");
     let mut fetcher = HarnessFetcher::new([]);
     let mut app = app(None);
     let mut shutdown = ShutdownSignal::never();
 
-    let error = run_with_adapters_with_refresh_interval(
-        &mut terminal,
+    let error = run_session(
         &mut app,
-        &mut fetcher,
-        AdapterRunOptions {
-            refresh_schedule_interval: Duration::from_secs(30),
-            show_splash: true,
-            history_writer: None,
-            shutdown: &mut shutdown,
+        LoopAdapters {
+            terminal: &mut terminal,
+            fetcher: &mut fetcher,
+            clock: &mut clock,
         },
+        AdapterRunOptions::new(Duration::from_secs(30), &mut shutdown).with_splash(true),
     )
     .await
     .expect_err("splash draw failure should be returned");
@@ -465,13 +469,9 @@ async fn idle_dashboard_performs_zero_redraws_across_poll_timeouts() {
         .expect("idle loop should exit cleanly");
 
     assert_eq!(app.animation_frame, 0);
-    let draw_calls = terminal
-        .calls
-        .iter()
-        .filter(|call| **call == RuntimeCall::Draw)
-        .count();
     assert_eq!(
-        draw_calls, 1,
+        terminal.draw_count(),
+        1,
         "idle dashboard must only draw once on startup and perform zero redraws on poll timeouts"
     );
 }

@@ -4,6 +4,8 @@
 mod concurrency;
 mod lossy;
 mod read_limits;
+mod setter_warnings;
+mod version;
 
 use std::{ffi::OsStr, fs};
 

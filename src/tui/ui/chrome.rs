@@ -24,50 +24,41 @@ const OPTIONAL_FOOTER_HINTS: &[(&str, &str)] = &[
 
 const QUIT_HINTS: &[(&str, &str)] = &[("q", "quit"), ("Esc", "quit")];
 
+const ERROR_RECOVERY_HINT: &str = "r retry  ·  c configure";
+
 pub(super) fn render_error(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, message: &str) {
     let theme = app.theme;
     let retrying = matches!(
         app.acquisition_state(),
         AcquisitionState::RetryingInitial | AcquisitionState::RetryingStale
     );
-    let (title, state, lines) = error_panel_content(theme, message, retrying);
+    let (title, badge_label, state, bottom_hint) = if retrying {
+        ("Retrying After Error", "RETRY", VisualState::Warning, None)
+    } else {
+        (
+            "Current Error",
+            "ERROR",
+            VisualState::Error,
+            Some(ERROR_RECOVERY_HINT),
+        )
+    };
+
+    let mut block = components::panel(theme, title, state).padding(Padding::horizontal(1));
+    if let Some(hint) = bottom_hint {
+        // Pin recovery hints to the bottom border so wrapped error chains never
+        // push them off-screen and all inner rows stay available for error text.
+        block = block.title_bottom(Line::from(Span::styled(
+            format!(" {hint} "),
+            theme.muted_style(),
+        )));
+    }
+
     frame.render_widget(
-        Paragraph::new(lines)
-            .block(components::panel(theme, title, state).padding(Padding::horizontal(1)))
+        Paragraph::new(components::log_line(theme, badge_label, message, state))
+            .block(block)
             .wrap(Wrap { trim: true }),
         area,
     );
-}
-
-fn error_panel_content(
-    theme: Theme,
-    message: &str,
-    is_fetching: bool,
-) -> (&'static str, VisualState, Vec<Line<'static>>) {
-    if is_fetching {
-        let state = VisualState::Warning;
-        (
-            "Retrying After Error",
-            state,
-            vec![
-                Line::from(Span::styled(
-                    "Retrying now; previous error:",
-                    theme.state_style(state),
-                )),
-                components::log_line(theme, "RETRY", message, state),
-            ],
-        )
-    } else {
-        let state = VisualState::Error;
-        (
-            "Current Error",
-            state,
-            vec![
-                components::log_line(theme, "ERROR", message, state),
-                Line::from(Span::styled("r retry  ·  c configure", theme.muted_style())),
-            ],
-        )
-    }
 }
 
 pub(super) fn render_footer(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
@@ -257,11 +248,38 @@ mod tests {
             render_error(frame, frame.area(), &app, "connection refused")
         });
         assert!(retrying.contains("Retrying After Error"), "{retrying}");
-        assert!(
-            retrying.contains("Retrying now; previous error:"),
-            "{retrying}"
-        );
         assert!(retrying.contains("RETRY"), "{retrying}");
+        assert!(retrying.contains("connection refused"), "{retrying}");
         assert!(!retrying.contains("r retry"), "{retrying}");
+    }
+
+    #[test]
+    fn render_error_pins_recovery_hints_for_long_wrapped_error_chains() {
+        let long_chain = "failed to fetch http://192.168.1.201/measures/current: \
+            error sending request for url (http://192.168.1.201/measures/current): \
+            client error (Connect): tcp connect error: No route to host (os error 113) \
+            after retrying local LAN socket";
+        assert!(long_chain.len() >= 220);
+
+        for theme in [Theme::default_theme(), Theme::by_id("mono")] {
+            let mut app = configured_app();
+            app.theme = theme;
+            app.current_error = Some(long_chain.to_string());
+
+            for width in [80u16, 36u16] {
+                let rendered = render_to_text(width, 5, |frame| {
+                    render_error(frame, frame.area(), &app, long_chain)
+                });
+                let rows: Vec<&str> = rendered.lines().collect();
+                assert_eq!(rows.len(), 5, "{rendered}");
+                assert!(rows[0].contains("Current Error"), "{rendered}");
+                assert!(rows[1].contains("ERROR"), "{rendered}");
+                assert!(
+                    rows[4].contains("r retry") && rows[4].contains("c configure"),
+                    "recovery hints clipped on {width}x5 ({}):\n{rendered}",
+                    theme.id
+                );
+            }
+        }
     }
 }

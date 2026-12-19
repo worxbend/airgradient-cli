@@ -165,7 +165,7 @@ fn renders_retry_after_initial_failure_without_stale_completed_failure_status() 
     assert_nonblank(&output);
     assert!(output.output.contains("retrying"));
     assert!(output.output.contains("Retrying After Error"));
-    assert!(output.output.contains("Retrying now; previous error:"));
+    assert!(output.output.contains("RETRY"));
     assert!(output.output.contains("request timed out"));
     assert!(
         output

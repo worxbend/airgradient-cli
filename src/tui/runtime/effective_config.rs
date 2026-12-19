@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use crate::{
     config,
-    device_url::DeviceUrl,
+    device_url::{DeviceUrl, redact_userinfo},
     refresh_interval::RefreshInterval,
     terminal_text::{format_error_chain, sanitize_terminal_text},
     tui::{runtime::RuntimeOptions, theme::Theme},
@@ -89,7 +89,10 @@ impl EffectiveConfig {
             Some(override_id) => match Theme::find(override_id) {
                 Some(theme) => theme,
                 None => {
-                    problems.push(format!("unknown theme `{override_id}`"));
+                    problems.push(format!(
+                        "unknown theme `{}`",
+                        sanitize_terminal_text(&redact_userinfo(override_id))
+                    ));
                     Theme::by_id(&config.theme)
                 }
             },
@@ -100,8 +103,16 @@ impl EffectiveConfig {
             configured_url,
             refresh_interval,
             theme,
-            current_error: (!problems.is_empty())
-                .then(|| sanitize_terminal_text(&problems.join("; ")).into_owned()),
+            // Sanitize each problem individually before joining so an
+            // unterminated OSC/DCS/APC escape in an earlier warning cannot
+            // swallow subsequent startup diagnostics.
+            current_error: (!problems.is_empty()).then(|| {
+                problems
+                    .iter()
+                    .map(|problem| sanitize_terminal_text(problem))
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            }),
         }
     }
 }
@@ -137,18 +148,9 @@ mod tests {
     use std::path::PathBuf;
 
     use super::*;
-    use crate::device::FetchSettings;
 
     fn options(config_path: PathBuf, url_override: Option<&str>) -> RuntimeOptions {
-        RuntimeOptions {
-            config_path,
-            history_path: None,
-            record_path: None,
-            url_override: url_override.map(str::to_owned),
-            refresh_override_secs: None,
-            theme_override: None,
-            fetch_settings: FetchSettings::default(),
-        }
+        RuntimeOptions::new(config_path).with_url_override(url_override.map(str::to_owned))
     }
 
     fn config_file(dir: &std::path::Path, contents: &str) -> PathBuf {
@@ -257,8 +259,7 @@ mod tests {
     fn refresh_override_takes_precedence_over_config_file_without_error() {
         let temp_dir = tempfile::tempdir().unwrap();
         let path = config_file(temp_dir.path(), r#"{"refresh_interval_secs": 5}"#);
-        let mut opts = options(path, None);
-        opts.refresh_override_secs = Some(3600);
+        let opts = options(path, None).with_refresh_override_secs(3600);
 
         let resolved = EffectiveConfig::resolve(&opts);
 
@@ -295,8 +296,7 @@ mod tests {
             (1, RefreshInterval::MIN),
             (9999, RefreshInterval::MAX),
         ] {
-            let mut opts = options(path.clone(), None);
-            opts.refresh_override_secs = Some(override_secs);
+            let opts = options(path.clone(), None).with_refresh_override_secs(override_secs);
 
             let resolved = EffectiveConfig::resolve(&opts);
 
@@ -318,8 +318,7 @@ mod tests {
     fn valid_theme_override_takes_precedence_over_config_file_without_error() {
         let temp_dir = tempfile::tempdir().unwrap();
         let path = config_file(temp_dir.path(), r#"{"theme": "nord"}"#);
-        let mut opts = options(path, None);
-        opts.theme_override = Some("DRACULA".to_owned());
+        let opts = options(path, None).with_theme_override("DRACULA".to_owned());
 
         let resolved = EffectiveConfig::resolve(&opts);
 
@@ -335,8 +334,7 @@ mod tests {
     fn unknown_theme_override_preserves_config_theme_and_reports_error() {
         let temp_dir = tempfile::tempdir().unwrap();
         let path = config_file(temp_dir.path(), r#"{"theme": "nord"}"#);
-        let mut opts = options(path, None);
-        opts.theme_override = Some("drakula".to_owned());
+        let opts = options(path, None).with_theme_override("drakula".to_owned());
 
         let resolved = EffectiveConfig::resolve(&opts);
 
@@ -357,8 +355,8 @@ mod tests {
     fn unknown_theme_override_sanitizes_terminal_escape_sequences() {
         let temp_dir = tempfile::tempdir().unwrap();
         let path = config_file(temp_dir.path(), r#"{"theme": "nord"}"#);
-        let mut opts = options(path, None);
-        opts.theme_override = Some("\x1b]52;c;SGVsbG8=\x07\x1b[31mdrakula\r\n".to_owned());
+        let opts = options(path, None)
+            .with_theme_override("\x1b]52;c;SGVsbG8=\x07\x1b[31mdrakula\r\n".to_owned());
 
         let resolved = EffectiveConfig::resolve(&opts);
 
@@ -404,5 +402,58 @@ mod tests {
                 "unexpected error for blank --url {blank:?}: {error}"
             );
         }
+    }
+
+    #[test]
+    fn unterminated_osc_in_config_preserves_subsequent_cli_diagnostics() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let path = config_file(
+            temp_dir.path(),
+            r#"{"server_url": "ftp://\u001b]52;c;unterminated"}"#,
+        );
+        let opts = options(path, Some("not a url"))
+            .with_refresh_override_secs(1)
+            .with_theme_override("drakula".to_owned());
+
+        let resolved = EffectiveConfig::resolve(&opts);
+
+        let error = resolved
+            .current_error
+            .expect("all startup problems should be reported");
+        assert!(!error.chars().any(char::is_control), "{error:?}");
+        assert!(!error.contains("unterminated"), "{error:?}");
+        assert!(
+            error.contains("not a url") || error.to_lowercase().contains("url"),
+            "subsequent --url diagnostic was swallowed: {error}"
+        );
+        assert!(
+            error.contains("refresh interval") || error.contains("1s"),
+            "subsequent --refresh diagnostic was swallowed: {error}"
+        );
+        assert!(
+            error.contains("unknown theme `drakula`"),
+            "subsequent --theme diagnostic was swallowed: {error}"
+        );
+    }
+
+    #[test]
+    fn unknown_theme_override_redacts_embedded_credentials() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let path = config_file(temp_dir.path(), r#"{"theme": "nord"}"#);
+        let opts =
+            options(path, None).with_theme_override("http://user:secret@192.168.1.201".to_owned());
+
+        let resolved = EffectiveConfig::resolve(&opts);
+
+        assert_eq!(resolved.theme.id, "nord");
+        let error = resolved
+            .current_error
+            .expect("unknown --theme should surface an error");
+        assert!(!error.contains("secret"), "error leaked password: {error}");
+        assert!(
+            error.contains("***@192.168.1.201"),
+            "error missing redacted host: {error}"
+        );
+        assert!(error.contains("unknown theme"), "{error}");
     }
 }

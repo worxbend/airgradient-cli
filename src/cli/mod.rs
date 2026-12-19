@@ -4,10 +4,11 @@
 //! [`FetchArgs`]), the [`CliError`] surface, shared stderr error formatting
 //! ([`print_error`]), and dispatching a resolved action to its handler. Flag
 //! conflict resolution lives in `resolve`, process environment reads in `env`,
-//! local subcommands in `commands`, and one-shot network fetches plus Waybar
-//! fallback in `fetch`.
+//! injectable stdio/clock/fetch seams in `context`, local subcommands in
+//! `commands`, and one-shot network fetches plus Waybar fallback in `fetch`.
 
 mod commands;
+mod context;
 mod env;
 mod fetch;
 mod resolve;
@@ -17,8 +18,9 @@ mod tests;
 
 use std::{
     error::Error,
-    io::{self, Write},
+    io::{self, IsTerminal, Write},
     path::PathBuf,
+    time::SystemTime,
 };
 
 use clap::{Args, Parser, Subcommand};
@@ -247,20 +249,8 @@ pub fn print_error(error: &dyn Error, verbose: u8) {
     let _ = write_error(&mut stderr, error, verbose);
 }
 
-/// Writes `content` to stdout, treating `BrokenPipe` (e.g. a downstream `head`
-/// closing the pipe early) as a clean exit instead of panicking.
-pub(super) fn write_stdout(content: &str) -> Result<(), CliError> {
-    let mut stdout = io::stdout().lock();
-    write_stdout_to(&mut stdout, content)
-}
-
-/// Writes `content` followed by a newline to stdout, with the same `BrokenPipe`
-/// handling as [`write_stdout`].
-pub(super) fn write_stdout_line(content: &str) -> Result<(), CliError> {
-    let mut stdout = io::stdout().lock();
-    write_stdout_line_to(&mut stdout, content)
-}
-
+/// Writes `content` to `writer`, treating `BrokenPipe` (e.g. a downstream
+/// `head` closing the pipe early) as a clean exit instead of failing.
 pub(super) fn write_stdout_to(writer: &mut impl Write, content: &str) -> Result<(), CliError> {
     match writer
         .write_all(content.as_bytes())
@@ -272,6 +262,8 @@ pub(super) fn write_stdout_to(writer: &mut impl Write, content: &str) -> Result<
     }
 }
 
+/// Writes `content` followed by a newline to `writer`, with the same
+/// `BrokenPipe` handling as [`write_stdout_to`].
 pub(super) fn write_stdout_line_to(writer: &mut impl Write, content: &str) -> Result<(), CliError> {
     match writer
         .write_all(content.as_bytes())
@@ -324,28 +316,47 @@ pub(super) fn write_error(
 }
 
 pub async fn run(cli: Cli) -> Result<(), CliError> {
+    let mut stdout = io::stdout();
+    let mut stderr = io::stderr();
+    let stdout_is_tty = stdout.is_terminal();
+
     match resolve::resolve_action(cli)? {
         resolve::CliAction::Tui(action) => run_tui(action).await,
         resolve::CliAction::Config {
             command,
             config_path,
-        } => commands::run_config_command(command, config_path.as_deref()),
-        resolve::CliAction::Themes => commands::run_themes(),
-        resolve::CliAction::Fetch(action) => fetch::run_fetch(action).await,
+        } => {
+            let mut cli_io = context::CliIo::new(&mut stdout, &mut stderr, stdout_is_tty);
+            commands::run_config_command(command, config_path.as_deref(), &mut cli_io)
+        }
+        resolve::CliAction::Themes => {
+            let mut cli_io = context::CliIo::new(&mut stdout, &mut stderr, stdout_is_tty);
+            commands::run_themes(&mut cli_io)
+        }
+        resolve::CliAction::Fetch(action) => {
+            let cli_io = context::CliIo::new(&mut stdout, &mut stderr, stdout_is_tty);
+            let mut ctx = context::CliContext::new(
+                cli_io,
+                context::CliEnv::from_process(),
+                SystemTime::now,
+                context::LiveSnapshotFetcher,
+            );
+            fetch::run_fetch(action, &mut ctx).await
+        }
     }
 }
 
 async fn run_tui(action: resolve::TuiAction) -> Result<(), CliError> {
     let fetch_settings = env::fetch_settings()?;
-    let options = tui::runtime::RuntimeOptions {
-        config_path: config::resolve_config_path(action.config_path.as_deref())?,
-        history_path: env::history_path(),
-        record_path: env::recording_path(),
-        url_override: action.url_override,
-        refresh_override_secs: action.refresh_override_secs,
-        theme_override: action.theme_override,
-        fetch_settings,
-    };
+    let history_paths = env::HistoryPaths::resolve();
+    let options = tui::runtime::RuntimeOptions::new(config::resolve_config_path(
+        action.config_path.as_deref(),
+    )?)
+    .with_history_paths(history_paths.read, history_paths.record)
+    .with_url_override(action.url_override)
+    .with_refresh_override_secs(action.refresh_override_secs)
+    .with_theme_override(action.theme_override)
+    .with_fetch_settings(fetch_settings);
 
     tui::runtime::run(options).await.map_err(CliError::from)
 }

@@ -8,7 +8,7 @@
 use std::{
     fs,
     io::{self, Read},
-    path::Path,
+    path::{Path, PathBuf},
     time::SystemTime,
 };
 
@@ -20,11 +20,16 @@ use super::ConfigError;
 /// oversized file from causing an unbounded allocation and OOM abort.
 pub(super) const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
 
+/// Maximum attempts to resolve an oscillating missing-to-materialized path race
+/// between [`open_config_file`] returning `NotFound` and [`fs::symlink_metadata`]
+/// observing a non-symlink entry.
+const MAX_MATERIALIZATION_ATTEMPTS: usize = 3;
+
 /// Metadata and content identity for detecting concurrent edits, including
 /// same-length in-place overwrites within coarse filesystem timestamp ticks.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct FileFingerprint {
-    len: u64,
+    len: usize,
     digest: u128,
     modified: Option<SystemTime>,
     #[cfg(unix)]
@@ -43,8 +48,45 @@ impl FileFingerprint {
         use std::os::unix::fs::MetadataExt;
 
         Self {
-            len: bytes.len() as u64,
+            len: bytes.len(),
             digest: content_digest(bytes),
+            modified: metadata.modified().ok(),
+            #[cfg(unix)]
+            dev: metadata.dev(),
+            #[cfg(unix)]
+            ino: metadata.ino(),
+            #[cfg(unix)]
+            ctime: metadata.ctime(),
+            #[cfg(unix)]
+            ctime_nsec: metadata.ctime_nsec(),
+        }
+    }
+}
+
+/// Identity for a dangling symlink so replacing one dangling symlink with
+/// another (pointing to a different target or recreated at a new inode) is
+/// detected as a concurrent modification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct SymlinkFingerprint {
+    target: PathBuf,
+    modified: Option<SystemTime>,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    ctime: i64,
+    #[cfg(unix)]
+    ctime_nsec: i64,
+}
+
+impl SymlinkFingerprint {
+    fn from_metadata_and_target(metadata: &fs::Metadata, target: PathBuf) -> Self {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+
+        Self {
+            target,
             modified: metadata.modified().ok(),
             #[cfg(unix)]
             dev: metadata.dev(),
@@ -61,9 +103,16 @@ impl FileFingerprint {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum VersionState {
     Missing,
-    DanglingSymlink,
+    DanglingSymlink(SymlinkFingerprint),
     Present(FileFingerprint),
     Unreadable,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum MissingProbe {
+    Missing,
+    DanglingSymlink(SymlinkFingerprint),
+    Materialized,
 }
 
 /// What the file looked like when it was read, for detecting that somebody
@@ -96,15 +145,46 @@ pub(super) fn current_config_version(path: &Path) -> Result<ConfigVersion, Confi
 pub(super) fn read_config_bytes_with_version(
     path: &Path,
 ) -> Result<(ConfigVersion, Option<Vec<u8>>), ConfigError> {
-    let Some((mut file, metadata)) = open_config_file(path)? else {
-        return Ok((probe_missing_version(path)?, None));
-    };
+    read_config_bytes_with_retries(path, open_config_file, probe_missing_version)
+}
 
-    let bytes = read_open_file_bytes(&mut file, &metadata, path)?;
-    let version = ConfigVersion(VersionState::Present(
-        FileFingerprint::from_metadata_and_bytes(&metadata, &bytes),
-    ));
-    Ok((version, Some(bytes)))
+pub(super) fn read_config_bytes_with_retries<Open, Probe>(
+    path: &Path,
+    mut open: Open,
+    mut probe: Probe,
+) -> Result<(ConfigVersion, Option<Vec<u8>>), ConfigError>
+where
+    Open: FnMut(&Path) -> Result<Option<(fs::File, fs::Metadata)>, ConfigError>,
+    Probe: FnMut(&Path) -> Result<MissingProbe, ConfigError>,
+{
+    for _ in 0..MAX_MATERIALIZATION_ATTEMPTS {
+        if let Some((mut file, metadata)) = open(path)? {
+            let bytes = read_open_file_bytes(&mut file, &metadata, path)?;
+            let version = ConfigVersion(VersionState::Present(
+                FileFingerprint::from_metadata_and_bytes(&metadata, &bytes),
+            ));
+            return Ok((version, Some(bytes)));
+        }
+
+        match probe(path)? {
+            MissingProbe::Missing => return Ok((ConfigVersion(VersionState::Missing), None)),
+            MissingProbe::DanglingSymlink(fingerprint) => {
+                return Ok((
+                    ConfigVersion(VersionState::DanglingSymlink(fingerprint)),
+                    None,
+                ));
+            }
+            MissingProbe::Materialized => continue,
+        }
+    }
+
+    Err(ConfigError::Read {
+        path: path.to_path_buf(),
+        source: io::Error::other(format!(
+            "config path {} changed concurrently while reading",
+            path.display()
+        )),
+    })
 }
 
 /// Reads the config file as UTF-8 text, returning `Ok(None)` when absent.
@@ -127,7 +207,9 @@ pub(super) fn decode_utf8(bytes: Vec<u8>, path: &Path) -> Result<String, ConfigE
 /// Opens the config file without blocking on FIFOs and verifies via `fstat`
 /// that it is a regular file. `O_NOFOLLOW` is deliberately omitted so dotfile
 /// symlinks to regular files keep working.
-fn open_config_file(path: &Path) -> Result<Option<(fs::File, fs::Metadata)>, ConfigError> {
+pub(super) fn open_config_file(
+    path: &Path,
+) -> Result<Option<(fs::File, fs::Metadata)>, ConfigError> {
     let mut options = fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -164,20 +246,50 @@ fn open_config_file(path: &Path) -> Result<Option<(fs::File, fs::Metadata)>, Con
     Ok(Some((file, metadata)))
 }
 
-fn probe_missing_version(path: &Path) -> Result<ConfigVersion, ConfigError> {
-    match fs::symlink_metadata(path) {
-        Ok(_) => Ok(ConfigVersion(VersionState::DanglingSymlink)),
+pub(super) fn probe_missing_version(path: &Path) -> Result<MissingProbe, ConfigError> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
         Err(source) if source.kind() == io::ErrorKind::NotFound => {
-            Ok(ConfigVersion(VersionState::Missing))
+            return Ok(MissingProbe::Missing);
         }
-        Err(source) => Err(ConfigError::Read {
-            path: path.to_path_buf(),
-            source,
-        }),
+        Err(source) => {
+            return Err(ConfigError::Read {
+                path: path.to_path_buf(),
+                source,
+            });
+        }
+    };
+
+    if !metadata.file_type().is_symlink() {
+        return Ok(MissingProbe::Materialized);
     }
+
+    let target = match fs::read_link(path) {
+        Ok(target) => target,
+        // Symlink was removed or replaced by a non-symlink between `lstat` and
+        // `readlink`; retry `open_config_file` to observe the new entry.
+        Err(source)
+            if matches!(
+                source.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::InvalidInput
+            ) =>
+        {
+            return Ok(MissingProbe::Materialized);
+        }
+        Err(source) => {
+            return Err(ConfigError::Read {
+                path: path.to_path_buf(),
+                source,
+            });
+        }
+    };
+
+    Ok(MissingProbe::DanglingSymlink(
+        SymlinkFingerprint::from_metadata_and_target(&metadata, target),
+    ))
 }
 
-fn read_open_file_bytes(
+pub(super) fn read_open_file_bytes(
     file: &mut fs::File,
     metadata: &fs::Metadata,
     path: &Path,
@@ -186,7 +298,13 @@ fn read_open_file_bytes(
         return Err(oversized_config_error(path));
     }
 
-    let capacity = usize::try_from(metadata.len()).unwrap_or(0);
+    // Reserve one extra byte beyond `metadata.len()` so `read_to_end`'s final
+    // EOF probe does not trigger a 2x capacity-doubling reallocation.
+    let max_capacity = usize::try_from(MAX_CONFIG_BYTES + 1).unwrap_or(usize::MAX);
+    let capacity = usize::try_from(metadata.len())
+        .unwrap_or(0)
+        .saturating_add(1)
+        .min(max_capacity);
     let mut bytes = Vec::with_capacity(capacity);
     file.by_ref()
         .take(MAX_CONFIG_BYTES + 1)
@@ -196,7 +314,7 @@ fn read_open_file_bytes(
             source,
         })?;
 
-    if bytes.len() as u64 > MAX_CONFIG_BYTES {
+    if !u64::try_from(bytes.len()).is_ok_and(|len| len <= MAX_CONFIG_BYTES) {
         return Err(oversized_config_error(path));
     }
 

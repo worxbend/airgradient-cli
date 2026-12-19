@@ -399,90 +399,75 @@ fn lossy_theme_repair_matrix() {
 }
 
 #[test]
-fn setters_suppress_default_warnings_for_overwritten_fields_only() {
-    let temp_dir = tempfile::tempdir().unwrap();
+fn normalize_parsed_url_sanitizes_unterminated_escapes_without_truncating_diagnostics() {
+    use std::borrow::Cow;
 
-    // Repairing a malformed refresh interval must not emit "using 30".
-    let refresh_path = temp_dir.path().join("refresh.json");
-    fs::write(&refresh_path, r#"{"refresh_interval_secs": 99999}"#).unwrap();
-    let updated = set_refresh_interval(&refresh_path, 45).unwrap();
-    assert_eq!(updated.config.refresh_interval.as_secs(), 45);
-    assert!(updated.warnings.is_empty(), "{:?}", updated.warnings);
+    use crate::terminal_text::sanitize_terminal_text;
 
-    // Side-effect repairs to unrelated fields are still reported.
-    let mixed_path = temp_dir.path().join("mixed.json");
-    fs::write(
-        &mixed_path,
-        r#"{"refresh_interval_secs": 99999, "theme": 42, "server_url": 123}"#,
-    )
-    .unwrap();
-    let updated = set_refresh_interval(&mixed_path, 45).unwrap();
-    assert!(
-        !updated
-            .warnings
-            .iter()
-            .any(|w| w.contains("refresh_interval_secs")),
-        "{:?}",
-        updated.warnings
-    );
-    assert!(updated.warnings.iter().any(|w| w.contains("theme")));
-    assert!(updated.warnings.iter().any(|w| w.contains("server_url")));
+    let cases = [
+        (
+            "unterminated 7-bit OSC in ftp url",
+            "ftp://\u{001b}]52;c;unterminated",
+            "invalid domain character",
+            None,
+        ),
+        (
+            "unterminated 7-bit OSC in custom scheme",
+            "custom://host/\u{001b}]52;c;unterminated",
+            "invalid domain character",
+            None,
+        ),
+        (
+            "credentials plus unterminated DCS",
+            "http://admin:hunter2@192.168.1.201/\u{001b}P+q544e",
+            "invalid domain character",
+            Some("hunter2"),
+        ),
+        (
+            "unterminated 8-bit OSC",
+            "http://\u{009d}0;unterminated",
+            "invalid domain character",
+            None,
+        ),
+    ];
 
-    // set_url and set_theme suppress only their own field's warning.
-    let url_path = temp_dir.path().join("url.json");
-    fs::write(&url_path, r#"{"server_url": 123}"#).unwrap();
-    assert!(
-        set_url(&url_path, "192.168.1.201")
-            .unwrap()
-            .warnings
-            .is_empty()
-    );
+    for (name, raw_url, expected_reason, forbidden_secret) in cases {
+        let display = display_config_from_object(&json_object(json!({ "server_url": raw_url })));
 
-    let theme_path = temp_dir.path().join("theme.json");
-    fs::write(&theme_path, r#"{"theme": 42}"#).unwrap();
-    assert!(set_theme(&theme_path, "nord").unwrap().warnings.is_empty());
+        assert_eq!(
+            display.config.server_url.as_deref(),
+            Some(raw_url),
+            "case={name}"
+        );
+        assert_eq!(
+            display.warnings.len(),
+            1,
+            "case={name}: {:?}",
+            display.warnings
+        );
 
-    // set_session_settings suppresses `server_url` only when `url.is_some()`.
-    let session_no_url = temp_dir.path().join("session-no-url.json");
-    fs::write(
-        &session_no_url,
-        r#"{"server_url": 123, "refresh_interval_secs": 99999, "theme": 42}"#,
-    )
-    .unwrap();
-    let no_url_update = set_session_settings(
-        &session_no_url,
-        None,
-        RefreshInterval::from_secs(60).unwrap(),
-        "nord",
-    )
-    .unwrap();
-    assert_eq!(
-        no_url_update.warnings.len(),
-        1,
-        "{:?}",
-        no_url_update.warnings
-    );
-    assert!(no_url_update.warnings[0].contains("server_url"));
-
-    let session_with_url = temp_dir.path().join("session-with-url.json");
-    fs::write(
-        &session_with_url,
-        r#"{"server_url": 123, "refresh_interval_secs": 99999, "theme": 42, "notifications_enabled": "yes"}"#,
-    )
-    .unwrap();
-    let url = DeviceUrl::parse("192.168.1.201").unwrap();
-    let with_url_update = set_session_settings(
-        &session_with_url,
-        Some(&url),
-        RefreshInterval::from_secs(60).unwrap(),
-        "nord",
-    )
-    .unwrap();
-    assert_eq!(
-        with_url_update.warnings.len(),
-        1,
-        "{:?}",
-        with_url_update.warnings
-    );
-    assert!(with_url_update.warnings[0].contains("notifications_enabled"));
+        let warning = &display.warnings[0];
+        assert!(
+            !warning.chars().any(char::is_control),
+            "case={name} emitted control chars: {warning:?}"
+        );
+        assert!(
+            warning.contains("` could not be normalized: "),
+            "case={name} truncated closing backtick or separator: {warning:?}"
+        );
+        assert!(
+            warning.contains(expected_reason),
+            "case={name} missing reason {expected_reason:?}: {warning:?}"
+        );
+        if let Some(secret) = forbidden_secret {
+            assert!(
+                !warning.contains(secret),
+                "case={name} leaked secret: {warning:?}"
+            );
+        }
+        assert!(
+            matches!(sanitize_terminal_text(warning), Cow::Borrowed(_)),
+            "case={name} warning should already be terminal-safe: {warning:?}"
+        );
+    }
 }

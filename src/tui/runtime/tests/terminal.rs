@@ -1,11 +1,12 @@
-//! Terminal lifecycle tests: TTY checks, double-enter protection, RAII setup
-//! rollback on errors and panics, and crossterm event filtering.
+//! Terminal lifecycle and teardown tests: TTY checks, double-enter protection,
+//! RAII setup rollback on errors and panics, cleanup step ordering and partial
+//! retry, and crossterm event filtering.
 
-use std::{cell::RefCell, panic::AssertUnwindSafe};
+use std::{cell::RefCell, io, panic::AssertUnwindSafe};
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers};
 
-use crate::tui::runtime::terminal::{CrosstermRuntime, SetupGuard, map_crossterm_event};
+use crate::tui::runtime::terminal::{CrosstermRuntime, map_crossterm_event};
 
 use super::*;
 
@@ -233,4 +234,116 @@ fn terminal_state_bitmask_roundtrips_every_combination_and_atomic_take_clears() 
     assert_eq!(take_terminal_state_from(&slot), active);
     assert_eq!(slot.load(Ordering::Acquire), 0);
     assert_eq!(take_terminal_state_from(&slot), TerminalState::NONE);
+}
+
+#[test]
+fn cleanup_order_restores_screen_and_cursor_before_disabling_raw_mode() {
+    assert_eq!(
+        terminal_cleanup_steps(TerminalState {
+            raw_mode: true,
+            alternate_screen: true,
+            mouse_capture: false,
+            cursor_restore_needed: true,
+        }),
+        [
+            TerminalCleanupStep::LeaveAlternateScreen,
+            TerminalCleanupStep::ShowCursor,
+            TerminalCleanupStep::DisableRawMode,
+        ]
+    );
+}
+
+#[test]
+fn cleanup_order_releases_the_mouse_before_leaving_the_alternate_screen() {
+    // Mouse capture is enabled on the alternate screen, so releasing it after
+    // leaving would write the escape sequence to the user's restored shell.
+    assert_eq!(
+        terminal_cleanup_steps(TerminalState {
+            raw_mode: true,
+            alternate_screen: true,
+            mouse_capture: true,
+            cursor_restore_needed: true,
+        }),
+        [
+            TerminalCleanupStep::DisableMouseCapture,
+            TerminalCleanupStep::LeaveAlternateScreen,
+            TerminalCleanupStep::ShowCursor,
+            TerminalCleanupStep::DisableRawMode,
+        ]
+    );
+}
+
+#[test]
+fn cleanup_skips_mouse_release_when_capture_was_never_enabled() {
+    // Enabling capture is best-effort, so a terminal that refused it must not
+    // be sent a disable sequence it never asked for.
+    assert!(
+        !terminal_cleanup_steps(TerminalState {
+            raw_mode: true,
+            alternate_screen: true,
+            mouse_capture: false,
+            cursor_restore_needed: true,
+        })
+        .contains(&TerminalCleanupStep::DisableMouseCapture)
+    );
+}
+
+#[test]
+fn cleanup_order_handles_partial_setup_and_retries_only_remaining_show_cursor() {
+    assert_eq!(
+        terminal_cleanup_steps(TerminalState {
+            raw_mode: true,
+            cursor_restore_needed: true,
+            ..TerminalState::NONE
+        }),
+        [
+            TerminalCleanupStep::ShowCursor,
+            TerminalCleanupStep::DisableRawMode,
+        ]
+    );
+    assert_eq!(
+        terminal_cleanup_steps(TerminalState {
+            cursor_restore_needed: true,
+            ..TerminalState::NONE
+        }),
+        [TerminalCleanupStep::ShowCursor]
+    );
+    assert_eq!(terminal_cleanup_steps(TerminalState::NONE), []);
+
+    // Simulate a first restore where ShowCursor fails while every other step
+    // succeeds, followed by a retry (such as `Drop::drop`) that must retry
+    // only `ShowCursor` and leave the terminal state clean.
+    let mut state = TerminalState {
+        raw_mode: true,
+        alternate_screen: true,
+        mouse_capture: true,
+        cursor_restore_needed: true,
+    };
+    let mut first_attempt = Vec::new();
+    let err = run_cleanup_steps(&mut state, |step| {
+        first_attempt.push(step);
+        if step == TerminalCleanupStep::ShowCursor {
+            Err(io::Error::other("cursor write failed"))
+        } else {
+            Ok(())
+        }
+    })
+    .expect_err("failed ShowCursor should be returned");
+    assert!(err.to_string().contains("terminal I/O failed"));
+    assert_eq!(
+        state,
+        TerminalState {
+            cursor_restore_needed: true,
+            ..TerminalState::NONE
+        }
+    );
+
+    let mut retry_attempt = Vec::new();
+    run_cleanup_steps(&mut state, |step| {
+        retry_attempt.push(step);
+        Ok(())
+    })
+    .expect("retry should restore cursor cleanly");
+    assert_eq!(retry_attempt, vec![TerminalCleanupStep::ShowCursor]);
+    assert_eq!(state, TerminalState::NONE);
 }

@@ -288,35 +288,10 @@ fn wget_fallback_enforces_https_only_and_tls1_2() {
     );
 }
 
-fn run_without_home(
-    harness: &InstallHarness,
-    args: &[&str],
-    extra_env: &[(&str, &str)],
-) -> std::process::Output {
-    let script = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("scripts/install.sh");
-    let mut command = Command::new("sh");
-    command
-        .arg(script)
-        .args(args)
-        .env_remove("HOME")
-        .env(
-            "PATH",
-            format!("{}:/usr/bin:/bin", harness.stub_bin.display()),
-        )
-        .env("STUB_FIXTURES_DIR", &harness.fixtures)
-        .env("STUB_CURL_LOG", &harness.curl_log)
-        .env_remove("AIRGRADIENT_CLI_INSTALL_VERSION")
-        .env_remove("AIRGRADIENT_CLI_INSTALL_DIR");
-    for (key, value) in extra_env {
-        command.env(key, value);
-    }
-    command.output().expect("install.sh should execute")
-}
-
 #[test]
 fn help_succeeds_when_home_is_unset() {
     let harness = InstallHarness::new();
-    let output = run_without_home(&harness, &["--help"], &[]);
+    let output = harness.run_without_home(&["--help"], &[]);
     assert_success(&output);
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
@@ -331,11 +306,8 @@ fn installs_with_explicit_dir_or_env_dir_when_home_is_unset() {
     harness.stage_release(TAG, STUB_BINARY_SCRIPT);
 
     let cli_dir = harness.root.path().join("no-home-cli-bin");
-    let cli_output = run_without_home(
-        &harness,
-        &["--version", TAG, "--dir", path_str(&cli_dir)],
-        &[],
-    );
+    let cli_output =
+        harness.run_without_home(&["--version", TAG, "--dir", path_str(&cli_dir)], &[]);
     assert_success(&cli_output);
     assert!(cli_dir.join(BIN_NAME).is_file());
     let expected_export = format!("export PATH='{}':\"$PATH\"", cli_dir.display());
@@ -346,8 +318,7 @@ fn installs_with_explicit_dir_or_env_dir_when_home_is_unset() {
     );
 
     let env_dir = harness.root.path().join("no-home-env-bin");
-    let env_output = run_without_home(
-        &harness,
+    let env_output = harness.run_without_home(
         &["--version", TAG],
         &[("AIRGRADIENT_CLI_INSTALL_DIR", path_str(&env_dir))],
     );
@@ -360,7 +331,7 @@ fn fails_with_exit_2_when_home_is_unset_or_empty_and_no_dir_given() {
     let harness = InstallHarness::new();
 
     for (label, extra_env) in [("unset HOME", &[][..]), ("empty HOME", &[("HOME", "")][..])] {
-        let output = run_without_home(&harness, &["--version", TAG], extra_env);
+        let output = harness.run_without_home(&["--version", TAG], extra_env);
         assert_eq!(
             output.status.code(),
             Some(2),
@@ -378,4 +349,139 @@ fn fails_with_exit_2_when_home_is_unset_or_empty_and_no_dir_given() {
         !harness.curl_log.exists(),
         "missing HOME without --dir must fail before any network request"
     );
+}
+
+#[test]
+fn canonicalizes_relative_install_dir_when_cdpath_is_set() {
+    let harness = InstallHarness::new();
+    harness.stage_release(TAG, STUB_BINARY_SCRIPT);
+    let work_dir = harness.root.path().join("work-cdpath");
+    fs::create_dir_all(&work_dir).unwrap();
+
+    let output = harness.run_in_with_env(
+        &["--version", TAG, "--dir", "rel-bin"],
+        Some(&work_dir),
+        &[("CDPATH", ".:/tmp")],
+    );
+    assert_success(&output);
+
+    let canonical_dir = work_dir.join("rel-bin");
+    assert!(canonical_dir.join(BIN_NAME).is_file());
+
+    let expected_export = format!("export PATH='{}':\"$PATH\"", canonical_dir.display());
+    for rc in [".bashrc", ".zshrc"] {
+        assert_rc_has_single_export(&harness.home, rc, &expected_export);
+    }
+}
+
+#[test]
+fn adds_path_despite_comments_or_prefix_collisions_and_skips_redundant_updates() {
+    let harness = InstallHarness::new();
+    harness.stage_release(TAG, STUB_BINARY_SCRIPT);
+    let install_dir = harness.home.join(".local/bin");
+    let dir_str = install_dir.display();
+
+    fs::write(
+        harness.home.join(".bashrc"),
+        format!(
+            "# export PATH=\"{dir_str}:$PATH\"\n\
+             export PATH=\"/usr/bin:$PATH\" # {dir_str}\n\
+             export PATH=\"{dir_str}-tools:$PATH\"\n\
+             export OTHER_PATH=\"{dir_str}\"\n"
+        ),
+    )
+    .unwrap();
+    fs::write(
+        harness.home.join(".zshrc"),
+        format!("export PATH=\"{dir_str}/sub:$PATH\"\n"),
+    )
+    .unwrap();
+
+    let first = harness.run(&["--version", TAG, "--dir", path_str(&install_dir)]);
+    assert_success(&first);
+    let first_stderr = String::from_utf8_lossy(&first.stderr);
+    assert!(
+        first_stderr.contains("PATH updated;"),
+        "first run should report PATH updated:\n{first_stderr}"
+    );
+
+    let expected_export = format!("export PATH='{dir_str}':\"$PATH\"");
+    for rc in [".bashrc", ".zshrc"] {
+        assert_rc_has_single_export(&harness.home, rc, &expected_export);
+    }
+
+    // Re-running when both rc files already export install_dir must not report "PATH updated".
+    let second = harness.run(&["--version", TAG, "--dir", path_str(&install_dir)]);
+    assert_success(&second);
+    let second_stderr = String::from_utf8_lossy(&second.stderr);
+    assert!(
+        !second_stderr.contains("PATH updated"),
+        "unchanged rc files must not report PATH updated:\n{second_stderr}"
+    );
+
+    // An existing user-written uncommented PATH entry with exact boundaries is respected.
+    let custom_dir = harness.home.join("hand-wired-bin");
+    let user_line = format!("export PATH=\"{}:$PATH\"\n", custom_dir.display());
+    fs::write(harness.home.join(".bashrc"), &user_line).unwrap();
+    fs::write(harness.home.join(".zshrc"), &user_line).unwrap();
+
+    let third = harness.run(&["--version", TAG, "--dir", path_str(&custom_dir)]);
+    assert_success(&third);
+    let third_stderr = String::from_utf8_lossy(&third.stderr);
+    assert!(
+        !third_stderr.contains("PATH updated"),
+        "already-wired user rc files must not report PATH updated:\n{third_stderr}"
+    );
+    for rc in [".bashrc", ".zshrc"] {
+        assert_eq!(
+            fs::read_to_string(harness.home.join(rc)).unwrap(),
+            user_line
+        );
+    }
+}
+
+#[test]
+fn rejects_relative_install_dir_when_canonical_path_contains_newline() {
+    let harness = InstallHarness::new();
+    harness.stage_release(TAG, STUB_BINARY_SCRIPT);
+    let bad_cwd = harness.root.path().join("bad\ncwd");
+    fs::create_dir_all(&bad_cwd).unwrap();
+
+    let output =
+        harness.run_in_with_env(&["--version", TAG, "--dir", "./bin"], Some(&bad_cwd), &[]);
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "canonical path with newline should exit 2; stderr:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!bad_cwd.join("bin").join(BIN_NAME).exists());
+    assert!(!harness.home.join(".bashrc").exists());
+    assert!(!harness.home.join(".zshrc").exists());
+}
+
+#[test]
+fn skips_shell_rc_updates_with_warning_when_install_dir_contains_colon() {
+    let harness = InstallHarness::new();
+    harness.stage_release(TAG, STUB_BINARY_SCRIPT);
+    let colon_dir = harness.home.join("bin:with:colon");
+
+    let output = harness.run(&["--version", TAG, "--dir", path_str(&colon_dir)]);
+    assert_success(&output);
+    assert!(
+        colon_dir.join(BIN_NAME).is_file(),
+        "binary should still be installed into colon-containing dir"
+    );
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("POSIX PATH") && stderr.contains("skipped"),
+        "expected warning explaining skipped PATH update for colon dir:\n{stderr}"
+    );
+    assert!(
+        !stderr.contains("PATH updated"),
+        "colon dir must not claim PATH was updated:\n{stderr}"
+    );
+    assert!(!harness.home.join(".bashrc").exists());
+    assert!(!harness.home.join(".zshrc").exists());
 }

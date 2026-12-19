@@ -224,25 +224,39 @@ fn fallback_userinfo_at(authority_and_path: &str, suffix: &str) -> Option<usize>
     }
 
     if looks_like_credentials {
-        let tail = suffix.strip_prefix(['?', '#'])?;
-        let before_next_delimiter = tail.find(['?', '#']).unwrap_or(tail.len());
-        return tail[..before_next_delimiter]
+        let first_at = suffix.find('@')?;
+        let after_first_at = &suffix[first_at..];
+        // Once past the first `@`, stop at the next path/query/fragment boundary
+        // so post-host emails (`.../measures?email=user@example.com`) stay intact
+        // while passwords containing literal `@` still redact up to the last `@`
+        // before the host.
+        let host_end = after_first_at
+            .find(['/', '?', '#'])
+            .unwrap_or(after_first_at.len());
+        return after_first_at[..host_end]
             .rfind('@')
-            .map(|index| index + 1);
+            .map(|offset| first_at + offset);
     }
 
     None
 }
 
-/// Distinguishes `user:pass` from `host:port`, IPv6 literals (`[::1]:80`), and
-/// empty-host inputs (`:::`) when `/` appears before `?`/`#`.
+/// Distinguishes `user:pass` and `:pass` from `host:port`, IPv6 literals
+/// (`[::1]:80`), and empty-host inputs (`:::`) when `/` appears before `?`/`#`.
 fn has_non_port_credentials(first_segment: &str) -> bool {
     let Some((user, pass_prefix)) = first_segment.split_once(':') else {
         return false;
     };
     let is_numeric_port =
         !pass_prefix.is_empty() && pass_prefix.bytes().all(|byte| byte.is_ascii_digit());
-    !user.is_empty() && !user.starts_with('[') && !is_numeric_port
+    if is_numeric_port || user.starts_with('[') {
+        return false;
+    }
+    if user.is_empty() {
+        !pass_prefix.is_empty() && !pass_prefix.starts_with(':')
+    } else {
+        true
+    }
 }
 
 /// Normalizes raw input into a candidate string for `Url::parse`, rejecting

@@ -147,26 +147,19 @@ async fn runtime_refresh_schedule_can_shorten_without_mutating_app_interval() {
     let refresh_schedule_interval =
         runtime_refresh_schedule_interval(production_interval.as_duration(), Some("250"));
 
-    terminal.enter().expect("terminal should enter");
     let mut fake_clock = FakeClock::new(clock);
     let mut shutdown = ShutdownSignal::never();
-    let result = run_loop(
-        &mut terminal,
+    run_session(
         &mut app,
-        &mut fetcher,
-        &mut fake_clock,
-        LoopConfig {
-            initial_refresh_schedule_interval: refresh_schedule_interval,
-            priming_event: None,
-            history_writer: None,
-            shutdown: &mut shutdown,
+        LoopAdapters {
+            terminal: &mut terminal,
+            fetcher: &mut fetcher,
+            clock: &mut fake_clock,
         },
+        AdapterRunOptions::new(refresh_schedule_interval, &mut shutdown),
     )
-    .await;
-    let cleanup_result = terminal.cleanup();
-
-    result.expect("runtime should quit cleanly");
-    cleanup_result.expect("cleanup should succeed");
+    .await
+    .expect("runtime should quit cleanly");
     assert_eq!(refresh_schedule_interval, Duration::from_millis(250));
     assert_eq!(app.refresh_interval, production_interval);
     assert_eq!(fetcher.calls, [url.clone(), url]);
@@ -308,14 +301,7 @@ async fn refresh_interval_key_events_adjust_app_interval() {
 
     assert_eq!(app.refresh_interval, refresh(35));
     assert!(fetcher.calls.is_empty());
-    assert_eq!(
-        terminal
-            .calls
-            .iter()
-            .filter(|call| **call == RuntimeCall::Draw)
-            .count(),
-        4
-    );
+    assert_eq!(terminal.draw_count(), 4);
 }
 
 #[tokio::test]
@@ -413,16 +399,16 @@ async fn all_empty_200_payload_updates_live_state_without_recording_to_history_w
     let mut app = app(Some(configured_url()));
 
     let mut shutdown = ShutdownSignal::never();
-    run_with_adapters_with_refresh_interval(
-        &mut terminal,
+    let mut clock = FakeClock::new(test_clock_start());
+    run_session(
         &mut app,
-        &mut fetcher,
-        AdapterRunOptions {
-            refresh_schedule_interval: Duration::from_secs(30),
-            show_splash: false,
-            history_writer: Some(&writer),
-            shutdown: &mut shutdown,
+        LoopAdapters {
+            terminal: &mut terminal,
+            fetcher: &mut fetcher,
+            clock: &mut clock,
         },
+        AdapterRunOptions::new(Duration::from_secs(30), &mut shutdown)
+            .with_history_writer(Some(&writer)),
     )
     .await
     .expect("runtime should quit cleanly");

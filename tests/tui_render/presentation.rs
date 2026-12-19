@@ -156,3 +156,34 @@ fn rendering_into_a_zero_sized_terminal_does_not_panic() {
             .unwrap_or_else(|error| panic!("{width}x{height} dashboard should render: {error}"));
     }
 }
+
+#[test]
+fn leader_popup_renders_only_on_dashboard_and_never_over_command_palette() {
+    let mut app = app(Some(device_url()));
+    app.leader_pending = true;
+
+    let dashboard = render_at(&app, 100, 30);
+    assert!(
+        dashboard.output.contains("<space> / COMMANDS"),
+        "expected leader popup on Dashboard:\n{}",
+        dashboard.output
+    );
+
+    app.open_command_palette();
+    assert!(!app.leader_pending);
+    // Even if `leader_pending` is mutated directly while CommandPalette is
+    // active, the renderer must never draw the leader popup over it.
+    app.leader_pending = true;
+
+    let palette = render_at(&app, 100, 30);
+    assert!(
+        palette.output.contains("COMMAND / Type a command"),
+        "expected command palette:\n{}",
+        palette.output
+    );
+    assert!(
+        !palette.output.contains("<space> / COMMANDS"),
+        "leader popup must not render over CommandPalette:\n{}",
+        palette.output
+    );
+}

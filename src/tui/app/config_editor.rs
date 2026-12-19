@@ -4,7 +4,10 @@
 //! so Esc can discard the whole form. Fields are committed to the draft one
 //! at a time as each edit is confirmed.
 
-use super::ListCursor;
+use super::{
+    ConfigField, ConfigOp, ListCursor, TuiApp, View, format_display_warnings,
+    palette::delete_word_before,
+};
 use crate::{
     config::{self, Config},
     device_url::{DeviceUrl, redact_userinfo},
@@ -13,7 +16,8 @@ use crate::{
     tui::theme,
 };
 
-use super::{ConfigField, TuiApp, View, palette::delete_word_before};
+pub(super) const CONCURRENT_MODIFICATION_MESSAGE: &str =
+    "config file changed on disk — press Save again to overwrite it";
 
 impl TuiApp {
     /// Loads the draft from disk and opens the editor.
@@ -28,21 +32,15 @@ impl TuiApp {
     /// the error line. Reading the version from the same open file descriptor
     /// also closes the reader-side TOCTOU window before saving.
     pub fn open_config_editor(&mut self) {
-        self.config_editor_theme_origin = Some(self.theme);
+        self.prepare_modal_transition(true);
+        self.config_editor_theme_origin.get_or_insert(self.theme);
 
         let (version, draft, error) = match self.config_path.as_deref() {
             Some(path) => match config::read_display_config_with_version(path) {
                 Ok((version, display)) => (
                     Some(version),
                     display.config,
-                    (!display.warnings.is_empty()).then(|| {
-                        display
-                            .warnings
-                            .iter()
-                            .map(|warning| sanitize_terminal_text(warning))
-                            .collect::<Vec<_>>()
-                            .join("; ")
-                    }),
+                    format_display_warnings(&display.warnings),
                 ),
                 Err(error) => (
                     // Capture the broken file's version so if another program
@@ -53,6 +51,10 @@ impl TuiApp {
                     Some(format_error_chain(&error)),
                 ),
             },
+            None if self.is_deferred_config_io() => {
+                self.queue_config_op(ConfigOp::LoadEditorDraft);
+                (None, self.config_from_session(), None)
+            }
             None => (None, self.config_from_session(), None),
         };
 
@@ -67,7 +69,7 @@ impl TuiApp {
     /// The draft to edit when there is no config file to read — or when reading
     /// it failed outright (unreadable path, non-object top level), as opposed to
     /// individual fields being malformed.
-    fn config_from_session(&self) -> Config {
+    pub(super) fn config_from_session(&self) -> Config {
         Config {
             server_url: self.configured_url.as_ref().map(ToString::to_string),
             refresh_interval: self.refresh_interval,
@@ -252,7 +254,9 @@ impl TuiApp {
                     true
                 }
                 Err(error) => {
-                    self.config_editor_error = Some(format_error_chain(&error));
+                    self.config_editor_error = Some(
+                        crate::tui::command::format_refresh_parse_error(buffer, error),
+                    );
                     false
                 }
             },
@@ -288,21 +292,24 @@ impl TuiApp {
                     // "re-run the command" advice has no meaning here, because
                     // re-opening the editor would throw the draft away.
                     self.config_draft_version = Some(config::config_version(&path));
-                    self.config_editor_error = Some(
-                        "config file changed on disk — press Save again to overwrite it".to_owned(),
-                    );
+                    self.config_editor_error = Some(CONCURRENT_MODIFICATION_MESSAGE.to_owned());
                 }
                 Err(error) => {
                     self.config_editor_error = Some(format_error_chain(&error));
                 }
             }
+        } else if self.is_deferred_config_io() {
+            self.queue_config_op(ConfigOp::SaveEditorDraft {
+                draft: self.config_draft.clone(),
+                expected: self.config_draft_version.clone(),
+            });
         } else {
             self.apply_draft_to_live_state();
             self.close_config_editor();
         }
     }
 
-    fn apply_draft_to_live_state(&mut self) {
+    pub(super) fn apply_draft_to_live_state(&mut self) {
         self.config_editor_theme_origin = None;
         // A draft address that does not parse leaves the live one alone. This
         // is not the typo case — `config_editor_commit_edit` rejects a bad URL

@@ -1,8 +1,12 @@
 //! Unit tests for CLI parsing, flag resolution, environment seams, help
 //! documentation, and shared stderr error formatting.
 
-mod fetch;
+mod commands;
+mod fetch_history;
+mod fetch_orchestration;
+mod harness;
 mod stdout;
+mod waybar_fallback;
 
 use std::{ffi::OsStr, path::PathBuf, time::Duration};
 
@@ -16,7 +20,7 @@ use crate::{
 
 use super::{
     Cli, CliError, ConfigCommand, StreamColorPolicy,
-    env::{fetch_settings_from, no_color_env_from, recording_path_from},
+    env::{HistoryPaths, fetch_settings_from, no_color_env_from},
     resolve::{CliAction, FetchAction, OneShotFormat, TuiAction, resolve_action},
     write_error,
 };
@@ -28,25 +32,37 @@ fn parse_cli(args: &[&str]) -> Cli {
 }
 
 #[test]
-fn recording_path_opt_out_stops_recording_even_when_empty_value() {
+fn history_paths_opt_out_stops_recording_even_when_empty_value_while_keeping_read_path() {
     let path = PathBuf::from("/tmp/airgradient-cli/history.jsonl");
 
-    assert_eq!(recording_path_from(Some(path.clone()), None), Some(path));
     assert_eq!(
-        recording_path_from(
-            Some(PathBuf::from("/tmp/airgradient-cli/history.jsonl")),
-            Some(OsStr::new("1")),
-        ),
-        None
+        HistoryPaths::from_env(Some(path.clone()), None),
+        HistoryPaths {
+            read: Some(path.clone()),
+            record: Some(path.clone()),
+        }
     );
     assert_eq!(
-        recording_path_from(
-            Some(PathBuf::from("/tmp/airgradient-cli/history.jsonl")),
-            Some(OsStr::new("")),
-        ),
-        None
+        HistoryPaths::from_env(Some(path.clone()), Some(OsStr::new("1"))),
+        HistoryPaths {
+            read: Some(path.clone()),
+            record: None,
+        }
     );
-    assert_eq!(recording_path_from(None, None), None);
+    assert_eq!(
+        HistoryPaths::from_env(Some(path.clone()), Some(OsStr::new(""))),
+        HistoryPaths {
+            read: Some(path),
+            record: None,
+        }
+    );
+    assert_eq!(
+        HistoryPaths::from_env(None, None),
+        HistoryPaths {
+            read: None,
+            record: None,
+        }
+    );
 }
 
 #[test]

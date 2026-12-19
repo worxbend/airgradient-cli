@@ -349,3 +349,35 @@ fn config_editor_push_char_ignores_control_characters() {
         Some("http://192.168.1.5")
     );
 }
+
+#[test]
+fn refresh_interval_error_redacts_embedded_credentials_and_strips_control_sequences() {
+    let mut app = app_with_refresh(refresh(30));
+    app.open_config_editor();
+
+    replace_field(
+        &mut app,
+        ConfigField::RefreshInterval,
+        "http://admin:hunter2@192.168.1.201",
+    );
+    let error = app
+        .config_editor_error
+        .as_deref()
+        .expect("credentialed URL in refresh field must be rejected");
+    assert!(!error.contains("hunter2"), "{error}");
+    assert!(!error.contains("admin"), "{error}");
+    assert!(error.contains("http://***@192.168.1.201"), "{error}");
+    assert!(error.contains("between 5 and 3600"), "{error}");
+
+    // Even if control sequences reach the buffer directly, the formatted error
+    // redacts credentials before stripping escapes.
+    app.config_editor_editing =
+        Some("http://admin:hunter2\x1b]52;c;unterminated@192.168.1.201".to_owned());
+    app.config_editor_confirm();
+    let error = app
+        .config_editor_error
+        .as_deref()
+        .expect("escape-laden credentialed input must be rejected");
+    assert!(!error.contains("hunter2"), "{error}");
+    assert!(!error.chars().any(char::is_control), "{error:?}");
+}

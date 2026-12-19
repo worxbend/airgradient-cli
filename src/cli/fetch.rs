@@ -8,9 +8,8 @@
 //! exits 1.
 
 use std::{
-    io::{self, IsTerminal},
     path::Path,
-    time::{Duration, Instant, SystemTime},
+    time::{Duration, SystemTime},
 };
 
 use crate::{
@@ -26,15 +25,17 @@ use crate::{
 };
 
 use super::{
-    CliError, StreamColorPolicy, env,
+    CliError, StreamColorPolicy,
+    context::{CliContext, SnapshotFetcher},
+    env::HistoryPaths,
     resolve::{FetchAction, OneShotFormat},
 };
 
-pub(super) struct FetchedReading {
-    pub snapshot: sensors::SensorSnapshot,
-    pub previous: Option<sensors::SensorSnapshot>,
-    pub device_url: DeviceUrl,
-    pub fetch_duration: Duration,
+struct FetchedReading {
+    snapshot: sensors::SensorSnapshot,
+    previous: Option<sensors::SensorSnapshot>,
+    device_url: DeviceUrl,
+    fetch_duration: Duration,
 }
 
 struct FetchFailure {
@@ -58,22 +59,24 @@ impl FetchFailure {
     }
 }
 
-pub(super) struct CachedReading<'a> {
-    pub reading: &'a history::Reading,
-    pub now: SystemTime,
+struct CachedReading<'a> {
+    reading: &'a history::Reading,
+    now: SystemTime,
 }
 
-pub(super) async fn run_fetch(action: FetchAction) -> Result<(), CliError> {
-    match fetch_reading(&action).await {
-        Ok(fetched) => render_fetched(&action.format, &fetched),
+pub(super) async fn run_fetch<C, F>(
+    action: FetchAction,
+    ctx: &mut CliContext<'_, C, F>,
+) -> Result<(), CliError>
+where
+    C: FnMut() -> SystemTime,
+    F: SnapshotFetcher,
+{
+    match fetch_reading(&action, ctx).await {
+        Ok(fetched) => render_fetched(&action.format, &fetched, ctx),
         Err(failure) => match &action.format {
             OneShotFormat::Waybar { template } => {
-                waybar_failure(
-                    &failure.error,
-                    action.verbose,
-                    failure.device_url.as_ref(),
-                    template.as_ref(),
-                );
+                waybar_failure(&failure, action.verbose, template.as_ref(), ctx);
                 Ok(())
             }
             OneShotFormat::Text { .. } | OneShotFormat::Json => Err(failure.error),
@@ -81,39 +84,42 @@ pub(super) async fn run_fetch(action: FetchAction) -> Result<(), CliError> {
     }
 }
 
-async fn fetch_reading(action: &FetchAction) -> Result<FetchedReading, FetchFailure> {
-    let fetch_settings = env::fetch_settings().map_err(FetchFailure::without_url)?;
+async fn fetch_reading<C, F>(
+    action: &FetchAction,
+    ctx: &mut CliContext<'_, C, F>,
+) -> Result<FetchedReading, FetchFailure>
+where
+    C: FnMut() -> SystemTime,
+    F: SnapshotFetcher,
+{
+    let fetch_settings = ctx
+        .env
+        .take_fetch_settings()
+        .map_err(FetchFailure::without_url)?;
     let device_url = resolve_device_url(
         action.url_override.as_deref(),
         action.config_path.as_deref(),
     )
     .map_err(FetchFailure::without_url)?;
-    let client = match fetch_settings.build_client() {
-        Ok(client) => client,
+
+    let fetched = match ctx.fetcher.fetch(fetch_settings, &device_url).await {
+        Ok(fetched) => fetched,
         Err(error) => return Err(FetchFailure::with_url(error.into(), device_url)),
     };
 
-    let started = Instant::now();
-    let payload = match client.fetch_current_measures(&device_url).await {
-        Ok(payload) => payload,
-        Err(error) => return Err(FetchFailure::with_url(error.into(), device_url)),
-    };
-    let fetch_duration = started.elapsed();
-    let snapshot = sensors::parse_snapshot(&payload);
-    let history_path = env::history_path();
-    let record_path = env::recording_path();
+    let now = ctx.now();
     let previous = previous_and_record(
-        history_path.as_deref(),
-        record_path.as_deref(),
-        &snapshot,
+        &ctx.env.history_paths,
+        &fetched.snapshot,
         &action.format,
+        now,
     );
 
     Ok(FetchedReading {
-        snapshot,
+        snapshot: fetched.snapshot,
         previous,
         device_url,
-        fetch_duration,
+        fetch_duration: fetched.duration,
     })
 }
 
@@ -122,7 +128,7 @@ async fn fetch_reading(action: &FetchAction) -> Result<FetchedReading, FetchFail
 ///
 /// Uses [`config::read_server_url`] so unrelated TUI/desktop fields drifting in
 /// the shared config file do not break one-shot or Waybar fetches.
-pub(super) fn resolve_device_url(
+fn resolve_device_url(
     url_override: Option<&str>,
     config_override: Option<&Path>,
 ) -> Result<DeviceUrl, CliError> {
@@ -137,7 +143,7 @@ pub(super) fn resolve_device_url(
 
 /// Formats a fetched reading for the requested one-shot output mode, including
 /// the trailing newline expected on stdout.
-pub(super) fn format_fetched(
+fn format_fetched(
     format: &OneShotFormat,
     fetched: &FetchedReading,
     text_color_enabled: bool,
@@ -170,45 +176,55 @@ pub(super) fn format_fetched(
     }
 }
 
-fn render_fetched(format: &OneShotFormat, fetched: &FetchedReading) -> Result<(), CliError> {
+fn render_fetched<C, F>(
+    format: &OneShotFormat,
+    fetched: &FetchedReading,
+    ctx: &mut CliContext<'_, C, F>,
+) -> Result<(), CliError> {
     let no_color_flag = matches!(format, OneShotFormat::Text { no_color: true });
     let text_color_enabled = StreamColorPolicy {
         no_color_flag,
-        stream_is_tty: io::stdout().is_terminal(),
-        no_color_env: env::no_color_env(),
+        stream_is_tty: ctx.io.stdout_is_tty(),
+        no_color_env: ctx.env.no_color,
     }
     .is_enabled();
     let rendered = format_fetched(format, fetched, text_color_enabled)?;
-    super::write_stdout(&rendered)
+    ctx.io.write_stdout(&rendered)
 }
 
-fn waybar_failure(
-    error: &CliError,
+fn waybar_failure<C, F>(
+    failure: &FetchFailure,
     verbose: u8,
-    device_url: Option<&DeviceUrl>,
     template: Option<&WaybarTemplate>,
-) {
-    super::print_error(error, verbose);
-    let cached = if shows_cached_reading(error) {
-        env::history_path().as_deref().and_then(latest_reading_at)
+    ctx: &mut CliContext<'_, C, F>,
+) where
+    C: FnMut() -> SystemTime,
+{
+    ctx.io.write_error(&failure.error, verbose);
+    let cached = if shows_cached_reading(&failure.error) {
+        ctx.env
+            .history_paths
+            .read
+            .as_deref()
+            .and_then(latest_reading_at)
     } else {
         None
     };
+    let now = ctx.now();
     let json = render_waybar_failure(
-        error,
-        device_url,
+        &failure.error,
+        failure.device_url.as_ref(),
         template,
-        cached.as_ref().map(|reading| CachedReading {
-            reading,
-            now: SystemTime::now(),
-        }),
+        cached
+            .as_ref()
+            .map(|reading| CachedReading { reading, now }),
     );
-    if let Err(write_error) = super::write_stdout_line(&json) {
-        super::print_error(&write_error, verbose);
+    if let Err(write_error) = ctx.io.write_stdout_line(&json) {
+        ctx.io.write_error(&write_error, verbose);
     }
 }
 
-pub(super) fn render_waybar_failure(
+fn render_waybar_failure(
     error: &CliError,
     device_url: Option<&DeviceUrl>,
     template: Option<&WaybarTemplate>,
@@ -241,7 +257,7 @@ pub(super) fn render_waybar_failure(
 /// Local setup or configuration errors (missing URL, invalid `--url`, corrupt
 /// config, invalid timeout override, HTTP client build failure) must render
 /// `offline` rather than disguising a misconfiguration behind stale history.
-pub(super) fn shows_cached_reading(error: &CliError) -> bool {
+fn shows_cached_reading(error: &CliError) -> bool {
     matches!(error, CliError::Device(err) if err.is_poll_failure())
 }
 
@@ -249,18 +265,20 @@ pub(super) fn shows_cached_reading(error: &CliError) -> bool {
 /// appends the new snapshot when recording is enabled.
 ///
 /// The read happens *before* the append so the returned baseline is never the
-/// snapshot we just fetched, and reads from `history_path` independently of
-/// `record_path` so `AIRGRADIENT_CLI_NO_HISTORY` stays read-only without
-/// discarding trends from existing history. Waybar never renders trends, so it
-/// skips reading `history.jsonl` on every poll.
-pub(super) fn previous_and_record(
-    history_path: Option<&Path>,
-    record_path: Option<&Path>,
+/// snapshot we just fetched, and reads from `history_paths.read` independently
+/// of `history_paths.record` so `AIRGRADIENT_CLI_NO_HISTORY` stays read-only
+/// without discarding trends from existing history. Waybar never renders
+/// trends, so it skips reading `history.jsonl` on every poll.
+fn previous_and_record(
+    history_paths: &HistoryPaths,
     snapshot: &sensors::SensorSnapshot,
     format: &OneShotFormat,
+    now: SystemTime,
 ) -> Option<sensors::SensorSnapshot> {
     let previous = match format {
-        OneShotFormat::Text { .. } | OneShotFormat::Json => history_path
+        OneShotFormat::Text { .. } | OneShotFormat::Json => history_paths
+            .read
+            .as_deref()
             .and_then(latest_reading_at)
             .map(|reading| reading.snapshot),
         OneShotFormat::Waybar { .. } => None,
@@ -269,10 +287,10 @@ pub(super) fn previous_and_record(
     // Skip all-empty snapshots (e.g. a rebooting/warming-up monitor returning
     // `{}` or only sentinel values) so they cannot poison trends or Waybar
     // stale fallback while live output still renders `--`/`null`.
-    if let Some(path) = record_path
+    if let Some(path) = history_paths.record.as_deref()
         && snapshot.has_any_reading()
     {
-        append_reading(path, snapshot);
+        append_reading(path, snapshot, now);
     }
 
     previous
@@ -281,7 +299,7 @@ pub(super) fn previous_and_record(
 /// Loads the most recent non-empty recorded reading at `path`, logging I/O
 /// failures as warnings so `-v`/`-vv` surfaces storage issues without failing
 /// the fetch.
-pub(super) fn latest_reading_at(path: &Path) -> Option<history::Reading> {
+fn latest_reading_at(path: &Path) -> Option<history::Reading> {
     history::load_latest_non_empty(path)
         .inspect_err(|error| {
             tracing::warn!(
@@ -295,8 +313,8 @@ pub(super) fn latest_reading_at(path: &Path) -> Option<history::Reading> {
 
 /// Appends one reading to `path`, logging I/O failures as warnings so a broken
 /// history path never turns a successful reading into a failed command.
-pub(super) fn append_reading(path: &Path, snapshot: &sensors::SensorSnapshot) {
-    let reading = history::Reading::new(SystemTime::now(), snapshot.clone());
+fn append_reading(path: &Path, snapshot: &sensors::SensorSnapshot, now: SystemTime) {
+    let reading = history::Reading::new(now, snapshot.clone());
     let _ = history::append(path, &reading).inspect_err(|error| {
         tracing::warn!(
             path = %path.display(),

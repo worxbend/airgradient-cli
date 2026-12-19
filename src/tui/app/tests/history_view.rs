@@ -263,3 +263,44 @@ fn typed_history_metric_id_and_series_match_cursor_selection() {
     assert_eq!(app.history_metric_id(), MetricId::Humidity);
     assert_eq!(app.metric_history_for(MetricId::Humidity), vec![None, None]);
 }
+
+#[test]
+fn empty_snapshots_do_not_evict_prior_history_or_inflate_reading_history() {
+    let mut app = app_with_refresh(refresh(30));
+
+    // An empty snapshot on a fresh app adds nothing to history.
+    app.finish_fetch_success(
+        SensorSnapshot::default(),
+        Duration::from_millis(50),
+        UNIX_EPOCH + Duration::from_secs(10),
+    );
+    assert_eq!(app.reading_history().len(), 0);
+
+    // Fill the ring buffer completely with valid readings.
+    for i in 0..MAX_READING_HISTORY as u64 {
+        app.finish_fetch_success(
+            snapshot(10.0 + i as f64, 500.0 + i as f64),
+            Duration::from_millis(50),
+            UNIX_EPOCH + Duration::from_secs(100 + i),
+        );
+    }
+    assert_eq!(app.reading_history().len(), MAX_READING_HISTORY);
+
+    // Subsequent empty snapshots must not evict valid readings or inflate length.
+    for offset in 0..5u64 {
+        app.finish_fetch_success(
+            SensorSnapshot::default(),
+            Duration::from_millis(50),
+            UNIX_EPOCH + Duration::from_secs(500 + offset),
+        );
+    }
+
+    let kept: Vec<&Reading> = app.reading_history().collect();
+    assert_eq!(kept.len(), MAX_READING_HISTORY);
+    assert_eq!(kept.first().unwrap().at_unix_secs, 100);
+    assert_eq!(kept.first().unwrap().snapshot.aqi, Some(10.0));
+    assert_eq!(
+        kept.last().unwrap().at_unix_secs,
+        100 + MAX_READING_HISTORY as u64 - 1
+    );
+}

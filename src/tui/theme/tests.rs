@@ -65,6 +65,25 @@ fn blend_passes_through_non_rgb_colors() {
 }
 
 #[test]
+fn blend_guards_non_finite_and_clamps_out_of_range_factors() {
+    let base = Color::Rgb(40, 80, 120);
+    let tint = Color::Rgb(40, 200, 10);
+
+    for non_finite in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        assert_eq!(
+            blend(base, tint, non_finite),
+            base,
+            "non-finite factor {non_finite:?} must return base"
+        );
+    }
+
+    assert_eq!(blend(base, tint, -0.5), base);
+    assert_eq!(blend(base, tint, -10.0), base);
+    assert_eq!(blend(base, tint, 1.5), tint);
+    assert_eq!(blend(base, tint, 10.0), tint);
+}
+
+#[test]
 fn status_color_covers_every_status_distinctly_for_every_theme() {
     for theme in ALL {
         let colors = Status::ALL.map(|status| theme.status_color(status));

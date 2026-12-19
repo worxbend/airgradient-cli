@@ -1,6 +1,6 @@
 //! Process environment reads for CLI runtime settings.
 //!
-//! Keeps environment variable access behind pure helpers ([`recording_path_from`],
+//! Keeps environment variable access behind pure helpers ([`HistoryPaths::from_env`],
 //! [`fetch_settings_from`], and [`no_color_env_from`]) so unit tests exercise
 //! the exact decision logic without mutating process-wide environment variables.
 
@@ -20,34 +20,40 @@ const FETCH_TIMEOUT_ENV: &str = "AIRGRADIENT_CLI_FETCH_TIMEOUT_MS";
 /// value disables ANSI color; an unset or empty variable has no effect.
 const NO_COLOR_ENV: &str = "NO_COLOR";
 
-/// Where the reading history lives, for *reading* it.
+/// Reading-history paths resolved once per CLI invocation.
 ///
-/// `None` when no data directory can be resolved. Deliberately not an error: a
-/// machine with neither `XDG_DATA_HOME` nor `HOME` set can still fetch and
-/// display readings, and refusing to start the dashboard over a missing chart
-/// would be the wrong trade.
-pub(super) fn history_path() -> Option<PathBuf> {
-    history::resolve_history_path(None).ok()
+/// `read` and `record` stay distinct because `AIRGRADIENT_CLI_NO_HISTORY`
+/// disables appending new entries while still allowing trends, TUI charts, and
+/// Waybar stale fallback to read existing history. Missing data directories
+/// resolve to `None` rather than failing a command.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct HistoryPaths {
+    pub read: Option<PathBuf>,
+    pub record: Option<PathBuf>,
 }
 
-/// Where new readings are recorded, or `None` to record nothing.
-///
-/// The same file as [`history_path`], minus callers that opted out via
-/// `AIRGRADIENT_CLI_NO_HISTORY`. Deliberately does *not* gate reading so
-/// replaying an existing history still works read-only.
-pub(super) fn recording_path() -> Option<PathBuf> {
-    recording_path_from(history_path(), env::var_os(NO_HISTORY_ENV).as_deref())
-}
-
-pub(super) fn recording_path_from(
-    history_path: Option<PathBuf>,
-    no_history_opt_out: Option<&OsStr>,
-) -> Option<PathBuf> {
-    if no_history_opt_out.is_some() {
-        return None;
+impl HistoryPaths {
+    pub(super) fn resolve() -> Self {
+        Self::from_env(
+            history::resolve_history_path(None).ok(),
+            env::var_os(NO_HISTORY_ENV).as_deref(),
+        )
     }
 
-    history_path
+    pub(super) fn from_env(
+        history_path: Option<PathBuf>,
+        no_history_opt_out: Option<&OsStr>,
+    ) -> Self {
+        let record = if no_history_opt_out.is_some() {
+            None
+        } else {
+            history_path.clone()
+        };
+        Self {
+            read: history_path,
+            record,
+        }
+    }
 }
 
 pub(super) fn fetch_settings() -> Result<device::FetchSettings, CliError> {

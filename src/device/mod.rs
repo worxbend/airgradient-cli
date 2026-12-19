@@ -68,6 +68,14 @@ impl FetchSettings {
     ///
     /// Prefer [`Self::build_client`] so the hardened invariants stay
     /// encapsulated in [`DeviceClient`].
+    #[deprecated(
+        note = "use FetchSettings::build_client to keep LAN-only HTTP invariants encapsulated in DeviceClient"
+    )]
+    pub fn client(self) -> Result<Client, DeviceError> {
+        self.build_reqwest_client()
+    }
+
+    /// Builds the underlying `reqwest::Client` with LAN-only hardening.
     ///
     /// Redirects are disabled on purpose. The tool talks to exactly one
     /// endpoint on a device the user named; following a `302 Location:` would
@@ -79,7 +87,7 @@ impl FetchSettings {
     /// queried directly on the local LAN, so ambient `HTTP_PROXY`/`HTTPS_PROXY`
     /// or `ALL_PROXY` environment variables must neither intercept requests nor
     /// leak private LAN addresses to an external proxy.
-    pub fn client(self) -> Result<Client, DeviceError> {
+    fn build_reqwest_client(self) -> Result<Client, DeviceError> {
         Client::builder()
             .timeout(self.timeout)
             .redirect(redirect::Policy::none())
@@ -109,12 +117,12 @@ pub struct DeviceClient {
 
 impl DeviceClient {
     pub fn new(settings: FetchSettings) -> Result<Self, DeviceError> {
-        let client = settings.client()?;
+        let client = settings.build_reqwest_client()?;
         Ok(Self { client })
     }
 
     pub async fn fetch_current_measures(&self, base_url: &DeviceUrl) -> Result<Value, DeviceError> {
-        fetch_current_measures_with_client(&self.client, base_url).await
+        fetch_with_reqwest_client(&self.client, base_url).await
     }
 }
 
@@ -162,7 +170,15 @@ impl DeviceError {
     }
 }
 
+#[deprecated(note = "use DeviceClient::fetch_current_measures to enforce LAN-only HTTP invariants")]
 pub async fn fetch_current_measures_with_client(
+    client: &Client,
+    base_url: &DeviceUrl,
+) -> Result<Value, DeviceError> {
+    fetch_with_reqwest_client(client, base_url).await
+}
+
+async fn fetch_with_reqwest_client(
     client: &Client,
     base_url: &DeviceUrl,
 ) -> Result<Value, DeviceError> {

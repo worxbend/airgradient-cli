@@ -1,77 +1,12 @@
 //! Runtime tests for termination signals, startup diagnostic routing, and
 //! post-reconciliation / idle redraw hygiene.
 
-use std::future;
-
 use crate::{
     history,
     tui::app::{PaletteMessage, PaletteMessageKind},
 };
 
 use super::*;
-
-/// Terminal fake whose `poll_event` or `read_event` stays pending until
-/// cancelled by `ShutdownSignal`, proving termination signals interrupt
-/// blocking terminal I/O and still drive full teardown.
-struct PendingInputTerminal {
-    park_on_read: bool,
-    trigger: Option<ShutdownTrigger>,
-    draws: usize,
-    cleanup_called: bool,
-}
-
-impl PendingInputTerminal {
-    fn parking_poll(trigger: ShutdownTrigger) -> Self {
-        Self {
-            park_on_read: false,
-            trigger: Some(trigger),
-            draws: 0,
-            cleanup_called: false,
-        }
-    }
-
-    fn parking_read(trigger: ShutdownTrigger) -> Self {
-        Self {
-            park_on_read: true,
-            trigger: Some(trigger),
-            draws: 0,
-            cleanup_called: false,
-        }
-    }
-}
-
-impl TerminalRuntime for PendingInputTerminal {
-    fn enter(&mut self) -> Result<(), RuntimeError> {
-        Ok(())
-    }
-
-    fn draw(&mut self, _app: &TuiApp) -> Result<(), RuntimeError> {
-        self.draws += 1;
-        Ok(())
-    }
-
-    async fn poll_event(&mut self, _timeout: Duration) -> Result<bool, RuntimeError> {
-        if self.park_on_read {
-            return Ok(true);
-        }
-        if let Some(trigger) = self.trigger.take() {
-            trigger.trigger();
-        }
-        future::pending().await
-    }
-
-    async fn read_event(&mut self, _mode: InputMode) -> Result<RuntimeEvent, RuntimeError> {
-        if let Some(trigger) = self.trigger.take() {
-            trigger.trigger();
-        }
-        future::pending().await
-    }
-
-    fn cleanup(&mut self) -> Result<(), RuntimeError> {
-        self.cleanup_called = true;
-        Ok(())
-    }
-}
 
 #[cfg(unix)]
 #[tokio::test]
@@ -86,17 +21,16 @@ async fn shutdown_signal_during_splash_skips_fetch_and_restores_terminal() {
     let mut terminal = PendingInputTerminal::parking_poll(trigger);
     let mut fetcher = HarnessFetcher::new([Ok(successful_payload())]);
     let mut app = app(Some(configured_url()));
+    let mut clock = FakeClock::new(test_clock_start());
 
-    run_with_adapters_with_refresh_interval(
-        &mut terminal,
+    run_session(
         &mut app,
-        &mut fetcher,
-        AdapterRunOptions {
-            refresh_schedule_interval: Duration::from_secs(30),
-            show_splash: true,
-            history_writer: None,
-            shutdown: &mut shutdown,
+        LoopAdapters {
+            terminal: &mut terminal,
+            fetcher: &mut fetcher,
+            clock: &mut clock,
         },
+        AdapterRunOptions::new(Duration::from_secs(30), &mut shutdown).with_splash(true),
     )
     .await
     .expect("signal during splash should exit cleanly");
@@ -120,17 +54,17 @@ async fn shutdown_signal_while_poll_blocks_cancels_fetch_flushes_history_and_cle
     let mut terminal = PendingInputTerminal::parking_poll(trigger);
     let mut fetcher = SpawnedPendingFetcher::default();
     let mut app = app(Some(configured_url()));
+    let mut clock = FakeClock::new(test_clock_start());
 
-    run_with_adapters_with_refresh_interval(
-        &mut terminal,
+    run_session(
         &mut app,
-        &mut fetcher,
-        AdapterRunOptions {
-            refresh_schedule_interval: Duration::from_secs(30),
-            show_splash: false,
-            history_writer: Some(&writer),
-            shutdown: &mut shutdown,
+        LoopAdapters {
+            terminal: &mut terminal,
+            fetcher: &mut fetcher,
+            clock: &mut clock,
         },
+        AdapterRunOptions::new(Duration::from_secs(30), &mut shutdown)
+            .with_history_writer(Some(&writer)),
     )
     .await
     .expect("signal during poll_event should exit cleanly");
@@ -150,17 +84,16 @@ async fn shutdown_signal_while_read_blocks_cancels_fetch_and_restores_terminal()
     let mut terminal = PendingInputTerminal::parking_read(trigger);
     let mut fetcher = SpawnedPendingFetcher::default();
     let mut app = app(Some(configured_url()));
+    let mut clock = FakeClock::new(test_clock_start());
 
-    run_with_adapters_with_refresh_interval(
-        &mut terminal,
+    run_session(
         &mut app,
-        &mut fetcher,
-        AdapterRunOptions {
-            refresh_schedule_interval: Duration::from_secs(30),
-            show_splash: false,
-            history_writer: None,
-            shutdown: &mut shutdown,
+        LoopAdapters {
+            terminal: &mut terminal,
+            fetcher: &mut fetcher,
+            clock: &mut clock,
         },
+        AdapterRunOptions::new(Duration::from_secs(30), &mut shutdown),
     )
     .await
     .expect("signal during read_event should exit cleanly");
@@ -180,17 +113,16 @@ async fn dropping_shutdown_trigger_without_firing_does_not_terminate_loop() {
     let mut fetcher =
         HarnessFetcher::new([Ok(successful_payload()), Ok(later_successful_payload())]);
     let mut app = app(Some(configured_url()));
+    let mut clock = FakeClock::new(test_clock_start());
 
-    run_with_adapters_with_refresh_interval(
-        &mut terminal,
+    run_session(
         &mut app,
-        &mut fetcher,
-        AdapterRunOptions {
-            refresh_schedule_interval: Duration::from_secs(30),
-            show_splash: false,
-            history_writer: None,
-            shutdown: &mut shutdown,
+        LoopAdapters {
+            terminal: &mut terminal,
+            fetcher: &mut fetcher,
+            clock: &mut clock,
         },
+        AdapterRunOptions::new(Duration::from_secs(30), &mut shutdown),
     )
     .await
     .expect("dropping unused trigger must not abort the loop");
@@ -281,7 +213,7 @@ async fn clearing_url_mid_fetch_draws_once_reconciled_without_transient_fetching
 #[tokio::test]
 async fn switching_url_via_palette_draws_once_after_reconciliation() {
     let url_a = configured_url();
-    let url_b = DeviceUrl::parse("http://192.168.1.202/").expect("second URL should parse");
+    let url_b = second_url();
     let command = format!("url {}", url_b.as_str());
 
     let mut terminal = HarnessTerminal::with_events(
@@ -322,13 +254,26 @@ async fn unconfigured_idle_dashboard_skips_redraws_when_refresh_deadlines_pass()
         .await
         .expect("idle unconfigured loop should exit cleanly");
 
-    let draw_calls = terminal
-        .calls
-        .iter()
-        .filter(|call| **call == RuntimeCall::Draw)
-        .count();
     assert_eq!(
-        draw_calls, 1,
+        terminal.draw_count(),
+        1,
         "unconfigured dashboard must not redraw when refresh deadlines pass with no URL"
+    );
+}
+
+#[tokio::test]
+async fn escape_on_idle_dashboard_skips_spurious_redraw() {
+    let mut terminal = HarnessTerminal::with_events([RuntimeEvent::Escape, RuntimeEvent::Quit]);
+    let mut fetcher = HarnessFetcher::new([]);
+    let mut app = app(None);
+
+    run_with_adapters(&mut terminal, &mut app, &mut fetcher)
+        .await
+        .expect("idle escape should finish cleanly");
+
+    assert_eq!(
+        terminal.draw_count(),
+        1,
+        "Escape on idle Dashboard must not emit an extra redraw beyond startup"
     );
 }

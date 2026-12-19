@@ -164,17 +164,17 @@ fn merge_and_write_config(
         })?;
     }
 
-    let known_values = serde_json::to_value(config).map_err(ConfigError::Serialize)?;
-    let known_object = known_values
-        .as_object()
-        .expect("Config serializes to a JSON object");
+    let Value::Object(known_object) =
+        serde_json::to_value(config).map_err(ConfigError::Serialize)?
+    else {
+        return Err(ConfigError::Serialize(serde::ser::Error::custom(
+            "Config did not serialize to a JSON object",
+        )));
+    };
 
-    for (key, value) in known_object {
-        object.insert(key.clone(), value.clone());
-    }
+    object.extend(known_object);
 
-    let mut contents =
-        serde_json::to_string_pretty(&Value::Object(object)).map_err(ConfigError::Serialize)?;
+    let mut contents = serde_json::to_string_pretty(&object).map_err(ConfigError::Serialize)?;
     contents.push('\n');
 
     // Errors are given the config's own shape here rather than in the shared

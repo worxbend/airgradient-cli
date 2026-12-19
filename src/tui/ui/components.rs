@@ -197,7 +197,7 @@ pub(super) fn render_input(frame: &mut Frame<'_>, area: Rect, line: Line<'_>, st
         return;
     }
 
-    // Blank every cell in `area` with `style` before drawing so a shorter
+    // Blank every cell in `clamped` with `style` before drawing so a shorter
     // cropped tail cannot leave behind stale glyphs or wide-char continuation
     // cells, without introducing `Clear`'s `Color::Reset` holes.
     let buffer = frame.buffer_mut();
@@ -210,8 +210,8 @@ pub(super) fn render_input(frame: &mut Frame<'_>, area: Rect, line: Line<'_>, st
         }
     }
 
-    if line.width() <= usize::from(area.width) {
-        frame.render_widget(Paragraph::new(line).style(style), area);
+    if line.width() <= usize::from(clamped.width) {
+        frame.render_widget(Paragraph::new(line).style(style), clamped);
         return;
     }
     let graphemes = line.styled_graphemes(style).collect::<Vec<_>>();
@@ -220,13 +220,13 @@ pub(super) fn render_input(frame: &mut Frame<'_>, area: Rect, line: Line<'_>, st
     for grapheme in graphemes.into_iter().rev() {
         let span = Span::styled(grapheme.symbol, grapheme.style);
         width += span.width();
-        if width > usize::from(area.width) {
+        if width > usize::from(clamped.width) {
             break;
         }
         spans.push(span);
     }
     spans.reverse();
-    frame.render_widget(Paragraph::new(Line::from(spans)).style(style), area);
+    frame.render_widget(Paragraph::new(Line::from(spans)).style(style), clamped);
 }
 
 /// Log-style feedback shared by errors and command results; labels carry severity without color.
@@ -408,5 +408,43 @@ mod tests {
         assert_eq!(buffer[(8, 0)].bg, expected_bg);
         assert_eq!(buffer[(9, 0)].symbol(), " ");
         assert_eq!(buffer[(9, 0)].bg, expected_bg);
+    }
+
+    #[test]
+    fn render_input_uses_clamped_width_when_area_extends_past_frame_right_edge() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let theme = Theme::default_theme();
+        let style = theme.selected_style();
+        let expected_bg = style.bg.expect("selected bg");
+        let overflowing_area = Rect::new(2, 0, 16, 1);
+
+        let mut terminal = Terminal::new(TestBackend::new(12, 1)).expect("terminal");
+        let mut frame_buffer = None;
+        terminal
+            .draw(|frame| {
+                frame.render_widget(
+                    Paragraph::new("0123456789AB").style(theme.surface_style()),
+                    frame.area(),
+                );
+                // Line width is 15 (<= overflowing area.width 16, > clamped width 10),
+                // so using unclamped `area` would clip `TAIL█` past the right edge.
+                render_input(
+                    frame,
+                    overflowing_area,
+                    Line::from("abcdefghijTAIL█"),
+                    style,
+                );
+                frame_buffer = Some(frame.buffer_mut().clone());
+            })
+            .expect("render");
+
+        let buffer = frame_buffer.expect("captured frame buffer");
+        let clamped_text: String = (2..12).map(|x| buffer[(x, 0)].symbol()).collect();
+        assert_eq!(clamped_text, "fghijTAIL█");
+        for x in 2..12 {
+            assert_eq!(buffer[(x, 0)].bg, expected_bg);
+            assert_ne!(buffer[(x, 0)].bg, Color::Reset);
+        }
     }
 }

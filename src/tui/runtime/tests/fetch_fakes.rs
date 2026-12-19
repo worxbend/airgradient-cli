@@ -3,8 +3,10 @@
 //! [`HarnessFetcher`] is the workhorse: it hands back scripted completions
 //! (including `None` for "still in flight") and counts cancellations, so the
 //! scheduler's coalescing and cancel-on-shutdown rules are observable.
-//! The other two spawn real tokio tasks, which is what makes cancellation of
-//! genuinely pending work testable.
+//! [`StampedFetcher`] yields explicitly stamped generations (or injected recv
+//! errors) for direct [`FetchScheduler`] tests. [`YieldingFetcher`] and
+//! [`SpawnedPendingFetcher`] spawn real tokio tasks so cancellation of
+//! genuinely pending work is testable.
 
 use std::{
     collections::VecDeque,
@@ -226,6 +228,35 @@ impl MeasureFetchWorker for SpawnedPendingFetcher {
                 Err(error) => return Err(RuntimeError::FetchTask(error.to_string())),
             }
         }
+        Ok(())
+    }
+}
+
+/// Worker that yields explicitly stamped completions (or injected recv errors)
+/// so scheduler generation-correlation and failure-cleanup tests can control
+/// each poll deterministically.
+#[derive(Default)]
+pub(super) struct StampedFetcher {
+    pub(super) calls: Vec<(FetchGeneration, DeviceUrl)>,
+    pub(super) ready: VecDeque<Result<FetchCompletion, RuntimeError>>,
+    pub(super) cancellations: usize,
+}
+
+impl MeasureFetchWorker for StampedFetcher {
+    fn start_fetch(&mut self, generation: FetchGeneration, base_url: DeviceUrl) {
+        self.calls.push((generation, base_url));
+    }
+
+    async fn recv_ready_fetch(&mut self) -> Result<Option<FetchCompletion>, RuntimeError> {
+        match self.ready.pop_front() {
+            Some(Ok(completion)) => Ok(Some(completion)),
+            Some(Err(error)) => Err(error),
+            None => Ok(None),
+        }
+    }
+
+    async fn cancel_fetch(&mut self) -> Result<(), RuntimeError> {
+        self.cancellations += 1;
         Ok(())
     }
 }

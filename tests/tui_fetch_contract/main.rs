@@ -11,7 +11,10 @@ mod harness;
 
 use std::{error::Error, thread};
 
-use airgradient_cli::tui::runtime::TUI_TEST_REFRESH_INTERVAL_MS_ENV;
+use airgradient_cli::{
+    sensors::{self, SensorSnapshot},
+    tui::runtime::TUI_TEST_REFRESH_INTERVAL_MS_ENV,
+};
 use harness::{
     INTERVAL_REFRESH_TIMEOUT, NO_EARLY_INTERVAL_REFRESH_OBSERVATION, PRODUCTION_REFRESH_SECS,
     STARTUP_TIMEOUT, ServerResponse, TEST_REFRESH_INTERVAL_MS, TestConfig, TestServer,
@@ -105,14 +108,46 @@ fn tui_startup_failure_still_requests_current_measures_endpoint() -> Result<(), 
             screen.contains("503") && screen.contains("--"),
             "failed startup frame missing 503 error or '--' placeholder:\n{screen}"
         );
-        for fabricated_zero in ["AQI 0", "0 ppm", "0.0 ug/m3", "0.0 °C"] {
+        let zero_markers = fabricated_zero_markers();
+        assert!(
+            zero_markers.iter().any(|marker| marker == "0.0 C"),
+            "zero-marker guard should derive the real temperature unit '0.0 C': {zero_markers:?}"
+        );
+        for fabricated_zero in zero_markers {
             assert!(
-                !screen.contains(fabricated_zero),
+                !screen.contains(&fabricated_zero),
                 "failed startup fetch must never fabricate {fabricated_zero:?}:\n{screen}"
             );
         }
     }
     Ok(())
+}
+
+fn fabricated_zero_markers() -> Vec<String> {
+    let all_zeros = SensorSnapshot {
+        aqi: Some(0.0),
+        co2: Some(0.0),
+        pm25: Some(0.0),
+        pm1: Some(0.0),
+        pm10: Some(0.0),
+        pm03_count: Some(0.0),
+        tvoc: Some(0.0),
+        nox: Some(0.0),
+        temperature_c: Some(0.0),
+        humidity: Some(0.0),
+    };
+    let mut markers = Vec::new();
+    for metric in sensors::metrics(&all_zeros, None).iter() {
+        let marker = if metric.unit.is_empty() {
+            format!("{} {}", metric.label, metric.reading_text())
+        } else {
+            metric.reading_text()
+        };
+        if !markers.contains(&marker) {
+            markers.push(marker);
+        }
+    }
+    markers
 }
 
 #[test]

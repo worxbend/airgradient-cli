@@ -106,7 +106,7 @@ impl TuiApp {
         let before = metrics(previous, None);
         let after = metrics(next, None);
 
-        let mut raised: Vec<AirAlert> = before
+        let raised: Vec<AirAlert> = before
             .iter()
             .zip(after.iter())
             .filter_map(|(previous_metric, current_metric)| {
@@ -114,22 +114,32 @@ impl TuiApp {
             })
             .collect();
 
+        if raised.is_empty() {
+            return;
+        }
+
+        // Keep the active front alert untouched so the current toast never
+        // flickers away mid-display, while letting newly arrived hazards
+        // displace lower-priority alerts waiting behind it.
+        let mut waiting: Vec<AirAlert> = if self.air_alerts.len() > 1 {
+            self.air_alerts.drain(1..).collect()
+        } else {
+            Vec::new()
+        };
+        waiting.extend(raised);
+
         // Worst first, so a queue that has to be truncated keeps the news that
         // matters. `Recovered` alerts rank below every warning for the same
         // reason.
-        raised.sort_by_key(|alert| {
+        waiting.sort_by_key(|alert| {
             (
                 alert.kind == AlertKind::Recovered,
                 std::cmp::Reverse(alert.status.rank()),
             )
         });
 
-        for alert in raised {
-            if self.air_alerts.len() >= MAX_QUEUED_ALERTS {
-                break;
-            }
-            self.air_alerts.push_back(alert);
-        }
+        let remaining = MAX_QUEUED_ALERTS.saturating_sub(self.air_alerts.len());
+        self.air_alerts.extend(waiting.into_iter().take(remaining));
     }
 
     /// Drops the showing alert once its time is up, promoting the next.

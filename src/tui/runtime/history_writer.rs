@@ -17,6 +17,8 @@ use tokio::sync::{
 
 use crate::history::{self, Reading};
 
+use super::terminal_teardown::suppress_terminal_panic_restore;
+
 /// Maximum readings buffered ahead of the background writer before new
 /// snapshots are dropped rather than stalling the interactive UI.
 pub(super) const HISTORY_QUEUE_CAPACITY: usize = 64;
@@ -50,7 +52,7 @@ impl HistoryWriter {
         })
     }
 
-    fn spawn_worker(
+    pub(super) fn spawn_worker(
         capacity: usize,
         work: impl FnOnce(mpsc::Receiver<Reading>) + Send + 'static,
     ) -> Self {
@@ -60,6 +62,9 @@ impl HistoryWriter {
         let thread = match thread::Builder::new()
             .name("history-writer".into())
             .spawn(move || {
+                // Caught worker panics must not fire the process-wide terminal
+                // panic hook while the main loop still owns the live TUI.
+                let _suppress = suppress_terminal_panic_restore();
                 work(receiver);
                 let _ = done_tx.send(());
             }) {

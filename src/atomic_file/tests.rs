@@ -280,3 +280,22 @@ fn bare_relative_filename_resolves_parent_dir_to_dot_and_syncs() {
     let sibling = deterministic_temp_path(bare, 7);
     assert_eq!(sibling.parent(), Some(Path::new("")));
 }
+
+#[test]
+fn temp_file_guard_unlinks_uncommitted_file_and_commits_disarmed() {
+    let dir = tempfile::tempdir().unwrap();
+
+    let uncommitted = dir.path().join("uncommitted.tmp");
+    fs::write(&uncommitted, b"scratch").unwrap();
+    {
+        let _guard = TempFileGuard::new(uncommitted.clone());
+    }
+    assert!(!uncommitted.exists());
+
+    let staged = dir.path().join("staged.tmp");
+    let target = dir.path().join("final.json");
+    fs::write(&staged, b"committed").unwrap();
+    TempFileGuard::new(staged.clone()).commit(&target).unwrap();
+    assert!(!staged.exists());
+    assert_eq!(fs::read_to_string(&target).unwrap(), "committed");
+}

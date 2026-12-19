@@ -421,9 +421,7 @@ fn palette_close_backspace_and_ctrl_w_handle_trailing_whitespace_and_utf8() {
     app.palette_delete_word();
     assert_eq!(app.palette_input, "theme ");
 
-    for c in "日本語\t ".chars() {
-        app.palette_push_char(c);
-    }
+    app.palette_input.push_str("日本語\t ");
     app.palette_delete_word();
     assert_eq!(app.palette_input, "theme ");
 
@@ -458,13 +456,9 @@ fn palette_messages_sanitize_escape_sequences_at_the_model_boundary() {
     );
     assert!(!saved_msg.text.contains("SGVsbG8="), "{:?}", saved_msg.text);
 
-    assert_eq!(
-        submit_palette(
-            &mut app,
-            "theme http://admin:hunter2@host\x1b]52;c;SGVsbG8=\x07"
-        ),
-        PaletteOutcome::Continue
-    );
+    app.open_command_palette();
+    app.palette_input = "theme http://admin:hunter2@host\x1b]52;c;SGVsbG8=\x07".to_owned();
+    assert_eq!(app.palette_submit(), PaletteOutcome::Continue);
     let theme_msg = app.palette_message.as_ref().expect("theme error");
     assert_eq!(theme_msg.kind, PaletteMessageKind::Error);
     assert!(!theme_msg.text.contains("hunter2"), "{:?}", theme_msg.text);
@@ -474,4 +468,19 @@ fn palette_messages_sanitize_escape_sequences_at_the_model_boundary() {
         "{:?}",
         theme_msg.text
     );
+}
+
+#[test]
+fn palette_push_char_ignores_control_characters() {
+    let mut app = app_with_refresh(refresh(30));
+    app.open_command_palette();
+    for ch in ['\x1b', '\x00', '\x07', '\n', '\r', '\t', '\x7f', '\u{009b}'] {
+        app.palette_push_char(ch);
+    }
+    assert!(app.palette_input.is_empty());
+
+    for ch in "url \x1b[31m192.168.1.5\u{009d}".chars() {
+        app.palette_push_char(ch);
+    }
+    assert_eq!(app.palette_input, "url [31m192.168.1.5");
 }

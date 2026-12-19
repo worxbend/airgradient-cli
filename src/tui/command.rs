@@ -110,16 +110,7 @@ pub fn parse(input: &str) -> Result<PaletteCommand, String> {
             }
             rest.parse::<RefreshInterval>()
                 .map(|interval| PaletteCommand::SetRefresh(interval.as_secs()))
-                .map_err(|error| match error {
-                    ParseRefreshIntervalError::InvalidInteger { source, .. } => {
-                        ParseRefreshIntervalError::InvalidInteger {
-                            input: sanitize_echoed_token(rest),
-                            source,
-                        }
-                        .to_string()
-                    }
-                    ParseRefreshIntervalError::OutOfRange(out_of_range) => out_of_range.to_string(),
-                })
+                .map_err(|error| format_refresh_parse_error(rest, error))
         }
         "theme" => {
             if rest.is_empty() {
@@ -146,6 +137,22 @@ fn expect_no_args(
     } else {
         let safe_rest = sanitize_echoed_token(rest);
         Err(format!("{verb} takes no arguments (got {safe_rest:?})"))
+    }
+}
+
+/// Formats a [`ParseRefreshIntervalError`] for TUI surfaces, redacting any
+/// embedded URL credentials and stripping terminal control sequences before
+/// echoing the invalid input.
+pub(crate) fn format_refresh_parse_error(raw: &str, error: ParseRefreshIntervalError) -> String {
+    match error {
+        ParseRefreshIntervalError::InvalidInteger { source, .. } => {
+            ParseRefreshIntervalError::InvalidInteger {
+                input: sanitize_echoed_token(raw),
+                source,
+            }
+            .to_string()
+        }
+        ParseRefreshIntervalError::OutOfRange(out_of_range) => out_of_range.to_string(),
     }
 }
 

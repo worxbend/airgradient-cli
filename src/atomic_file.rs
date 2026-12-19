@@ -72,8 +72,7 @@ fn write_atomically_with(
 
     write_and_sync(path, file, contents)?;
 
-    fs::rename(guard.path(), path)?;
-    guard.disarm();
+    guard.commit(path)?;
     sync_parent_dir(path)?;
     Ok(())
 }
@@ -188,35 +187,34 @@ fn apply_target_permissions(_target: &Path, _file: &fs::File) -> io::Result<()> 
     Ok(())
 }
 
-/// Removes an exclusively created temporary file unless disarmed after rename.
+/// Removes an exclusively created temporary file unless committed via rename.
 ///
 /// Only constructed once `create_new(true)` succeeds, so an error during open
 /// (such as a pre-existing file or symlink at a candidate path) can never
 /// unlink a path this call did not create.
 struct TempFileGuard {
-    path: Option<PathBuf>,
+    path: PathBuf,
+    armed: bool,
 }
 
 impl TempFileGuard {
     fn new(path: PathBuf) -> Self {
-        Self { path: Some(path) }
+        Self { path, armed: true }
     }
 
-    fn path(&self) -> &Path {
-        self.path
-            .as_deref()
-            .expect("guard path is present until disarmed")
-    }
-
-    fn disarm(mut self) {
-        self.path = None;
+    /// Atomically moves the temporary file into `target` and disarms cleanup
+    /// only if the rename succeeds.
+    fn commit(mut self, target: &Path) -> io::Result<()> {
+        fs::rename(&self.path, target)?;
+        self.armed = false;
+        Ok(())
     }
 }
 
 impl Drop for TempFileGuard {
     fn drop(&mut self) {
-        if let Some(path) = self.path.take() {
-            let _ = fs::remove_file(path);
+        if self.armed {
+            let _ = fs::remove_file(&self.path);
         }
     }
 }

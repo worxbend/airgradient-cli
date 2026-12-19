@@ -11,6 +11,7 @@ use super::{TuiApp, View};
 
 impl TuiApp {
     pub fn open_history(&mut self) {
+        self.prepare_modal_transition(false);
         self.view = View::History;
     }
 

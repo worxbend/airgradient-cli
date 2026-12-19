@@ -297,3 +297,83 @@ fn backward_clock_jump_reanchors_alert_and_expires_after_normal_window() {
     assert!(app.current_alert().is_none());
     assert!(!app.is_animating());
 }
+
+#[test]
+fn higher_severity_hazards_displace_lower_priority_waiting_alerts() {
+    let mut app = app_with_refresh(refresh(30));
+
+    // Baseline: 3 concerning metrics (that will recover) + 4 Good metrics.
+    app.finish_fetch_success(
+        SensorSnapshot {
+            aqi: Some(120.0),  // Elevated -> will recover
+            pm10: Some(300.0), // Unhealthy -> will recover
+            nox: Some(40.0),   // Elevated -> will recover
+            tvoc: Some(50.0),  // Good -> will worsen to Elevated
+            co2: Some(700.0),  // Good -> later worsens to Unhealthy
+            pm25: Some(5.0),   // Good -> later worsens to VeryUnhealthy
+            ..SensorSnapshot::default()
+        },
+        Duration::from_millis(50),
+        at(100),
+    );
+
+    // First transition fills all 4 slots:
+    // front = tvoc Elevated (active), waiting = [aqi Recovered, pm10 Recovered, nox Recovered].
+    app.finish_fetch_success(
+        SensorSnapshot {
+            aqi: Some(30.0),   // Recovered (Good)
+            pm10: Some(100.0), // Recovered (Moderate)
+            nox: Some(1.0),    // Recovered (Good)
+            tvoc: Some(250.0), // Worsened (Elevated) — active front
+            co2: Some(700.0),
+            pm25: Some(5.0),
+            ..SensorSnapshot::default()
+        },
+        Duration::from_millis(50),
+        at(130),
+    );
+
+    let active_front = app.current_alert().expect("front alert").clone();
+    assert_eq!(active_front.metric_key, "tvoc");
+    assert_eq!(active_front.status, Status::Elevated);
+
+    // Second refresh before the front expires raises VeryUnhealthy (pm25) and
+    // Unhealthy (co2). The active front stays undisturbed, while the two new
+    // hazards displace the lowest-priority waiting recoveries.
+    app.finish_fetch_success(
+        SensorSnapshot {
+            aqi: Some(30.0),
+            pm10: Some(100.0),
+            nox: Some(1.0),
+            tvoc: Some(250.0),
+            co2: Some(1800.0), // Worsened (Unhealthy)
+            pm25: Some(200.0), // Worsened (VeryUnhealthy)
+            ..SensorSnapshot::default()
+        },
+        Duration::from_millis(50),
+        at(132),
+    );
+
+    // Front alert did not flicker or get restamped.
+    assert_eq!(app.current_alert(), Some(&active_front));
+
+    let expected = [
+        ("tvoc", AlertKind::Worsened, Status::Elevated),
+        ("pm25", AlertKind::Worsened, Status::VeryUnhealthy),
+        ("co2", AlertKind::Worsened, Status::Unhealthy),
+        ("pm10", AlertKind::Recovered, Status::Moderate),
+    ];
+
+    let mut now = at(130);
+    for (metric_key, kind, status) in expected {
+        let alert = app.current_alert().expect("queued alert should be present");
+        assert_eq!(
+            (alert.metric_key, alert.kind, alert.status),
+            (metric_key, kind, status)
+        );
+        now += Duration::from_secs(6);
+        assert!(app.expire_due_alerts(now));
+    }
+
+    assert!(app.current_alert().is_none());
+}

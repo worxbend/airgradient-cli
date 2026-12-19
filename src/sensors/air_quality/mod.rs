@@ -80,13 +80,17 @@ const HUMIDITY_COMPENSATED_KEYS: &[&str] = &[
     "humidity_compensated",
 ];
 const HUMIDITY_KEYS: &[&str] = &["rhum", "humidity", "relativeHumidity", "relative_humidity"];
-/// Sensirion SGP41 VOC Index aliases. Explicit index spellings precede bare
-/// `"tvoc"` because mixed payloads may carry raw/ppb `"tvoc"` alongside an
-/// explicit `"vocIndex"`, while thresholds classify the 0-500 index scale.
-const TVOC_KEYS: &[&str] = &["tvocIndex", "tvoc_index", "vocIndex", "voc_index", "tvoc"];
-/// Sensirion SGP41 NOx Index aliases; explicit index spellings precede bare
-/// `"nox"` for the same reason as [`TVOC_KEYS`].
-const NOX_KEYS: &[&str] = &["noxIndex", "nox_index", "nox"];
+/// Sensirion SGP41 VOC Index aliases. Split into two priority groups so
+/// explicit index spellings (including fuzzy case/punctuation variants) beat
+/// bare `"tvoc"` in mixed payloads that carry raw/ppb `"tvoc"` alongside an
+/// index reading, while still falling back to bare `"tvoc"` when no valid
+/// index key is present.
+const TVOC_INDEX_KEYS: &[&str] = &["tvocIndex", "tvoc_index", "vocIndex", "voc_index"];
+const TVOC_BARE_KEYS: &[&str] = &["tvoc"];
+/// Sensirion SGP41 NOx Index aliases; split like [`TVOC_INDEX_KEYS`] /
+/// [`TVOC_BARE_KEYS`] so explicit index spellings precede bare `"nox"`.
+const NOX_INDEX_KEYS: &[&str] = &["noxIndex", "nox_index"];
+const NOX_BARE_KEYS: &[&str] = &["nox"];
 
 /// US EPA PM2.5 AQI breakpoints (revised May 6, 2024; 40 CFR Part 58,
 /// Appendix G).
@@ -103,6 +107,48 @@ const EPA_2024_PM25_AQI_BREAKPOINTS: [(f64, f64, f64, f64); 6] = [
     (125.5, 225.4, 201.0, 300.0),
     (225.5, 325.4, 301.0, 500.0),
 ];
+const EPA_2024_AQI_CAP: f64 = 500.0;
+
+// Compile-time guard pinning the EPA 2024 PM2.5-to-AQI table to the shared
+// threshold scales so `us_aqi_from_pm25`, `thresholds::PM25`, and
+// `thresholds::AQI` cannot drift apart.
+const _: () = {
+    let pm25_bands = super::thresholds::PM25.breakpoints();
+    let aqi_bands = super::thresholds::AQI.breakpoints();
+    assert!(
+        pm25_bands.len() == aqi_bands.len(),
+        "PM2.5 and AQI scales must have the same number of breakpoints"
+    );
+    assert!(
+        EPA_2024_PM25_AQI_BREAKPOINTS.len() > pm25_bands.len(),
+        "EPA PM2.5 AQI table must cover every PM2.5/AQI threshold band"
+    );
+
+    let mut index = 0;
+    while index < pm25_bands.len() {
+        let (_, c_high, _, i_high) = EPA_2024_PM25_AQI_BREAKPOINTS[index];
+        assert!(
+            c_high == pm25_bands[index].0,
+            "EPA PM2.5 breakpoint must match thresholds::PM25"
+        );
+        assert!(
+            i_high == aqi_bands[index].0,
+            "EPA AQI breakpoint must match thresholds::AQI"
+        );
+        index += 1;
+    }
+
+    let (_, _, _, final_i_high) =
+        EPA_2024_PM25_AQI_BREAKPOINTS[EPA_2024_PM25_AQI_BREAKPOINTS.len() - 1];
+    assert!(
+        final_i_high == AQI_BOUNDS.max(),
+        "EPA AQI ceiling must match AQI_BOUNDS.max()"
+    );
+    assert!(
+        EPA_2024_AQI_CAP == AQI_BOUNDS.max(),
+        "us_aqi_from_pm25 cap must match AQI_BOUNDS.max()"
+    );
+};
 
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct SensorSnapshot {
@@ -259,8 +305,16 @@ impl SensorSnapshot {
             pm1: particulate(PM1_COMPENSATED_KEYS, PM1_KEYS),
             pm10: particulate(PM10_COMPENSATED_KEYS, PM10_KEYS),
             pm03_count: find_bounded_number(payload, PM03_COUNT_KEYS, PM03_COUNT_BOUNDS),
-            tvoc: find_bounded_number(payload, TVOC_KEYS, TVOC_BOUNDS),
-            nox: find_bounded_number(payload, NOX_KEYS, NOX_BOUNDS),
+            tvoc: find_bounded_number_in_groups(
+                payload,
+                &[TVOC_INDEX_KEYS, TVOC_BARE_KEYS],
+                TVOC_BOUNDS,
+            ),
+            nox: find_bounded_number_in_groups(
+                payload,
+                &[NOX_INDEX_KEYS, NOX_BARE_KEYS],
+                NOX_BOUNDS,
+            ),
             // Temperature and humidity always prefer the corrected reading:
             // the firmware's display switch is documented as covering the
             // particulate values only.
@@ -332,5 +386,5 @@ pub fn us_aqi_from_pm25(pm25: f64) -> f64 {
         }
     }
 
-    500.0
+    EPA_2024_AQI_CAP
 }

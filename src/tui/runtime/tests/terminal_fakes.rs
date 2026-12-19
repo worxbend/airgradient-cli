@@ -3,13 +3,16 @@
 //! [`HarnessTerminal`] replays a scripted list of events and can be told to
 //! fail any single call, which is how the failure-path tests reach the
 //! cleanup and cancellation branches without a real terminal.
-//! [`BlockingPollTerminal`] instead parks a real thread inside `poll_event`,
-//! proving the loop keeps driving fetches while input blocks.
+//! [`BlockingPollTerminal`] parks a real thread inside `poll_event`, proving
+//! the loop keeps driving fetches while input blocks. [`PendingInputTerminal`]
+//! stays pending inside `poll_event` or `read_event` after firing a
+//! [`ShutdownTrigger`], proving termination signals interrupt blocking input
+//! and still run full teardown.
 
 use std::{
     cell::Cell,
     collections::VecDeque,
-    io,
+    future, io,
     rc::Rc,
     sync::mpsc::Receiver,
     time::{Duration, Instant},
@@ -22,7 +25,8 @@ use crate::{
         runtime::{
             RuntimeError,
             event::{InputMode, RuntimeEvent},
-            terminal::{TerminalRuntime, blocking_terminal_call},
+            signals::ShutdownTrigger,
+            terminal::TerminalRuntime,
         },
         ui::HitTarget,
     },
@@ -128,6 +132,13 @@ impl HarnessTerminal {
     pub(super) fn advance_clock(&self, duration: Duration) {
         self.clock.set(self.clock.get() + duration);
     }
+
+    pub(super) fn draw_count(&self) -> usize {
+        self.calls
+            .iter()
+            .filter(|call| **call == RuntimeCall::Draw)
+            .count()
+    }
 }
 
 impl TerminalRuntime for HarnessTerminal {
@@ -213,7 +224,7 @@ impl TerminalRuntime for BlockingPollTerminal {
         let Some(signal_rx) = self.signal_rx.take() else {
             return Ok(true);
         };
-        blocking_terminal_call(move || {
+        tokio::task::spawn_blocking(move || {
             signal_rx
                 .recv_timeout(Duration::from_secs(5))
                 .map(|()| true)
@@ -225,10 +236,75 @@ impl TerminalRuntime for BlockingPollTerminal {
                 })
         })
         .await
+        .map_err(|error| io::Error::other(format!("terminal task failed: {error}")))?
+        .map_err(RuntimeError::from)
     }
 
     async fn read_event(&mut self, _mode: InputMode) -> Result<RuntimeEvent, RuntimeError> {
         Ok(RuntimeEvent::Quit)
+    }
+
+    fn cleanup(&mut self) -> Result<(), RuntimeError> {
+        self.cleanup_called = true;
+        Ok(())
+    }
+}
+
+/// Terminal fake whose `poll_event` or `read_event` stays pending until
+/// cancelled by `ShutdownSignal`, proving termination signals interrupt
+/// blocking terminal I/O and still drive full teardown.
+pub(super) struct PendingInputTerminal {
+    park_on_read: bool,
+    trigger: Option<ShutdownTrigger>,
+    pub(super) draws: usize,
+    pub(super) cleanup_called: bool,
+}
+
+impl PendingInputTerminal {
+    pub(super) fn parking_poll(trigger: ShutdownTrigger) -> Self {
+        Self {
+            park_on_read: false,
+            trigger: Some(trigger),
+            draws: 0,
+            cleanup_called: false,
+        }
+    }
+
+    pub(super) fn parking_read(trigger: ShutdownTrigger) -> Self {
+        Self {
+            park_on_read: true,
+            trigger: Some(trigger),
+            draws: 0,
+            cleanup_called: false,
+        }
+    }
+}
+
+impl TerminalRuntime for PendingInputTerminal {
+    fn enter(&mut self) -> Result<(), RuntimeError> {
+        Ok(())
+    }
+
+    fn draw(&mut self, _app: &TuiApp) -> Result<(), RuntimeError> {
+        self.draws += 1;
+        Ok(())
+    }
+
+    async fn poll_event(&mut self, _timeout: Duration) -> Result<bool, RuntimeError> {
+        if self.park_on_read {
+            return Ok(true);
+        }
+        if let Some(trigger) = self.trigger.take() {
+            trigger.trigger();
+        }
+        future::pending().await
+    }
+
+    async fn read_event(&mut self, _mode: InputMode) -> Result<RuntimeEvent, RuntimeError> {
+        if let Some(trigger) = self.trigger.take() {
+            trigger.trigger();
+        }
+        future::pending().await
     }
 
     fn cleanup(&mut self) -> Result<(), RuntimeError> {

@@ -64,6 +64,10 @@ pub struct Theme {
 /// the TTY-safe `Mono` theme is never tinted away from the user's terminal
 /// palette.
 pub(crate) fn blend(base: Color, tint: Color, t: f32) -> Color {
+    if !t.is_finite() {
+        return base;
+    }
+    let t = t.clamp(0.0, 1.0);
     match (base, tint) {
         (Color::Rgb(br, bg, bb), Color::Rgb(tr, tg, tb)) => {
             let mix = |b: u8, t_channel: u8| -> u8 {

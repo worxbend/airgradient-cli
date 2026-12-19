@@ -1,20 +1,32 @@
-//! Shared fakes for the runtime's two seams.
+//! Shared test harness and fakes for the runtime's three seams.
 //!
-//! The event loop is written against [`TerminalRuntime`] and
-//! [`MeasureFetchWorker`], so every test here drives it with scripted
-//! in-memory doubles: no real terminal, no network, and a clock the test
-//! advances itself. That is what keeps these tests fast and deterministic
-//! instead of sleeping through real refresh intervals.
+//! The session runner and event loop are written against [`TerminalRuntime`],
+//! [`MeasureFetchWorker`], and [`RuntimeClock`], so every test here drives
+//! them with scripted in-memory doubles: no real terminal, no network, and a
+//! [`FakeClock`] the test advances itself.
 //!
-//! The test cases themselves live in the child modules, grouped by what they
-//! exercise: [`schedule`] (interval policy), [`loop_flow`] (the happy path
-//! and refresh timing), [`input_routing`] (keys, leader sequences, and
-//! clicks), and [`failure_paths`] (I/O failures, cancellation, and terminal
-//! cleanup).
+//! The fakes live in [`terminal_fakes`] and [`fetch_fakes`]. The test cases
+//! live in child modules grouped by what they exercise:
+//!
+//! - [`schedule`] — refresh-interval policy and schedule overrides
+//! - [`loop_flow`] — happy-path polling, refresh cadence, and coalescing
+//! - [`splash_and_clock`] — splash handoff, alert expiry, and animation cadence
+//! - [`input_routing`] — vim key sequences, leader popup, and hit-map clicks
+//! - [`keymap`] — per-mode key and mouse lookup tables
+//! - [`config_io`] — off-loop interactive config reads, writes, and races
+//! - [`lifecycle`] — URL switching/clearing, startup state, history writer, and `RuntimeOptions`
+//! - [`fetch_scheduler`] — generation correlation, discard cleanup, and task abort on drop
+//! - [`signals_and_redraw`] — shutdown signals, startup diagnostic routing, and redraw hygiene
+//! - [`failure_paths`] — terminal/fetch I/O failures, cancellation, and error chains
+//! - [`terminal`] — TTY checks, double-enter guard, setup rollback, and cleanup ordering
+//! - [`terminal_safety`] — OS input-reader thread, panic-restore suppression, and partial retry
 
+mod config_io;
 mod failure_paths;
 mod fetch_fakes;
+mod fetch_scheduler;
 mod input_routing;
+mod keymap;
 mod lifecycle;
 mod loop_flow;
 mod schedule;
@@ -22,6 +34,7 @@ mod signals_and_redraw;
 mod splash_and_clock;
 mod terminal;
 mod terminal_fakes;
+mod terminal_safety;
 
 use fetch_fakes::*;
 use terminal_fakes::*;
@@ -43,22 +56,26 @@ use crate::tui::{app::TuiApp, theme};
 
 use super::{
     AdapterRunOptions, RuntimeError, apply_startup_diagnostic,
+    config_io::ConfigIo,
     effective_config::runtime_refresh_schedule_interval,
     event::{InputMode, RuntimeEvent},
-    event_loop::{ANIMATION_FRAME_INTERVAL, FETCH_RESULT_POLL_INTERVAL, LoopConfig, run_loop},
+    event_loop::{ANIMATION_FRAME_INTERVAL, FETCH_RESULT_POLL_INTERVAL, LoopAdapters},
     fetch::{
         ApplyOutcome, BackgroundMeasureFetcher, FetchCompletion, FetchGeneration, FetchScheduler,
-        MeasureFetchWorker, observe_fetch_handle,
+        MeasureFetchWorker, SuppressPanicRestoreFuture, observe_fetch_handle,
     },
     history_writer::HistoryWriter,
-    is_interactive_terminal, load_startup_state, run_with_adapters,
-    run_with_adapters_with_refresh_interval,
+    is_interactive_terminal, load_startup_state, run_session, run_with_adapters,
     schedule::RuntimeClock,
-    signals::{ShutdownSignal, ShutdownTrigger},
+    signals::ShutdownSignal,
     splash::{SPLASH_FRAME_INTERVAL, run_splash},
-    terminal::{
-        TerminalCleanupStep, TerminalRuntime, TerminalState, run_cleanup_steps,
-        sync_terminal_state_to, take_terminal_state_from, terminal_cleanup_steps,
+    terminal::TerminalRuntime,
+    terminal_input::TerminalInput,
+    terminal_teardown::{
+        SetupGuard, TerminalCleanupStep, TerminalState, is_terminal_panic_restore_suppressed,
+        restore_terminal_state_for_panic, rollback_terminal_setup, run_cleanup_steps,
+        suppress_terminal_panic_restore, sync_terminal_state_to, take_terminal_state_from,
+        terminal_cleanup_steps, terminal_state_from,
     },
 };
 
@@ -110,32 +127,19 @@ where
     T: TerminalRuntime,
     F: MeasureFetchWorker,
 {
-    terminal.enter()?;
-
     let mut clock = FakeClock::new(clock);
     let mut shutdown = ShutdownSignal::never();
     let refresh_schedule_interval = app.refresh_interval.as_duration();
-    let result = run_loop(
-        terminal,
+    run_session(
         app,
-        fetcher,
-        &mut clock,
-        LoopConfig {
-            initial_refresh_schedule_interval: refresh_schedule_interval,
-            priming_event: None,
-            history_writer: None,
-            shutdown: &mut shutdown,
+        LoopAdapters {
+            terminal,
+            fetcher,
+            clock: &mut clock,
         },
+        AdapterRunOptions::new(refresh_schedule_interval, &mut shutdown),
     )
-    .await;
-    let cleanup_result = terminal.cleanup();
-
-    match (result, cleanup_result) {
-        (Ok(()), Ok(())) => Ok(()),
-        (Err(primary), Ok(())) => Err(primary),
-        (Ok(()), Err(cleanup)) => Err(cleanup),
-        (Err(primary), Err(cleanup)) => Err(RuntimeError::with_cleanup_failure(primary, cleanup)),
-    }
+    .await
 }
 
 fn app(configured_url: Option<DeviceUrl>) -> TuiApp {
@@ -150,6 +154,10 @@ fn refresh(seconds: u64) -> RefreshInterval {
 
 fn configured_url() -> DeviceUrl {
     DeviceUrl::parse("http://192.168.1.201/").expect("test URL should parse")
+}
+
+fn second_url() -> DeviceUrl {
+    DeviceUrl::parse("http://192.168.1.202/").expect("second test URL should parse")
 }
 
 fn successful_payload() -> Value {

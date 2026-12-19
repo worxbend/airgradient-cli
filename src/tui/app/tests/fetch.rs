@@ -322,3 +322,54 @@ fn acquisition_state_maps_every_lifecycle_combination() {
     app.begin_fetch();
     assert_eq!(app.acquisition_state(), AcquisitionState::RetryingStale);
 }
+
+#[test]
+fn acquisition_state_is_fetching_matches_only_active_fetch_variants() {
+    for state in [
+        AcquisitionState::FetchingInitial,
+        AcquisitionState::RetryingInitial,
+        AcquisitionState::Refreshing,
+        AcquisitionState::RetryingStale,
+    ] {
+        assert!(state.is_fetching(), "{state:?} should report fetching");
+    }
+
+    for state in [
+        AcquisitionState::Unconfigured,
+        AcquisitionState::WaitingForFirstFetch,
+        AcquisitionState::FailedNoData,
+        AcquisitionState::Loaded,
+        AcquisitionState::FailedStale,
+    ] {
+        assert!(!state.is_fetching(), "{state:?} should not report fetching");
+    }
+}
+
+#[test]
+fn set_configured_url_clears_is_fetching_and_unconfigured_never_animates() {
+    let mut app = app_with_url();
+    app.begin_fetch();
+    assert!(app.is_fetching);
+    assert!(app.is_animating());
+
+    // Clearing the URL stops in-flight fetching and animation immediately.
+    app.set_configured_url(None);
+    assert!(!app.is_fetching);
+    assert_eq!(app.acquisition_state(), AcquisitionState::Unconfigured);
+    assert!(!app.is_animating());
+
+    // Even if `is_fetching` is mutated directly while unconfigured,
+    // `AcquisitionState::Unconfigured` prevents animation.
+    app.is_fetching = true;
+    assert!(!app.acquisition_state().is_fetching());
+    assert!(!app.is_animating());
+
+    // Switching between two devices while a fetch is in flight also resets `is_fetching`.
+    let mut switching = app_with_url();
+    switching.begin_fetch();
+    assert!(switching.is_fetching);
+    let next_url = DeviceUrl::parse("http://192.168.1.202/").expect("second url");
+    switching.set_configured_url(Some(next_url));
+    assert!(!switching.is_fetching);
+    assert!(!switching.is_animating());
+}

@@ -63,6 +63,10 @@ pub const MAX_STORED_READINGS: usize = 2000;
 /// something every append pays for.
 const TRIM_THRESHOLD_BYTES: u64 = 1024 * 1024;
 
+/// Estimated serialized byte length of one JSONL reading line, used to
+/// preallocate the rewrite buffer in [`trim`] without repeated growth.
+const ESTIMATED_READING_LINE_BYTES: usize = 256;
+
 const HISTORY_DIR_NAME: &str = "airgradient-cli";
 const HISTORY_FILE_NAME: &str = "history.jsonl";
 
@@ -227,7 +231,7 @@ pub fn load_recent(path: &Path, limit: usize) -> Result<Vec<Reading>, HistoryErr
         recent.push_back(reading);
     })?;
 
-    Ok(recent.into_iter().collect())
+    Ok(Vec::from(recent))
 }
 
 /// The most recent reading that contains at least one valid sensor value.
@@ -274,13 +278,14 @@ fn visit_readings(path: &Path, mut on_reading: impl FnMut(Reading)) -> Result<()
 fn trim(path: &Path) -> Result<(), HistoryError> {
     let readings = load_recent(path, MAX_STORED_READINGS)?;
 
-    let mut contents = String::new();
+    let mut contents =
+        Vec::with_capacity(readings.len().saturating_mul(ESTIMATED_READING_LINE_BYTES));
     for reading in &readings {
-        contents.push_str(&serde_json::to_string(reading).map_err(HistoryError::Serialize)?);
-        contents.push('\n');
+        serde_json::to_writer(&mut contents, reading).map_err(HistoryError::Serialize)?;
+        contents.push(b'\n');
     }
 
-    atomic_file::write_atomically(path, contents.as_bytes()).map_err(|source| HistoryError::Write {
+    atomic_file::write_atomically(path, &contents).map_err(|source| HistoryError::Write {
         path: path.to_path_buf(),
         source,
     })

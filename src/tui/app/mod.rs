@@ -10,6 +10,7 @@
 
 mod alerts;
 mod config_editor;
+mod config_ops;
 mod history_view;
 mod leader;
 mod list_cursor;
@@ -30,6 +31,7 @@ use std::{
 
 pub use super::SPLASH_TOTAL_FRAMES;
 pub use alerts::{AirAlert, AlertKind};
+pub(crate) use config_ops::{ConfigOp, ConfigOpResult, EditorSaveOutcome, format_display_warnings};
 pub use leader::{LEADER_BINDINGS, LeaderAction, LeaderBinding, LeaderSection};
 pub use palette::{PaletteMessage, PaletteMessageKind};
 
@@ -113,6 +115,17 @@ pub enum AcquisitionState {
     FailedStale,
 }
 
+impl AcquisitionState {
+    /// Whether a fetch or retry request is actively in flight for a configured
+    /// device.
+    pub const fn is_fetching(self) -> bool {
+        matches!(
+            self,
+            Self::FetchingInitial | Self::RetryingInitial | Self::Refreshing | Self::RetryingStale
+        )
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct TuiApp {
     pub current_snapshot: Option<SensorSnapshot>,
@@ -130,10 +143,14 @@ pub struct TuiApp {
 
     /// Active color theme, applied throughout `ui.rs`.
     pub theme: Theme,
-    /// Where to persist theme/config changes made in the TUI. `None` in
-    /// tests that build `TuiApp` directly; set by `runtime::run` for real
-    /// sessions.
+    /// Where to persist theme/config changes synchronously when `TuiApp` is
+    /// driven directly (e.g. library callers or unit tests). Production TUI
+    /// sessions leave this `None` and run config I/O off the event loop via
+    /// [`ConfigOp`] intents.
     pub config_path: Option<PathBuf>,
+    /// Deferred config-file I/O mode and pending intent queue for async
+    /// runtime sessions where `config_path` stays `None`.
+    config_io: config_ops::DeferredConfigIo,
     /// Where readings are recorded for the chart. `None` in tests, so building
     /// a `TuiApp` directly never touches the filesystem.
     pub history_path: Option<PathBuf>,
@@ -217,6 +234,7 @@ impl TuiApp {
 
             theme: Theme::default_theme(),
             config_path: None,
+            config_io: config_ops::DeferredConfigIo::default(),
             history_path: None,
             view: View::Dashboard,
             theme_settings_return: View::Dashboard,
@@ -250,7 +268,7 @@ impl TuiApp {
     /// day on a laptop. A dashboard with nothing happening is a still picture
     /// and costs nothing to leave running.
     pub fn is_animating(&self) -> bool {
-        self.is_fetching || self.current_alert().is_some()
+        self.acquisition_state().is_fetching() || self.current_alert().is_some()
     }
 
     /// Advances the animation clock by one frame. Called by the runtime while
@@ -280,7 +298,32 @@ impl TuiApp {
         self.last_fetch_duration = None;
         self.last_success_at = None;
         self.current_error = None;
+        self.is_fetching = false;
         self.air_alerts.clear();
+    }
+
+    /// Clears transient key-chord state before entering a view or modal.
+    pub(super) fn clear_pending_key_chords(&mut self) {
+        self.leader_pending = false;
+        self.pending_g = false;
+    }
+
+    /// Clears pending key chords and unwinds any uncommitted theme previews
+    /// before switching to another modal or view.
+    ///
+    /// Restores the inner picker preview (`theme_preview_origin`) before the
+    /// outer config-editor preview (`config_editor_theme_origin`) so switching
+    /// to an unrelated modal always lands back on the live session theme.
+    pub(super) fn prepare_modal_transition(&mut self, preserve_config_editor_origin: bool) {
+        self.clear_pending_key_chords();
+        if let Some(original) = self.theme_preview_origin.take() {
+            self.theme = original;
+        }
+        if !preserve_config_editor_origin
+            && let Some(original) = self.config_editor_theme_origin.take()
+        {
+            self.theme = original;
+        }
     }
 
     pub fn begin_fetch(&mut self) {
@@ -371,10 +414,18 @@ impl TuiApp {
     /// module: a history file that cannot be written must not disturb the
     /// reading the user can already see on screen.
     fn remember_successful_snapshot(&mut self, reading: Reading) {
-        if reading.snapshot.has_any_reading()
-            && let Some(path) = &self.history_path
+        if !reading.snapshot.has_any_reading() {
+            return;
+        }
+
+        if let Some(path) = &self.history_path
+            && let Err(error) = history::append(path, &reading)
         {
-            let _ = history::append(path, &reading);
+            tracing::warn!(
+                path = %path.display(),
+                error = %error,
+                "failed to persist reading history entry"
+            );
         }
 
         self.reading_history.push_back(reading);

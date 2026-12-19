@@ -1,5 +1,7 @@
-//! Tests for [`DeviceUrl`] parsing, normalization, validation boundaries,
-//! interop traits, and read-only field accessors.
+//! Tests for [`DeviceUrl`] parsing, normalization, IPv6/empty-authority
+//! validation boundaries, interop traits, and read-only field accessors.
+
+mod redaction;
 
 use std::collections::{BTreeSet, HashSet};
 
@@ -29,6 +31,121 @@ fn accepts_http_and_https_schemes() {
 }
 
 #[test]
+fn normalizes_scheme_host_case_and_default_ports() {
+    for (input, expected_url, expected_scheme, expected_host, expected_port) in [
+        (
+            "HTTP://AirGradient.LOCAL:80/foo?bar=1",
+            "http://airgradient.local/",
+            "http",
+            "airgradient.local",
+            80,
+        ),
+        (
+            "HTTPS://AIRGRADIENT.LOCAL:443/measures",
+            "https://airgradient.local/",
+            "https",
+            "airgradient.local",
+            443,
+        ),
+        (
+            "http://192.168.1.201:80",
+            "http://192.168.1.201/",
+            "http",
+            "192.168.1.201",
+            80,
+        ),
+        (
+            "https://192.168.1.201:443",
+            "https://192.168.1.201/",
+            "https",
+            "192.168.1.201",
+            443,
+        ),
+        (
+            "http://192.168.1.201:443",
+            "http://192.168.1.201:443/",
+            "http",
+            "192.168.1.201",
+            443,
+        ),
+        (
+            "https://192.168.1.201:80",
+            "https://192.168.1.201:80/",
+            "https",
+            "192.168.1.201",
+            80,
+        ),
+    ] {
+        let parsed = DeviceUrl::parse(input).expect("URL should normalize");
+        assert_eq!(parsed.as_str(), expected_url, "{input}");
+        assert_eq!(parsed.scheme(), expected_scheme, "{input}");
+        assert_eq!(parsed.host_str(), Some(expected_host), "{input}");
+        assert_eq!(
+            parsed.port_or_known_default(),
+            Some(expected_port),
+            "{input}"
+        );
+    }
+}
+
+#[test]
+fn parses_and_normalizes_bracketed_ipv6_literals_and_rejects_unbracketed() {
+    for (input, expected_base, expected_endpoint, expected_host, expected_port) in [
+        (
+            "[::1]",
+            "http://[::1]/",
+            "http://[::1]/measures/current",
+            "[::1]",
+            80,
+        ),
+        (
+            "http://[::1]:8080/measures?x=1",
+            "http://[::1]:8080/",
+            "http://[::1]:8080/measures/current",
+            "[::1]",
+            8080,
+        ),
+        (
+            "[fe80::1]:9925",
+            "http://[fe80::1]:9925/",
+            "http://[fe80::1]:9925/measures/current",
+            "[fe80::1]",
+            9925,
+        ),
+        (
+            "HTTPS://[FE80::1]:443/ignored#frag",
+            "https://[fe80::1]/",
+            "https://[fe80::1]/measures/current",
+            "[fe80::1]",
+            443,
+        ),
+    ] {
+        let parsed = DeviceUrl::parse(input).expect("bracketed IPv6 literal should parse");
+        assert_eq!(parsed.as_str(), expected_base, "{input}");
+        assert_eq!(
+            parsed.measures_endpoint().as_str(),
+            expected_endpoint,
+            "{input}"
+        );
+        assert_eq!(parsed.host_str(), Some(expected_host), "{input}");
+        assert_eq!(
+            parsed.port_or_known_default(),
+            Some(expected_port),
+            "{input}"
+        );
+    }
+
+    for unbracketed in ["::1", "http://::1", "fe80::1:9925"] {
+        let err =
+            DeviceUrl::parse(unbracketed).expect_err("unbracketed IPv6 literal must be rejected");
+        assert!(
+            matches!(err, DeviceUrlError::Invalid { .. }),
+            "{unbracketed}: got {err:?}"
+        );
+    }
+}
+
+#[test]
 fn rejects_unsupported_schemes() {
     for (input, expected) in [
         ("ftp://192.168.1.201", "ftp"),
@@ -54,158 +171,21 @@ fn strips_path_query_and_fragment() {
 }
 
 #[test]
-fn rejects_urls_that_embed_credentials() {
+fn rejects_empty_and_authority_less_inputs() {
     for input in [
-        "http://admin:hunter2@192.168.1.201",
-        "https://admin@airgradient.local",
-        "admin:hunter2@192.168.1.201",
+        "",
+        "   ",
+        "http://",
+        "https://",
+        "http://:8080",
+        "http://user:pass@",
     ] {
-        let err = DeviceUrl::parse(input).expect_err("credentials should be rejected");
-
-        assert!(matches!(err, DeviceUrlError::CredentialsInUrl), "{input}");
-    }
-}
-
-#[test]
-fn credential_rejection_message_does_not_leak_the_password() {
-    let err = DeviceUrl::parse("http://admin:hunter2@192.168.1.201")
-        .expect_err("credentials should be rejected");
-
-    assert!(!err.to_string().contains("hunter2"));
-}
-
-#[test]
-fn invalid_url_error_masks_embedded_credentials() {
-    let err =
-        DeviceUrl::parse("http://admin:hunter2@:::/measures").expect_err("URL should be rejected");
-
-    let message = err.to_string();
-    assert!(!message.contains("hunter2"), "{message}");
-    assert!(message.contains("***@"), "{message}");
-}
-
-#[test]
-fn redact_userinfo_masks_single_slash_typos_and_slashes_in_passwords() {
-    assert_eq!(
-        redact_userinfo("http:/admin:hunter2@192.168.1.201"),
-        "http:/***@192.168.1.201"
-    );
-    assert_eq!(redact_userinfo("http://admin:p/ass@:::"), "http://***@:::");
-    assert_eq!(redact_userinfo("admin:hunter2@:::"), "***@:::");
-
-    for input in [
-        "http:/admin:hunter2@192.168.1.201",
-        "http://admin:p/ass@:::",
-    ] {
-        let err = DeviceUrl::parse(input).expect_err("malformed URL should be rejected");
-        let message = err.to_string();
-        assert!(!message.contains("hunter2"), "{message}");
-        assert!(!message.contains("p/ass"), "{message}");
-        assert!(message.contains("***@"), "{message}");
-    }
-}
-
-#[test]
-fn redact_userinfo_stops_at_query_and_fragment_boundaries() {
-    assert_eq!(
-        redact_userinfo("http://:::/measures?email=user@example.com"),
-        "http://:::/measures?email=user@example.com"
-    );
-    assert_eq!(
-        redact_userinfo("http://:::/measures#section@1"),
-        "http://:::/measures#section@1"
-    );
-    assert_eq!(
-        redact_userinfo("http://192.168.1.201:99999/measures?email=user@example.com"),
-        "http://192.168.1.201:99999/measures?email=user@example.com"
-    );
-    assert_eq!(
-        redact_userinfo("http://[::1]:8080/measures#section@1"),
-        "http://[::1]:8080/measures#section@1"
-    );
-    assert_eq!(
-        redact_userinfo("http://admin:p/ass@:::/measures?email=user@example.com#section@1"),
-        "http://***@:::/measures?email=user@example.com#section@1"
-    );
-}
-
-#[test]
-fn redact_userinfo_masks_passwords_containing_slash_and_query_or_fragment_delimiters() {
-    assert_eq!(
-        redact_userinfo("http://admin:p/a?ss@192.168.1.201"),
-        "http://***@192.168.1.201"
-    );
-    assert_eq!(
-        redact_userinfo("http://admin:p/a#ss@192.168.1.201"),
-        "http://***@192.168.1.201"
-    );
-    assert_eq!(
-        redact_userinfo("http://admin:p/a?ss@192.168.1.201/measures?email=user@example.com"),
-        "http://***@192.168.1.201/measures?email=user@example.com"
-    );
-    assert_eq!(
-        redact_userinfo("http://admin:p/a#ss@192.168.1.201/measures#section@1"),
-        "http://***@192.168.1.201/measures#section@1"
-    );
-    assert_eq!(
-        redact_userinfo("http://admin:p?a/b@192.168.1.201"),
-        "http://***@192.168.1.201"
-    );
-    assert_eq!(
-        redact_userinfo("admin:p/a?ss@192.168.1.201"),
-        "***@192.168.1.201"
-    );
-
-    for (input, secret) in [
-        ("http://admin:p/a?ss@192.168.1.201", "p/a?ss"),
-        ("http://admin:p/a#ss@192.168.1.201", "p/a#ss"),
-        ("http://admin:p?a/b@192.168.1.201", "p?a/b"),
-        ("admin:p/a?ss@192.168.1.201", "p/a?ss"),
-    ] {
-        let err = DeviceUrl::parse(input).expect_err("credentialed URL must be rejected");
-        let message = err.to_string();
-        assert!(!message.contains(secret), "{input}: {message}");
-        assert!(message.contains("***@"), "{input}: {message}");
-    }
-}
-
-#[test]
-fn redact_userinfo_masks_passwords_containing_query_or_fragment_delimiters() {
-    assert_eq!(
-        redact_userinfo("http://admin:p?ss@192.168.1.201"),
-        "http://***@192.168.1.201"
-    );
-    assert_eq!(
-        redact_userinfo("http://admin:p#ss@192.168.1.201"),
-        "http://***@192.168.1.201"
-    );
-    assert_eq!(
-        redact_userinfo("admin:p?ss@192.168.1.201"),
-        "***@192.168.1.201"
-    );
-    assert_eq!(
-        redact_userinfo("admin:p#ss@192.168.1.201"),
-        "***@192.168.1.201"
-    );
-    assert_eq!(
-        redact_userinfo("http://admin:p?ss@192.168.1.201/measures?email=user@example.com"),
-        "http://***@192.168.1.201/measures?email=user@example.com"
-    );
-    assert_eq!(
-        redact_userinfo("http://admin:p#ss@192.168.1.201/measures#section@1"),
-        "http://***@192.168.1.201/measures#section@1"
-    );
-
-    for (input, secret) in [
-        ("http://admin:p?ss@192.168.1.201", "p?ss"),
-        ("http://admin:p#ss@192.168.1.201", "p#ss"),
-        ("admin:p?ss@192.168.1.201", "p?ss"),
-        ("admin:p#ss@192.168.1.201", "p#ss"),
-    ] {
-        let err = DeviceUrl::parse(input).expect_err("credentialed URL must be rejected");
-        let message = err.to_string();
-        assert!(!message.contains(secret), "{input}: {message}");
-        assert!(message.contains("***@"), "{input}: {message}");
+        let err = DeviceUrl::parse(input).expect_err("empty/authority-less input must be rejected");
+        assert!(
+            matches!(err, DeviceUrlError::Invalid { .. }),
+            "{input:?}: got {err:?}"
+        );
+        assert!(!err.to_string().contains("pass"), "{input:?}: {err}");
     }
 }
 

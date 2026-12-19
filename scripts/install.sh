@@ -1,5 +1,6 @@
 #!/usr/bin/env sh
 set -eu
+unset CDPATH
 
 usage() {
 	cat <<'USAGE'
@@ -239,18 +240,105 @@ if [ ! -f "$tmp_dir/$bin_name" ] || [ -L "$tmp_dir/$bin_name" ]; then
 fi
 
 mkdir -p -- "$install_dir"
-install_dir=$(cd -- "$install_dir" && pwd)
+# Preserve any trailing newline from `pwd` via a sentinel so post-canonicalization
+# validation catches control characters anywhere in the resolved path.
+install_dir=$(cd -- "$install_dir" && pwd && printf x)
+install_dir=${install_dir%x}
+install_dir=${install_dir%?}
+validate_install_dir "$install_dir"
 install -m 0755 -- "$tmp_dir/$bin_name" "$install_dir/$bin_name"
 printf 'installed %s to %s/%s\n' "$bin_name" "$install_dir" "$bin_name" >&2
 
 quoted_install_dir=$(shell_single_quote "$install_dir")
 path_export="export PATH=${quoted_install_dir}:\"\$PATH\""
 
+rc_has_path_entry() {
+	rc_file=$1
+	[ -f "$rc_file" ] || return 1
+	INSTALL_DIR=$install_dir PATH_EXPORT=$path_export awk '
+		function strip_comment(s,    i, ch, in_sq, in_dq, prev) {
+			in_sq = 0
+			in_dq = 0
+			prev = ""
+			for (i = 1; i <= length(s); i++) {
+				ch = substr(s, i, 1)
+				if (in_sq) {
+					if (ch == "\047") in_sq = 0
+				} else if (in_dq) {
+					if (ch == "\\" && i < length(s)) {
+						i++
+						prev = substr(s, i, 1)
+						continue
+					}
+					if (ch == "\"") in_dq = 0
+				} else {
+					if (ch == "\047") {
+						in_sq = 1
+					} else if (ch == "\"") {
+						in_dq = 1
+					} else if (ch == "\\" && i < length(s)) {
+						i++
+						prev = substr(s, i, 1)
+						continue
+					} else if (ch == "#" && (i == 1 || prev ~ /[[:space:]]/)) {
+						return substr(s, 1, i - 1)
+					}
+				}
+				prev = ch
+			}
+			return s
+		}
+		BEGIN {
+			dir = ENVIRON["INSTALL_DIR"]
+			exact = ENVIRON["PATH_EXPORT"]
+			dir_len = length(dir)
+			found = 0
+		}
+		{
+			line = $0
+			sub(/\r$/, "", line)
+			code = strip_comment(line)
+			sub(/^[[:space:]]+/, "", code)
+			sub(/[[:space:]]+$/, "", code)
+			if (code == "") {
+				next
+			}
+			if (code == exact) {
+				found = 1
+				exit 0
+			}
+			if (!match(code, /(^|[[:space:];&|])PATH=/)) {
+				next
+			}
+			rest = substr(code, RSTART + RLENGTH)
+			pos = 1
+			while (pos <= length(rest)) {
+				rel = index(substr(rest, pos), dir)
+				if (rel == 0) {
+					break
+				}
+				idx = pos + rel - 1
+				before = (idx == 1) ? "=" : substr(rest, idx - 1, 1)
+				after_pos = idx + dir_len
+				after = (after_pos > length(rest)) ? "" : substr(rest, after_pos, 1)
+				if ((before == "=" || before == ":" || before == "\047" || before == "\"" || before ~ /[[:space:]]/) &&
+					(after == "" || after == ":" || after == "\047" || after == "\"" || after ~ /[[:space:]]/)) {
+					found = 1
+					exit 0
+				}
+				pos = idx + 1
+			}
+		}
+		END {
+			exit(found ? 0 : 1)
+		}
+	' "$rc_file"
+}
+
 add_path_line() {
 	rc_file=$1
-	if grep -qF -- "$path_export" "$rc_file" 2>/dev/null ||
-		grep -qF -- "$install_dir" "$rc_file" 2>/dev/null; then
-		return 0
+	if rc_has_path_entry "$rc_file"; then
+		return 1
 	fi
 	{
 		printf '\n'
@@ -258,18 +346,33 @@ add_path_line() {
 		printf '%s\n' "$path_export"
 	} >>"$rc_file"
 	printf 'added %s to PATH in %s\n' "$install_dir" "$rc_file" >&2
+	return 0
 }
 
-case ":${PATH:-}:" in
-*":$install_dir:"*) ;;
+case "$install_dir" in
+*:*)
+	printf 'warning: install directory %s contains ":"; POSIX PATH cannot represent directories containing ":", so shell rc updates were skipped. Invoke %s/%s directly or install to a directory without ":".\n' "$install_dir" "$install_dir" "$bin_name" >&2
+	;;
 *)
-	if [ -n "${HOME:-}" ]; then
-		add_path_line "${HOME}/.bashrc"
-		add_path_line "${HOME}/.zshrc"
-		printf 'PATH updated; restart your shell (or run: %s) to use %s\n' "$path_export" "$bin_name" >&2
-	else
-		printf 'HOME is not set; skipped shell rc updates. Add %s to PATH (or run: %s) to use %s\n' "$install_dir" "$path_export" "$bin_name" >&2
-	fi
+	case ":${PATH:-}:" in
+	*":$install_dir:"*) ;;
+	*)
+		if [ -n "${HOME:-}" ]; then
+			rc_updated=0
+			if add_path_line "${HOME}/.bashrc"; then
+				rc_updated=1
+			fi
+			if add_path_line "${HOME}/.zshrc"; then
+				rc_updated=1
+			fi
+			if [ "$rc_updated" -eq 1 ]; then
+				printf 'PATH updated; restart your shell (or run: %s) to use %s\n' "$path_export" "$bin_name" >&2
+			fi
+		else
+			printf 'HOME is not set; skipped shell rc updates. Add %s to PATH (or run: %s) to use %s\n' "$install_dir" "$path_export" "$bin_name" >&2
+		fi
+		;;
+	esac
 	;;
 esac
 

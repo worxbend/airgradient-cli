@@ -395,3 +395,18 @@ fn has_any_reading_ignores_empty_and_all_invalid_snapshots_and_detects_every_fie
         );
     }
 }
+
+#[test]
+fn us_aqi_from_pm25_matches_pm25_and_aqi_threshold_classification_across_domain() {
+    use crate::sensors::thresholds;
+
+    for tenths in 0_u32..=10_000 {
+        let pm25 = f64::from(tenths) / 10.0;
+        let derived_aqi = us_aqi_from_pm25(pm25);
+        assert_eq!(
+            thresholds::AQI.classify(Some(derived_aqi)),
+            thresholds::PM25.classify(Some(pm25)),
+            "pm25={pm25}, derived_aqi={derived_aqi}"
+        );
+    }
+}

@@ -5,7 +5,12 @@
 //! are discarded) and [`MeasureFetchWorker`] is the transport seam the event
 //! loop is tested against.
 
-use std::time::{Duration, Instant, SystemTime};
+use std::{
+    future::Future,
+    pin::Pin,
+    task::{Context, Poll},
+    time::{Duration, Instant, SystemTime},
+};
 
 use serde_json::Value;
 use tokio::task::JoinHandle;
@@ -19,7 +24,9 @@ use crate::{
     tui::app::TuiApp,
 };
 
-use super::{RuntimeError, history_writer::HistoryWriter};
+use super::{
+    RuntimeError, history_writer::HistoryWriter, terminal_teardown::suppress_terminal_panic_restore,
+};
 
 /// Monotonic correlation token stamped on every started fetch so completions
 /// from a cancelled or superseded request can never land under a newer one.
@@ -256,6 +263,26 @@ impl Drop for BackgroundMeasureFetcher {
     }
 }
 
+/// Wraps a spawned background fetch future so panic-hook terminal restoration
+/// is suppressed only while polling the caught fetch task — never across the
+/// event-loop thread's own code on a `current_thread` runtime.
+pub(super) struct SuppressPanicRestoreFuture<F>(Pin<Box<F>>);
+
+impl<F> SuppressPanicRestoreFuture<F> {
+    pub(super) fn new(future: F) -> Self {
+        Self(Box::pin(future))
+    }
+}
+
+impl<F: Future> Future for SuppressPanicRestoreFuture<F> {
+    type Output = F::Output;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let _suppress = suppress_terminal_panic_restore();
+        self.0.as_mut().poll(cx)
+    }
+}
+
 impl MeasureFetchWorker for BackgroundMeasureFetcher {
     fn start_fetch(&mut self, generation: FetchGeneration, base_url: DeviceUrl) {
         if let Some(handle) = self.active_handle.take() {
@@ -264,7 +291,7 @@ impl MeasureFetchWorker for BackgroundMeasureFetcher {
 
         let client = self.client.clone();
 
-        self.active_handle = Some(tokio::spawn(async move {
+        self.active_handle = Some(tokio::spawn(SuppressPanicRestoreFuture::new(async move {
             let started = Instant::now();
             let result = client
                 .fetch_current_measures(&base_url)
@@ -276,7 +303,7 @@ impl MeasureFetchWorker for BackgroundMeasureFetcher {
                 duration: started.elapsed(),
                 completed_at: SystemTime::now(),
             }
-        }));
+        })));
     }
 
     async fn recv_ready_fetch(&mut self) -> Result<Option<FetchCompletion>, RuntimeError> {

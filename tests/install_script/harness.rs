@@ -129,6 +129,23 @@ impl InstallHarness {
         command.output().expect("install.sh should execute")
     }
 
+    pub fn run_without_home(&self, args: &[&str], extra_env: &[(&str, &str)]) -> Output {
+        let mut command = Command::new("sh");
+        command
+            .arg(repo_root().join("scripts/install.sh"))
+            .args(args)
+            .env_remove("HOME")
+            .env("PATH", format!("{}:/usr/bin:/bin", self.stub_bin.display()))
+            .env("STUB_FIXTURES_DIR", &self.fixtures)
+            .env("STUB_CURL_LOG", &self.curl_log)
+            .env_remove("AIRGRADIENT_CLI_INSTALL_VERSION")
+            .env_remove("AIRGRADIENT_CLI_INSTALL_DIR");
+        for (key, value) in extra_env {
+            command.env(key, value);
+        }
+        command.output().expect("install.sh should execute")
+    }
+
     pub fn run_with_wget_only(&self, args: &[&str]) -> (Output, String) {
         let wget_bin = self.root.path().join("wget-only-bin");
         let wget_log = self.root.path().join("wget.log");
@@ -142,6 +159,7 @@ impl InstallHarness {
             "tr",
             "grep",
             "sed",
+            "awk",
             "mktemp",
             "rm",
             "tar",

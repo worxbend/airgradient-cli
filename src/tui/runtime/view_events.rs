@@ -84,20 +84,8 @@ fn apply_global_event(event: ViewEvent, app: &mut TuiApp) -> Option<EventOutcome
             app.cancel_leader();
             Some(EventOutcome::Redraw)
         }
-        ViewEvent::Escape => {
-            match app.view {
-                View::ThemeSettings => app.close_theme_settings(),
-                View::ConfigEditor if app.config_editor_editing.is_some() => {
-                    app.config_editor_cancel_edit();
-                }
-                View::ConfigEditor => app.close_config_editor(),
-                View::CommandPalette => app.close_command_palette(),
-                View::History => app.close_history(),
-                View::Dashboard => {}
-            }
-            Some(EventOutcome::Redraw)
-        }
-        ViewEvent::NavUp
+        ViewEvent::Escape
+        | ViewEvent::NavUp
         | ViewEvent::NavDown
         | ViewEvent::NavFirst
         | ViewEvent::NavLast
@@ -112,6 +100,7 @@ fn apply_global_event(event: ViewEvent, app: &mut TuiApp) -> Option<EventOutcome
 
 fn apply_theme_settings_event(event: ViewEvent, app: &mut TuiApp) -> EventOutcome {
     match event {
+        ViewEvent::Escape => app.close_theme_settings(),
         ViewEvent::NavUp => app.theme_cursor_up(),
         ViewEvent::NavDown => app.theme_cursor_down(),
         ViewEvent::NavFirst => app.theme_cursor_first(),
@@ -126,6 +115,10 @@ fn apply_theme_settings_event(event: ViewEvent, app: &mut TuiApp) -> EventOutcom
 
 fn apply_config_editor_event(event: ViewEvent, app: &mut TuiApp) -> EventOutcome {
     match event {
+        ViewEvent::Escape if app.config_editor_editing.is_some() => {
+            app.config_editor_cancel_edit();
+        }
+        ViewEvent::Escape => app.close_config_editor(),
         ViewEvent::NavUp => app.config_editor_nav_up(),
         ViewEvent::NavDown => app.config_editor_nav_down(),
         ViewEvent::NavFirst => app.config_editor_nav_first(),
@@ -146,6 +139,7 @@ fn apply_config_editor_event(event: ViewEvent, app: &mut TuiApp) -> EventOutcome
 /// between metrics rather than between rows of a list.
 fn apply_history_event(event: ViewEvent, app: &mut TuiApp) -> EventOutcome {
     match event {
+        ViewEvent::Escape => app.close_history(),
         ViewEvent::NavUp => app.history_previous_metric(),
         ViewEvent::NavDown => app.history_next_metric(),
         ViewEvent::NavFirst => app.history_first_metric(),
@@ -159,6 +153,7 @@ fn apply_history_event(event: ViewEvent, app: &mut TuiApp) -> EventOutcome {
 
 fn apply_command_palette_event(event: ViewEvent, app: &mut TuiApp) -> EventOutcome {
     match event {
+        ViewEvent::Escape => app.close_command_palette(),
         ViewEvent::Confirm => {
             if app.palette_submit() == PaletteOutcome::Quit {
                 return EventOutcome::Quit;
@@ -172,4 +167,69 @@ fn apply_command_palette_event(event: ViewEvent, app: &mut TuiApp) -> EventOutco
     }
 
     EventOutcome::Redraw
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use crate::refresh_interval::RefreshInterval;
+
+    use super::*;
+
+    fn test_app() -> TuiApp {
+        TuiApp::new(None, RefreshInterval::clamping(Duration::from_secs(30)))
+    }
+
+    #[test]
+    fn escape_dispatches_per_view_and_is_unchanged_on_idle_dashboard() {
+        let mut app = test_app();
+        assert_eq!(
+            apply_view_event(ViewEvent::Escape, &mut app),
+            EventOutcome::Unchanged
+        );
+
+        app.toggle_leader();
+        assert_eq!(
+            apply_view_event(ViewEvent::Escape, &mut app),
+            EventOutcome::Redraw
+        );
+        assert!(!app.leader_pending);
+
+        app.open_theme_settings();
+        assert_eq!(
+            apply_view_event(ViewEvent::Escape, &mut app),
+            EventOutcome::Redraw
+        );
+        assert_eq!(app.view, View::Dashboard);
+
+        app.open_history();
+        assert_eq!(
+            apply_view_event(ViewEvent::Escape, &mut app),
+            EventOutcome::Redraw
+        );
+        assert_eq!(app.view, View::Dashboard);
+
+        app.open_command_palette();
+        assert_eq!(
+            apply_view_event(ViewEvent::Escape, &mut app),
+            EventOutcome::Redraw
+        );
+        assert_eq!(app.view, View::Dashboard);
+
+        app.open_config_editor();
+        app.config_editor_confirm();
+        assert!(app.config_editor_editing.is_some());
+        assert_eq!(
+            apply_view_event(ViewEvent::Escape, &mut app),
+            EventOutcome::Redraw
+        );
+        assert!(app.config_editor_editing.is_none());
+        assert_eq!(app.view, View::ConfigEditor);
+        assert_eq!(
+            apply_view_event(ViewEvent::Escape, &mut app),
+            EventOutcome::Redraw
+        );
+        assert_eq!(app.view, View::Dashboard);
+    }
 }

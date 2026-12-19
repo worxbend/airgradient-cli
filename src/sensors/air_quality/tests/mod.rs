@@ -296,3 +296,108 @@ fn tvoc_and_nox_preserve_bare_key_fallback_when_index_is_absent_or_invalid() {
         Some(15.0)
     );
 }
+
+#[test]
+fn exact_canonical_aliases_beat_fuzzy_siblings_and_preserve_declared_precedence() {
+    // Uppercase `TVOC_INDEX` / `NOX_INDEX` sort ahead of lowercase keys and
+    // fuzzy-match earlier aliases (`tvocIndex` / `noxIndex`); checking all
+    // exact keys in the group first lets canonical `tvoc_index` / `nox_index`
+    // win instead of being shadowed.
+    assert_eq!(
+        parse_snapshot(&json!({ "TVOC_INDEX": 420, "tvoc_index": 83 })).tvoc,
+        Some(83.0)
+    );
+    assert_eq!(
+        parse_snapshot(&json!({ "NOX_INDEX": 150, "nox_index": 2 })).nox,
+        Some(2.0)
+    );
+
+    // Declared precedence puts `pm25` ahead of `pm2.5`, even though `pm2_5`
+    // precedes `pm25` and fuzzy-matches `pm2.5`.
+    assert_eq!(
+        parse_snapshot(&json!({ "pm25": 7.4, "pm2.5": 99.0 })).pm25,
+        Some(7.4)
+    );
+
+    // Mixed index/bare payloads: exact index wins over fuzzy index and bare,
+    // fuzzy index in the higher-priority group beats bare, and invalid fuzzy
+    // index still falls back to bare.
+    assert_eq!(
+        parse_snapshot(&json!({ "TVOC_INDEX": 420, "tvoc_index": 83, "tvoc": 99 })).tvoc,
+        Some(83.0)
+    );
+    assert_eq!(
+        parse_snapshot(&json!({ "TVOC_INDEX": 83, "tvoc": 420 })).tvoc,
+        Some(83.0)
+    );
+    assert_eq!(
+        parse_snapshot(&json!({ "NOX_INDEX": 12, "nox": 150 })).nox,
+        Some(12.0)
+    );
+    assert_eq!(
+        parse_snapshot(&json!({ "TVOC_INDEX": 501, "tvoc": 140 })).tvoc,
+        Some(140.0)
+    );
+}
+
+#[test]
+fn fuzzy_key_matching_rejects_unit_operator_and_non_ascii_suffixes() {
+    let polluted = json!({
+        "temp_\u{2109}": 72.0,
+        "temperature_\u{2109}": 72.0,
+        "co2_%": 0.04,
+        "pm02_\u{0394}": 3.0,
+        "co2_\u{00b1}": 50,
+        "humidity_\u{ff05}": 45.0,
+        "nox_µg": 12.0
+    });
+
+    assert_eq!(parse_snapshot(&polluted), SensorSnapshot::default());
+
+    // Benign ASCII separators and casing remain accepted.
+    assert_eq!(parse_snapshot(&json!({ "pm_02": 7.4 })).pm25, Some(7.4));
+    assert_eq!(parse_snapshot(&json!({ "PM 02": 8.1 })).pm25, Some(8.1));
+    assert_eq!(parse_snapshot(&json!({ "pm-02": 6.3 })).pm25, Some(6.3));
+    assert_eq!(parse_snapshot(&json!({ "pm2.5": 9.2 })).pm25, Some(9.2));
+    assert_eq!(
+        parse_snapshot(&json!({
+            "pm02": 7.4,
+            "pm02Compensated": 5.1,
+            "MONITOR_DISPLAY_COMPENSATED_VALUES": false
+        }))
+        .pm25,
+        Some(7.4)
+    );
+}
+
+#[test]
+fn breadth_first_nested_lookup_prefers_shallower_objects_and_preserves_array_order() {
+    let multi_branch = json!({
+        "channels": {
+            "1": {
+                "pm02": 12.0
+            }
+        },
+        "measurements": {
+            "pm02Compensated": 5.1,
+            "pm02": 7.4
+        }
+    });
+    assert_eq!(parse_snapshot(&multi_branch).pm25, Some(5.1));
+
+    let array_order = json!({
+        "items": [
+            { "pm02": 6.2 },
+            { "pm02": 19.0 }
+        ]
+    });
+    assert_eq!(parse_snapshot(&array_order).pm25, Some(6.2));
+
+    let shallower_in_array = json!({
+        "a": [
+            { "deep": { "pm02": 99.0 } },
+            { "pm02": 7.4 }
+        ]
+    });
+    assert_eq!(parse_snapshot(&shallower_in_array).pm25, Some(7.4));
+}

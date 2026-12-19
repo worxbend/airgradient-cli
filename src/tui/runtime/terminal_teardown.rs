@@ -6,6 +6,7 @@
 //! crossterm/ratatui runtime adapter.
 
 use std::{
+    cell::Cell,
     io,
     sync::{
         Once,
@@ -32,6 +33,34 @@ const FLAG_CURSOR_RESTORE: u8 = 1 << 3;
 /// hook prints the panic message to stderr.
 static ACTIVE_TERMINAL_STATE: AtomicU8 = AtomicU8::new(0);
 static PANIC_HOOK_INSTALLED: Once = Once::new();
+
+thread_local! {
+    /// Suppresses terminal teardown in the process-wide panic hook while a
+    /// caught background worker (history writer, fetch task, input thread,
+    /// config I/O worker) is running on the current thread.
+    static SUPPRESS_TERMINAL_PANIC_RESTORE: Cell<bool> = const { Cell::new(false) };
+}
+
+/// RAII guard that suppresses panic-hook terminal teardown for the duration of
+/// caught background worker execution on the current thread.
+pub(super) struct PanicRestoreSuppressionGuard {
+    previous: bool,
+}
+
+impl Drop for PanicRestoreSuppressionGuard {
+    fn drop(&mut self) {
+        SUPPRESS_TERMINAL_PANIC_RESTORE.with(|flag| flag.set(self.previous));
+    }
+}
+
+pub(super) fn suppress_terminal_panic_restore() -> PanicRestoreSuppressionGuard {
+    let previous = SUPPRESS_TERMINAL_PANIC_RESTORE.with(|flag| flag.replace(true));
+    PanicRestoreSuppressionGuard { previous }
+}
+
+pub(super) fn is_terminal_panic_restore_suppressed() -> bool {
+    SUPPRESS_TERMINAL_PANIC_RESTORE.with(Cell::get)
+}
 
 /// Which terminal modifications this process turned on, and therefore owes the
 /// user back.
@@ -86,6 +115,10 @@ impl TerminalState {
             cursor_restore_needed: bits & FLAG_CURSOR_RESTORE != 0,
         }
     }
+
+    pub(super) const fn intersect(self, other: Self) -> Self {
+        Self::from_bits(self.to_bits() & other.to_bits())
+    }
 }
 
 /// Installs a one-time panic hook that restores the terminal before delegating
@@ -103,10 +136,31 @@ pub(super) fn install_panic_hook() {
 }
 
 fn restore_active_terminal_for_panic() {
-    let state = take_active_terminal_state();
+    let mut stdout = io::stdout();
+    restore_terminal_state_for_panic(&ACTIVE_TERMINAL_STATE, |step| {
+        execute_cleanup_step(&mut stdout, step)
+    });
+}
+
+/// Restores terminal state during a panic unless suppressed on a caught
+/// background worker thread. Any step that fails has its flag written back to
+/// `slot` so stack-unwind `Drop` handlers retry only the remaining steps.
+pub(super) fn restore_terminal_state_for_panic(
+    slot: &AtomicU8,
+    execute_step: impl FnMut(TerminalCleanupStep) -> io::Result<()>,
+) {
+    if is_terminal_panic_restore_suppressed() {
+        return;
+    }
+
+    let mut state = take_terminal_state_from(slot);
+    if state == TerminalState::NONE {
+        return;
+    }
+
+    let _ = run_cleanup_steps(&mut state, execute_step);
     if state != TerminalState::NONE {
-        let mut stdout = io::stdout();
-        cleanup_failed_terminal_setup(&mut stdout, state);
+        slot.fetch_or(state.to_bits(), Ordering::AcqRel);
     }
 }
 
@@ -115,11 +169,11 @@ pub(super) fn sync_active_terminal_state(state: TerminalState) {
 }
 
 pub(super) fn active_terminal_state() -> TerminalState {
-    TerminalState::from_bits(ACTIVE_TERMINAL_STATE.load(Ordering::Acquire))
+    terminal_state_from(&ACTIVE_TERMINAL_STATE)
 }
 
-fn take_active_terminal_state() -> TerminalState {
-    take_terminal_state_from(&ACTIVE_TERMINAL_STATE)
+pub(super) fn terminal_state_from(slot: &AtomicU8) -> TerminalState {
+    TerminalState::from_bits(slot.load(Ordering::Acquire))
 }
 
 pub(super) fn sync_terminal_state_to(slot: &AtomicU8, state: TerminalState) {
@@ -128,6 +182,33 @@ pub(super) fn sync_terminal_state_to(slot: &AtomicU8, state: TerminalState) {
 
 pub(super) fn take_terminal_state_from(slot: &AtomicU8) -> TerminalState {
     TerminalState::from_bits(slot.swap(0, Ordering::AcqRel))
+}
+
+/// Unwinds partial terminal setup against `slot`, intersecting with still-armed
+/// flags during panic unwind so steps already undone by the panic hook are not
+/// repeated while failed steps are retried.
+pub(super) fn rollback_terminal_setup(
+    slot: &AtomicU8,
+    mut state: TerminalState,
+    panicking: bool,
+    execute_step: impl FnMut(TerminalCleanupStep) -> io::Result<()>,
+) {
+    if panicking {
+        state = state.intersect(terminal_state_from(slot));
+        if state == TerminalState::NONE {
+            return;
+        }
+    }
+
+    let _ = run_cleanup_steps(&mut state, execute_step);
+    sync_terminal_state_to(slot, state);
+}
+
+pub(super) fn rollback_active_terminal_setup(state: TerminalState, panicking: bool) {
+    let mut stdout = io::stdout();
+    rollback_terminal_setup(&ACTIVE_TERMINAL_STATE, state, panicking, |step| {
+        execute_cleanup_step(&mut stdout, step)
+    });
 }
 
 /// Unwinds partial terminal setup on early return or panic unless disarmed
@@ -278,24 +359,14 @@ pub(super) fn run_cleanup_steps(
     }
 }
 
-/// Best-effort teardown for a setup that never completed or for panic-hook
-/// restoration. Errors are dropped deliberately: the caller is already
-/// returning or unwinding from the failure that caused this.
-pub(super) fn cleanup_failed_terminal_setup<W: io::Write>(writer: &mut W, state: TerminalState) {
-    for step in terminal_cleanup_steps(state) {
-        match step {
-            TerminalCleanupStep::DisableMouseCapture => {
-                let _ = execute!(writer, DisableMouseCapture);
-            }
-            TerminalCleanupStep::LeaveAlternateScreen => {
-                let _ = execute!(writer, LeaveAlternateScreen);
-            }
-            TerminalCleanupStep::ShowCursor => {
-                let _ = execute!(writer, Show);
-            }
-            TerminalCleanupStep::DisableRawMode => {
-                let _ = disable_raw_mode();
-            }
-        }
+pub(super) fn execute_cleanup_step<W: io::Write>(
+    writer: &mut W,
+    step: TerminalCleanupStep,
+) -> io::Result<()> {
+    match step {
+        TerminalCleanupStep::DisableMouseCapture => execute!(writer, DisableMouseCapture),
+        TerminalCleanupStep::LeaveAlternateScreen => execute!(writer, LeaveAlternateScreen),
+        TerminalCleanupStep::ShowCursor => execute!(writer, Show),
+        TerminalCleanupStep::DisableRawMode => disable_raw_mode(),
     }
 }

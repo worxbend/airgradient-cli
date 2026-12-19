@@ -22,6 +22,54 @@ use crate::{
     },
 };
 
+const HERO_METRIC: MetricId = MetricId::Aqi;
+
+const COMFORT_CARDS: [(MetricId, &str); 2] = [
+    (MetricId::TemperatureC, "Temperature"),
+    (MetricId::Humidity, "Humidity"),
+];
+
+const GAS_CARDS: [(MetricId, &str); 3] = [
+    (MetricId::Co2, "CO₂"),
+    (MetricId::Tvoc, "TVOC"),
+    (MetricId::Nox, "NOx"),
+];
+
+const PARTICULATE_CARDS: [(MetricId, &str); 4] = [
+    (MetricId::Pm03Count, "PM₀․₃ Count"),
+    (MetricId::Pm1, "PM₁․₀"),
+    (MetricId::Pm25, "PM₂․₅"),
+    (MetricId::Pm10, "PM₁₀"),
+];
+
+// Compile-time exhaustiveness guard over `MetricId::ALL` so adding a new
+// metric cannot compile while silently dropping it from the wide showcase.
+const _: () = {
+    let mut counts = [0u8; MetricId::ALL.len()];
+    counts[HERO_METRIC as usize] += 1;
+
+    let card_groups: [&[(MetricId, &str)]; 3] = [&COMFORT_CARDS, &GAS_CARDS, &PARTICULATE_CARDS];
+    let mut group_idx = 0;
+    while group_idx < card_groups.len() {
+        let group = card_groups[group_idx];
+        let mut card_idx = 0;
+        while card_idx < group.len() {
+            counts[group[card_idx].0 as usize] += 1;
+            card_idx += 1;
+        }
+        group_idx += 1;
+    }
+
+    let mut metric_idx = 0;
+    while metric_idx < MetricId::ALL.len() {
+        assert!(
+            counts[MetricId::ALL[metric_idx] as usize] == 1,
+            "every MetricId must appear exactly once across the wide showcase groups"
+        );
+        metric_idx += 1;
+    }
+};
+
 /// Reserve the small cards first. Even the 28-row wide-layout threshold fits
 /// a complete particulate row, unlike an overconstrained stack of fixed rows.
 fn dashboard_rows(area: Rect) -> [Rect; 7] {
@@ -61,8 +109,15 @@ pub(super) fn render_advanced_dashboard(frame: &mut Frame<'_>, area: Rect, app: 
         "OVERVIEW",
         "Air quality / indoor comfort",
     );
-    let aqi_history = app.metric_history_for(MetricId::Aqi);
-    render_air_monitor_hero_row(frame, hero, app, metrics.aqi(), &metrics, &aqi_history);
+    let aqi_history = app.metric_history_for(HERO_METRIC);
+    render_air_monitor_hero_row(
+        frame,
+        hero,
+        app,
+        metrics.get(HERO_METRIC),
+        &metrics,
+        &aqi_history,
+    );
     render_section(
         frame,
         gases,
@@ -70,17 +125,7 @@ pub(super) fn render_advanced_dashboard(frame: &mut Frame<'_>, area: Rect, app: 
         "GASES",
         "Ventilation / volatile compounds",
     );
-    render_card_row(
-        frame,
-        gas_cards,
-        theme,
-        &metrics,
-        &[
-            (MetricId::Co2, "CO₂"),
-            (MetricId::Tvoc, "TVOC"),
-            (MetricId::Nox, "NOx"),
-        ],
-    );
+    render_card_row(frame, gas_cards, theme, &metrics, &GAS_CARDS);
     render_section(
         frame,
         particles,
@@ -88,18 +133,7 @@ pub(super) fn render_advanced_dashboard(frame: &mut Frame<'_>, area: Rect, app: 
         "PARTICULATES",
         "Particle count / mass concentration",
     );
-    render_card_row(
-        frame,
-        pm_cards,
-        theme,
-        &metrics,
-        &[
-            (MetricId::Pm03Count, "PM₀․₃ Count"),
-            (MetricId::Pm1, "PM₁․₀"),
-            (MetricId::Pm25, "PM₂․₅"),
-            (MetricId::Pm10, "PM₁₀"),
-        ],
-    );
+    render_card_row(frame, pm_cards, theme, &metrics, &PARTICULATE_CARDS);
 }
 
 fn render_section(frame: &mut Frame<'_>, area: Rect, theme: Theme, label: &str, detail: &str) {
@@ -139,17 +173,11 @@ fn render_air_monitor_hero_row(
     let comfort = Layout::default()
         .direction(Direction::Vertical)
         .spacing(WIDGET_GAP)
-        .constraints([Constraint::Fill(1), Constraint::Fill(1)])
+        .constraints([Constraint::Fill(1); COMFORT_CARDS.len()])
         .split(comfort);
 
     render_air_monitor_aqi_card(frame, hero, app, aqi, aqi_history);
-    for ((id, title), area) in [
-        (MetricId::TemperatureC, "Temperature"),
-        (MetricId::Humidity, "Humidity"),
-    ]
-    .into_iter()
-    .zip(comfort.iter())
-    {
+    for ((id, title), area) in COMFORT_CARDS.into_iter().zip(comfort.iter()) {
         render_air_monitor_metric_card(frame, *area, app.theme, metrics.get(id), title);
     }
 }
@@ -236,6 +264,67 @@ mod tests {
         }
         for heading in ["OVERVIEW", "GASES", "PARTICULATES"] {
             assert!(output.contains(heading), "missing {heading}\n{output}");
+        }
+    }
+
+    #[test]
+    fn wide_and_compact_dashboards_render_in_one_to_one_metric_parity() {
+        use std::collections::HashSet;
+
+        let wide_ids: Vec<MetricId> = std::iter::once(HERO_METRIC)
+            .chain(COMFORT_CARDS.iter().map(|&(id, _)| id))
+            .chain(GAS_CARDS.iter().map(|&(id, _)| id))
+            .chain(PARTICULATE_CARDS.iter().map(|&(id, _)| id))
+            .collect();
+        let wide_set: HashSet<MetricId> = wide_ids.iter().copied().collect();
+        let compact_set: HashSet<MetricId> = MetricId::ALL.into_iter().collect();
+        assert_eq!(wide_ids.len(), MetricId::ALL.len());
+        assert_eq!(wide_set, compact_set);
+
+        let mut app = TuiApp::new(None, RefreshInterval::clamping(Duration::from_secs(30)));
+        app.current_snapshot = Some(SensorSnapshot {
+            aqi: Some(43.0),
+            co2: Some(617.0),
+            tvoc: Some(89.0),
+            nox: Some(4.0),
+            pm03_count: Some(1234.0),
+            pm1: Some(3.7),
+            pm25: Some(8.2),
+            pm10: Some(11.4),
+            temperature_c: Some(21.9),
+            humidity: Some(46.3),
+        });
+
+        let render = |width: u16, height: u16| {
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("terminal");
+            terminal
+                .draw(|frame| ui::draw(frame, &app))
+                .expect("render");
+            let buffer = terminal.backend().buffer();
+            (0..height)
+                .map(|y| {
+                    (0..width)
+                        .map(|x| buffer[(x, y)].symbol())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        let compact = render(100, 40);
+        let wide = render(120, 40);
+        for metric in app.metrics().iter() {
+            let reading = metric.reading_text();
+            assert!(
+                compact.contains(&reading),
+                "compact missing {} ({reading}):\n{compact}",
+                metric.key
+            );
+            assert!(
+                wide.contains(&reading),
+                "wide missing {} ({reading}):\n{wide}",
+                metric.key
+            );
         }
     }
 }
