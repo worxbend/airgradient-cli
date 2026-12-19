@@ -9,17 +9,10 @@ use ratatui::{
 };
 
 use super::components;
-use crate::tui::{app::TuiApp, theme::VisualState};
-
-const COMMANDS: &[(&str, &str)] = &[
-    ("url <URL>", "Connect to your local monitor"),
-    ("refresh <SECONDS>", "Set the refresh interval (5–3600)"),
-    ("theme <ID>", "Apply a palette by its id"),
-    ("themes", "Browse and preview all themes"),
-    ("config", "Edit device and preferences"),
-    ("save", "Save current session settings"),
-    ("quit", "Return to your terminal"),
-];
+use crate::{
+    terminal_text::sanitize_terminal_text,
+    tui::{app::TuiApp, command::COMMAND_SPECS, theme::VisualState},
+};
 
 pub(super) fn render(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     let theme = app.theme;
@@ -40,9 +33,10 @@ pub(super) fn render(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     ])
     .areas(inner);
 
+    let safe_input = sanitize_terminal_text(&app.palette_input).into_owned();
     let line = Line::from(vec![
         Span::styled(": ", theme.key_style()),
-        Span::styled(app.palette_input.clone(), theme.value_style()),
+        Span::styled(safe_input, theme.value_style()),
         Span::styled(
             if theme.nerd_icons { "▎" } else { "_" },
             theme.title_style(),
@@ -50,20 +44,15 @@ pub(super) fn render(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     ]);
     components::render_input(frame, input, line, theme.selected_style());
 
-    let query = app
-        .palette_input
-        .split_whitespace()
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase();
+    let query = app.palette_input.split_whitespace().next().unwrap_or("");
     let narrow = reference.width < 48;
-    let rows = COMMANDS
+    let rows = COMMAND_SPECS
         .iter()
-        .filter(|(verb, _)| verb.starts_with(&query))
-        .map(|(verb, description)| {
+        .filter(|spec| spec.matches_prefix(query))
+        .map(|spec| {
             Row::new(vec![
-                Cell::from(*verb).style(theme.state_style(VisualState::Info)),
-                Cell::from(if narrow { "" } else { *description }).style(theme.muted_style()),
+                Cell::from(spec.usage).style(theme.state_style(VisualState::Info)),
+                Cell::from(if narrow { "" } else { spec.description }).style(theme.muted_style()),
             ])
         })
         .collect::<Vec<_>>();
@@ -94,4 +83,54 @@ pub(super) fn render(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         hints.extend(components::key_hint(theme, "Ctrl-u", "clear"));
     }
     frame.render_widget(Paragraph::new(Line::from(hints)), footer);
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use ratatui::{Terminal, backend::TestBackend};
+
+    use super::*;
+    use crate::refresh_interval::RefreshInterval;
+
+    fn render_palette(input: &str) -> String {
+        let mut app = TuiApp::new(None, RefreshInterval::clamping(Duration::from_secs(30)));
+        app.open_command_palette();
+        app.palette_input = input.to_string();
+
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).expect("terminal");
+        terminal
+            .draw(|frame| render(frame, frame.area(), &app))
+            .expect("render");
+        let buffer = terminal.backend().buffer();
+        (0..24)
+            .map(|y| (0..80).map(|x| buffer[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn alias_prefixes_match_authoritative_command_specs() {
+        for (alias, expected_usage) in [
+            ("seturl", "url <URL>"),
+            ("interval", "refresh <SECONDS>"),
+            ("settings", "config"),
+            ("q", "quit"),
+        ] {
+            let output = render_palette(alias);
+            assert!(
+                output.contains(expected_usage),
+                "alias {alias:?} should keep {expected_usage:?} visible:\n{output}"
+            );
+        }
+    }
+
+    #[test]
+    fn palette_input_strips_terminal_escape_sequences() {
+        let output = render_palette("url \x1b]52;c;ZGF0YQ==\x07http://host\r\n");
+        assert!(output.contains("http://host"), "{output}");
+        assert!(!output.contains('\x1b'), "{output:?}");
+        assert!(!output.contains("ZGF0YQ=="), "{output}");
+    }
 }

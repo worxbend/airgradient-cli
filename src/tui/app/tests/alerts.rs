@@ -179,3 +179,28 @@ fn several_metrics_turning_at_once_queue_up_worst_first() {
     assert!(app.expire_due_alerts(promoted_at + Duration::from_secs(6)));
     assert!(app.current_alert().is_none());
 }
+
+#[test]
+fn backward_clock_jump_reanchors_alert_and_expires_after_normal_window() {
+    let mut app = app_with_refresh(refresh(30));
+    app.finish_fetch_success(co2(800.0), Duration::from_millis(50), at(10_000));
+    app.finish_fetch_success(co2(1800.0), Duration::from_millis(50), at(10_030));
+    assert!(app.is_animating());
+
+    // Simulate a 1-hour backward NTP step: keep the alert visible rather than
+    // flashing it away, and re-anchor its timestamp to the new clock.
+    let jumped = at(6_430);
+    assert!(!app.expire_due_alerts(jumped));
+    let reanchored = app.current_alert().expect("alert should stay visible");
+    assert_eq!(reanchored.raised_at, jumped);
+    assert!(app.is_animating());
+
+    // Still visible just before ALERT_DURATION elapses from the re-anchor.
+    assert!(!app.expire_due_alerts(jumped + Duration::from_secs(5)));
+    assert!(app.current_alert().is_some());
+
+    // Expires cleanly once ALERT_DURATION passes, stopping the animation loop.
+    assert!(app.expire_due_alerts(jumped + Duration::from_secs(6)));
+    assert!(app.current_alert().is_none());
+    assert!(!app.is_animating());
+}

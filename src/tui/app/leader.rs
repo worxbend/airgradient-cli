@@ -7,47 +7,91 @@
 
 use super::TuiApp;
 
+/// Thematic groups in the which-key popup, in display order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LeaderSection {
+    Monitor,
+    Workspace,
+    Session,
+}
+
+impl LeaderSection {
+    pub const ALL: [Self; 3] = [Self::Monitor, Self::Workspace, Self::Session];
+
+    pub const fn heading(self) -> &'static str {
+        match self {
+            Self::Monitor => "MONITOR",
+            Self::Workspace => "WORKSPACE",
+            Self::Session => "SESSION",
+        }
+    }
+
+    pub const fn detail(self) -> &'static str {
+        match self {
+            Self::Monitor => "live readings",
+            Self::Workspace => "views & settings",
+            Self::Session => "refresh cadence",
+        }
+    }
+}
+
 /// One row of the which-key popup: the key to press, and what it does.
 ///
 /// Mnemonics follow AstroNvim's conventions where they overlap (`q` quit,
 /// `t` toggles/themes, `c` config), so muscle memory carries over.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LeaderBinding {
     pub key: char,
     pub label: &'static str,
+    section: LeaderSection,
+}
+
+impl LeaderBinding {
+    pub const fn section(&self) -> LeaderSection {
+        self.section
+    }
 }
 
 pub const LEADER_BINDINGS: &[LeaderBinding] = &[
     LeaderBinding {
         key: 'r',
         label: "Refresh now",
+        section: LeaderSection::Monitor,
     },
     LeaderBinding {
         key: 't',
         label: "Themes",
+        section: LeaderSection::Workspace,
     },
     LeaderBinding {
         key: 'c',
         label: "Config editor",
+        section: LeaderSection::Workspace,
     },
     LeaderBinding {
         key: 'h',
         label: "History chart",
+        section: LeaderSection::Monitor,
     },
     LeaderBinding {
         key: ':',
         label: "Command palette",
+        section: LeaderSection::Workspace,
     },
     LeaderBinding {
         key: '+',
         label: "Longer interval",
+        section: LeaderSection::Session,
     },
     LeaderBinding {
         key: '-',
         label: "Shorter interval",
+        section: LeaderSection::Session,
     },
     LeaderBinding {
         key: 'q',
         label: "Quit",
+        section: LeaderSection::Session,
     },
 ];
 

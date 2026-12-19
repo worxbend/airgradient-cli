@@ -1,6 +1,10 @@
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use airgradient_cli::{device_url::DeviceUrl, history::Reading, refresh_interval::RefreshInterval};
+
+fn fixed_now() -> SystemTime {
+    UNIX_EPOCH + Duration::from_secs(1_700_000_000)
+}
 
 fn refresh(seconds: u64) -> RefreshInterval {
     RefreshInterval::clamping(Duration::from_secs(seconds))
@@ -24,8 +28,9 @@ fn render_at(app: &TuiApp, width: u16, height: u16) -> Rendered {
     let backend = TestBackend::new(width, height);
     let mut terminal = Terminal::new(backend).expect("test terminal should be created");
 
+    let mut hits = ui::HitMap::default();
     terminal
-        .draw(|frame| ui::draw(frame, app))
+        .draw(|frame| ui::draw_with_hits_at(frame, app, &mut hits, fixed_now()))
         .expect("dashboard should render");
 
     let buffer = terminal.backend().buffer();
@@ -187,7 +192,7 @@ fn renders_refreshing_status_while_preserving_previous_success() {
     app.finish_fetch_success(
         populated_snapshot(),
         Duration::from_millis(125),
-        SystemTime::now(),
+        fixed_now(),
     );
     app.begin_fetch();
 
@@ -213,7 +218,7 @@ fn renders_populated_snapshot() {
     app.finish_fetch_success(
         populated_snapshot(),
         Duration::from_millis(125),
-        SystemTime::now(),
+        fixed_now(),
     );
 
     let output = render(&app);
@@ -236,7 +241,7 @@ fn renders_wide_dashboard_with_summary_groups_and_interval_controls() {
         app.finish_fetch_success(
             snapshot_with_aqi(aqi),
             Duration::from_millis(125),
-            SystemTime::now(),
+            fixed_now(),
         );
     }
 
@@ -265,7 +270,7 @@ fn renders_active_error_without_dropping_previous_successful_snapshot() {
     app.finish_fetch_success(
         populated_snapshot(),
         Duration::from_millis(110),
-        SystemTime::now(),
+        fixed_now(),
     );
     app.finish_fetch_failure("request timed out", Duration::from_millis(250));
 
@@ -315,7 +320,7 @@ fn renders_retry_after_failure_with_retained_last_success() {
     app.finish_fetch_success(
         populated_snapshot(),
         Duration::from_millis(110),
-        SystemTime::now(),
+        fixed_now(),
     );
     app.finish_fetch_failure("request timed out", Duration::from_millis(250));
     app.begin_fetch();
@@ -349,7 +354,7 @@ fn renders_latest_failure_after_retry_as_completed_failure() {
     app.finish_fetch_success(
         populated_snapshot(),
         Duration::from_millis(110),
-        SystemTime::now(),
+        fixed_now(),
     );
     app.finish_fetch_failure("request timed out", Duration::from_millis(250));
     app.begin_fetch();
@@ -373,7 +378,7 @@ fn renders_requested_compact_sizes_without_panics() {
     app.finish_fetch_success(
         populated_snapshot(),
         Duration::from_millis(125),
-        SystemTime::now(),
+        fixed_now(),
     );
 
     for (width, height) in [(60, 20), (80, 24), (36, 20)] {
@@ -414,7 +419,7 @@ fn renders_dashboard_regions_at_compact_supported_size() {
     app.finish_fetch_success(
         populated_snapshot(),
         Duration::from_millis(125),
-        SystemTime::now(),
+        fixed_now(),
     );
 
     let output = render_at(&app, 80, 24);
@@ -456,7 +461,7 @@ fn renders_minimum_size_with_clipped_lower_metrics_and_intact_controls() {
     app.finish_fetch_success(
         populated_snapshot(),
         Duration::from_millis(125),
-        SystemTime::now(),
+        fixed_now(),
     );
 
     let output = render_at(&app, 36, 20);
@@ -508,7 +513,7 @@ fn renders_below_minimum_terminal_fallback_without_dashboard_overlap() {
     app.finish_fetch_success(
         populated_snapshot(),
         Duration::from_millis(125),
-        SystemTime::now(),
+        fixed_now(),
     );
 
     for (width, height) in [
@@ -540,7 +545,7 @@ fn renders_error_panel_in_dedicated_region_at_compact_size() {
     app.finish_fetch_success(
         populated_snapshot(),
         Duration::from_millis(110),
-        SystemTime::now(),
+        fixed_now(),
     );
     app.finish_fetch_failure("request timed out", Duration::from_millis(250));
 
@@ -566,7 +571,7 @@ fn truncates_long_configured_url_predictably_on_compact_width() {
     app.finish_fetch_success(
         populated_snapshot(),
         Duration::from_millis(125),
-        SystemTime::now(),
+        fixed_now(),
     );
 
     let output = render_at(&app, 60, 20);
@@ -587,7 +592,7 @@ fn renders_all_missing_metric_values_after_success() {
     app.finish_fetch_success(
         SensorSnapshot::default(),
         Duration::from_millis(125),
-        SystemTime::now(),
+        fixed_now(),
     );
 
     let output = render(&app);
@@ -630,7 +635,7 @@ fn renders_long_fetch_error_with_last_success_on_narrow_width() {
     app.finish_fetch_success(
         populated_snapshot(),
         Duration::from_millis(110),
-        SystemTime::now(),
+        fixed_now(),
     );
     app.finish_fetch_failure(
         "request failed after retries: connection timed out while reading response headers from the device",
@@ -659,7 +664,7 @@ fn render_with_hits(app: &TuiApp, width: u16, height: u16) -> (Vec<String>, ui::
     let mut hits = ui::HitMap::default();
 
     terminal
-        .draw(|frame| ui::draw_with_hits(frame, app, &mut hits))
+        .draw(|frame| ui::draw_with_hits_at(frame, app, &mut hits, fixed_now()))
         .expect("dashboard should render");
 
     let buffer = terminal.backend().buffer();
@@ -743,7 +748,7 @@ fn wide_dashboard_comfort_cards_report_the_measured_status() {
             ..populated_snapshot()
         },
         Duration::from_millis(125),
-        SystemTime::now(),
+        fixed_now(),
     );
 
     let output = render_at(&app, 120, 40);
@@ -760,7 +765,7 @@ fn dashboard_widgets_are_separated_by_a_margin_and_gutters() {
     app.finish_fetch_success(
         populated_snapshot(),
         Duration::from_millis(125),
-        SystemTime::now(),
+        fixed_now(),
     );
 
     let output = render_at(&app, 100, 30);
@@ -802,7 +807,7 @@ fn minimum_terminal_spends_every_column_on_readings() {
     app.finish_fetch_success(
         populated_snapshot(),
         Duration::from_millis(125),
-        SystemTime::now(),
+        fixed_now(),
     );
 
     let output = render_at(&app, 36, 20);
@@ -891,13 +896,14 @@ fn rendering_into_a_zero_sized_terminal_does_not_panic() {
         let mut app = TuiApp::new(None, refresh(30));
         app.splash_frame = Some(3);
 
+        let mut hits = ui::HitMap::default();
         terminal
-            .draw(|frame| ui::draw(frame, &app))
+            .draw(|frame| ui::draw_with_hits_at(frame, &app, &mut hits, fixed_now()))
             .unwrap_or_else(|error| panic!("{width}x{height} splash should render: {error}"));
 
         app.splash_frame = None;
         terminal
-            .draw(|frame| ui::draw(frame, &app))
+            .draw(|frame| ui::draw_with_hits_at(frame, &app, &mut hits, fixed_now()))
             .unwrap_or_else(|error| panic!("{width}x{height} dashboard should render: {error}"));
     }
 }
@@ -907,7 +913,7 @@ fn rendering_into_a_zero_sized_terminal_does_not_panic() {
 /// A run of readings ending now, so the chart has a line to draw.
 fn app_with_recorded_history(count: u64) -> TuiApp {
     let mut app = app(Some(device_url()));
-    let now = SystemTime::now();
+    let now = fixed_now();
     let readings: Vec<Reading> = (0..count)
         .map(|index| {
             let step = index as f64;
@@ -1071,7 +1077,8 @@ fn the_tty_safe_theme_swaps_nerd_glyphs_for_plain_ones() {
             .output
             .chars()
             .any(|character| ('\u{e000}'..='\u{f8ff}').contains(&character)
-                || ('\u{f0000}'..='\u{fffff}').contains(&character)),
+                || ('\u{f0000}'..='\u{fffff}').contains(&character)
+                || ('\u{100000}'..='\u{10ffff}').contains(&character)),
         "the mono theme drew a Private Use Area glyph\n{}",
         rendered.output
     );
@@ -1114,8 +1121,9 @@ fn the_wordmark_is_a_gradient_rather_than_one_flat_colour() {
 
     let backend = TestBackend::new(100, 40);
     let mut terminal = Terminal::new(backend).expect("test terminal");
+    let mut hits = ui::HitMap::default();
     terminal
-        .draw(|frame| ui::draw(frame, &app))
+        .draw(|frame| ui::draw_with_hits_at(frame, &app, &mut hits, fixed_now()))
         .expect("dashboard should render");
 
     let buffer = terminal.backend().buffer();

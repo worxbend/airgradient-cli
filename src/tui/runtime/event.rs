@@ -59,6 +59,8 @@ pub(super) enum RuntimeEvent {
     /// A left click at a terminal cell, resolved against the renderer's hit
     /// map by the event loop.
     MouseClick(u16, u16),
+    /// The terminal dimensions changed; redraw so layout and hit map stay current.
+    Resize,
     Ignored,
 }
 

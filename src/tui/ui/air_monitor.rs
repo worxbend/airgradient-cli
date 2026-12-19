@@ -9,15 +9,13 @@ use ratatui::{
 };
 
 use crate::{
-    sensors::{Metric, Metrics},
+    sensors::{Metric, MetricId, Metrics},
     tui::{
         app::TuiApp,
         theme::Theme,
         ui::{
             WIDGET_GAP,
-            air_monitor_card::{
-                CardSpec, render_air_monitor_aqi_card, render_air_monitor_metric_card,
-            },
+            air_monitor_card::{render_air_monitor_aqi_card, render_air_monitor_metric_card},
             components,
             format::configured_url_text,
         },
@@ -77,7 +75,11 @@ pub(super) fn render_advanced_dashboard(frame: &mut Frame<'_>, area: Rect, app: 
         gas_cards,
         theme,
         &metrics,
-        &[("co2", "CO₂"), ("tvoc", "TVOC"), ("nox", "NOx")],
+        &[
+            (MetricId::Co2, "CO₂"),
+            (MetricId::Tvoc, "TVOC"),
+            (MetricId::Nox, "NOx"),
+        ],
     );
     render_section(
         frame,
@@ -92,10 +94,10 @@ pub(super) fn render_advanced_dashboard(frame: &mut Frame<'_>, area: Rect, app: 
         theme,
         &metrics,
         &[
-            ("pm03_count", "PM₀․₃ Count"),
-            ("pm1", "PM₁․₀"),
-            ("pm25", "PM₂․₅"),
-            ("pm10", "PM₁₀"),
+            (MetricId::Pm03Count, "PM₀․₃ Count"),
+            (MetricId::Pm1, "PM₁․₀"),
+            (MetricId::Pm25, "PM₂․₅"),
+            (MetricId::Pm10, "PM₁₀"),
         ],
     );
 }
@@ -141,13 +143,14 @@ fn render_air_monitor_hero_row(
         .split(comfort);
 
     render_air_monitor_aqi_card(frame, hero, app, aqi, aqi_history);
-    for ((key, title), area) in [("temperature_c", "Temperature"), ("humidity", "Humidity")]
-        .into_iter()
-        .zip(comfort.iter())
+    for ((id, title), area) in [
+        (MetricId::TemperatureC, "Temperature"),
+        (MetricId::Humidity, "Humidity"),
+    ]
+    .into_iter()
+    .zip(comfort.iter())
     {
-        if let Some(metric) = metrics.by_key(key) {
-            render_air_monitor_metric_card(frame, *area, app.theme, metric, CardSpec { title });
-        }
+        render_air_monitor_metric_card(frame, *area, app.theme, metrics.get(id), title);
     }
 }
 
@@ -158,17 +161,15 @@ fn render_card_row(
     area: Rect,
     theme: Theme,
     metrics: &Metrics,
-    cards: &[(&str, &'static str)],
+    cards: &[(MetricId, &'static str)],
 ) {
     let columns = Layout::default()
         .direction(Direction::Horizontal)
         .spacing(WIDGET_GAP)
         .constraints(vec![Constraint::Fill(1); cards.len()])
         .split(area);
-    for ((key, title), column) in cards.iter().zip(columns.iter()) {
-        if let Some(metric) = metrics.by_key(key) {
-            render_air_monitor_metric_card(frame, *column, theme, metric, CardSpec { title });
-        }
+    for ((id, title), column) in cards.iter().zip(columns.iter()) {
+        render_air_monitor_metric_card(frame, *column, theme, metrics.get(*id), title);
     }
 }
 

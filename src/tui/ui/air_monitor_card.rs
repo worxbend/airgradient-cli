@@ -10,18 +10,13 @@ use ratatui::{
 };
 
 use crate::{
-    sensors::{MISSING_VALUE, Metric, Status},
+    sensors::{MISSING_VALUE, Metric},
     tui::{
         app::TuiApp,
         theme::{Theme, VisualState},
         ui::{components, format::aqi_message, gauge, history},
     },
 };
-
-#[derive(Clone, Copy)]
-pub(super) struct CardSpec {
-    pub(super) title: &'static str,
-}
 
 const HERO_TEXT_ROWS: u16 = 5;
 
@@ -81,7 +76,7 @@ pub(super) fn render_air_monitor_aqi_card(
 
     frame.render_widget(
         Paragraph::new(vec![
-            Line::from(status_badge(theme, metric.status)),
+            Line::from(components::status_badge(theme, metric.status)),
             Line::from(vec![
                 Span::styled("AQI ", theme.label_style()),
                 Span::styled(metric.display_value(), theme.value_style()),
@@ -101,9 +96,9 @@ pub(super) fn render_air_monitor_metric_card(
     area: Rect,
     theme: Theme,
     metric: &Metric,
-    spec: CardSpec,
+    title: &str,
 ) {
-    let block = card_block(theme, spec.title, metric);
+    let block = card_block(theme, title, metric);
     let inner = block.inner(area);
     frame.render_widget(block, area);
     if inner.height == 0 {
@@ -127,7 +122,7 @@ pub(super) fn render_air_monitor_metric_card(
                 theme.label_style(),
             ),
         ]),
-        Line::from(status_badge(theme, metric.status)),
+        Line::from(components::status_badge(theme, metric.status)),
     ];
     if text.height >= 3 {
         lines.push(Line::from(trend_spans(theme, metric)));
@@ -136,15 +131,6 @@ pub(super) fn render_air_monitor_metric_card(
     // icons live in the title. The largest count still fits the narrow PM card.
     frame.render_widget(Paragraph::new(lines), text);
     render_metric_gauge(frame, meter, theme, metric);
-}
-
-fn status_badge(theme: Theme, status: Status) -> Span<'static> {
-    let label = if theme.nerd_icons {
-        format!(" {} ", status.label())
-    } else {
-        format!("[{}]", status.label())
-    };
-    Span::styled(label, theme.badge_style(theme.status_color(status)))
 }
 
 fn trend_spans(theme: Theme, metric: &Metric) -> Vec<Span<'static>> {
@@ -239,7 +225,7 @@ fn large_digits(value: &str) -> Option<[String; 3]> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sensors::{SensorSnapshot, metrics};
+    use crate::sensors::{MetricId, SensorSnapshot, metrics};
     use ratatui::{Terminal, backend::TestBackend};
 
     #[test]
@@ -267,7 +253,7 @@ mod tests {
                 },
                 None,
             );
-            let metric = built.by_key("co2").expect("metric");
+            let metric = built.get(MetricId::Co2);
             let mut terminal = Terminal::new(TestBackend::new(20, 1)).expect("terminal");
             terminal
                 .draw(|frame| render_metric_gauge(frame, frame.area(), theme, metric))
@@ -295,17 +281,11 @@ mod tests {
                 },
                 None,
             );
-            let metric = built.by_key("co2").expect("metric");
+            let metric = built.get(MetricId::Co2);
             let mut terminal = Terminal::new(TestBackend::new(28, 6)).expect("terminal");
             terminal
                 .draw(|frame| {
-                    render_air_monitor_metric_card(
-                        frame,
-                        frame.area(),
-                        theme,
-                        metric,
-                        CardSpec { title: "CO₂" },
-                    )
+                    render_air_monitor_metric_card(frame, frame.area(), theme, metric, "CO₂")
                 })
                 .expect("render");
             assert_eq!(

@@ -212,3 +212,29 @@ fn html_export_preserves_cell_styles_and_escapes_fixture_text() {
         assert!(html.contains(expected), "HTML lost {expected}");
     }
 }
+
+fn is_pua(ch: char) -> bool {
+    matches!(ch, '\u{e000}'..='\u{f8ff}' | '\u{f0000}'..='\u{fffff}' | '\u{100000}'..='\u{10ffff}')
+}
+
+#[test]
+fn mono_theme_emits_zero_pua_codepoints_across_all_scenes_and_sizes() {
+    let mono = theme::Theme::by_id("mono");
+    assert_eq!(preview::SCENES.len(), 12);
+
+    for scene in preview::SCENES {
+        let app = preview::fixture(mono, scene);
+        for (width, height) in [(36, 20), (60, 24), (100, 40), (144, 46)] {
+            let (buffer, _) = preview::render(&app, width, height).unwrap();
+            for y in 0..height {
+                for x in 0..width {
+                    let symbol = buffer[(x, y)].symbol();
+                    assert!(
+                        !symbol.chars().any(is_pua),
+                        "mono / {scene} / {width}x{height} / ({x},{y}) emitted PUA glyph {symbol:?}"
+                    );
+                }
+            }
+        }
+    }
+}

@@ -4,17 +4,21 @@
 //! preview. That is why closing must restore `theme_preview_origin`: without
 //! it, cancelling would silently leave the previewed theme applied.
 
-use super::ListCursor;
+use super::{ListCursor, PaletteMessage, TuiApp, View, format_error_chain};
 use crate::{config, tui::theme};
-
-use super::{TuiApp, View};
 
 impl TuiApp {
     pub fn open_theme_settings(&mut self) {
+        let initial_theme = if self.view == View::ConfigEditor {
+            theme::Theme::by_id(&self.config_draft.theme)
+        } else {
+            self.theme
+        };
         self.theme_settings_return = self.view;
         self.theme_preview_origin = Some(self.theme);
         self.settings_cursor
-            .set(self.theme.index(), theme::ALL.len());
+            .set(initial_theme.index(), theme::ALL.len());
+        self.theme = initial_theme;
         self.view = View::ThemeSettings;
     }
 
@@ -88,15 +92,20 @@ impl TuiApp {
 
         if self.view == View::ConfigEditor {
             self.config_draft.theme = chosen.id.to_owned();
-        } else {
-            self.persist_theme(chosen.id);
+        } else if let Err(error) = self.persist_theme(chosen.id) {
+            self.palette_message = Some(PaletteMessage::error(format!(
+                "theme set to {} for this session, failed to persist: {}",
+                chosen.label,
+                format_error_chain(&error)
+            )));
         }
     }
 
-    pub(super) fn persist_theme(&self, id: &str) {
-        if let Some(path) = &self.config_path {
-            // Repairs dropped on purpose -- see `TuiApp::persist_url`.
-            let _ = config::set_theme(path, id);
-        }
+    pub(super) fn persist_theme(&self, id: &str) -> Result<(), config::ConfigError> {
+        let Some(path) = &self.config_path else {
+            return Ok(());
+        };
+        // Repairs dropped on purpose -- see `TuiApp::persist_url`.
+        config::set_theme(path, id).map(|_| ())
     }
 }

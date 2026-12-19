@@ -168,3 +168,117 @@ fn palette_save_reports_when_there_is_no_config_file() {
     assert_eq!(message.kind, PaletteMessageKind::Error, "{}", message.text);
     assert!(message.text.contains("no config file"), "{}", message.text);
 }
+
+#[test]
+fn palette_reports_persistence_errors_without_emitting_fake_success() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let corrupt_path = temp_dir.path().join("corrupt.json");
+    std::fs::write(&corrupt_path, "{corrupt").unwrap();
+    let unwritable_path = temp_dir.path().join("as-dir");
+    std::fs::create_dir(&unwritable_path).unwrap();
+
+    for (path, expected_cause) in [(&corrupt_path, "line 1"), (&unwritable_path, "as-dir")] {
+        let mut app = app_with_refresh(refresh(30));
+        app.config_path = Some(path.clone());
+
+        for command in ["url 192.168.1.201", "refresh 45", "theme nord"] {
+            app.open_command_palette();
+            for c in command.chars() {
+                app.palette_push_char(c);
+            }
+            assert_eq!(app.palette_submit(), PaletteOutcome::Continue);
+
+            let message = app.palette_message.clone().expect("message should be set");
+            assert_eq!(
+                message.kind,
+                PaletteMessageKind::Error,
+                "{command}: {}",
+                message.text
+            );
+            assert!(
+                message.text.contains("applied for this session"),
+                "{command}: {}",
+                message.text
+            );
+            assert!(
+                message.text.contains(expected_cause),
+                "{command}: {}",
+                message.text
+            );
+        }
+
+        // Live session state was still applied despite the disk failure.
+        assert_eq!(
+            app.configured_url.as_ref().map(DeviceUrl::as_str),
+            Some("http://192.168.1.201/")
+        );
+        assert_eq!(app.refresh_interval, refresh(45));
+        assert_eq!(app.theme.id, "nord");
+    }
+}
+
+#[test]
+fn palette_invalid_url_includes_root_cause_without_double_wrapping() {
+    let mut app = app_with_refresh(refresh(30));
+
+    app.open_command_palette();
+    for c in "url http://192.168.1.201:99999".chars() {
+        app.palette_push_char(c);
+    }
+    app.palette_submit();
+
+    let message = app.palette_message.clone().expect("message should be set");
+    assert_eq!(message.kind, PaletteMessageKind::Error);
+    assert!(
+        !message.text.starts_with("invalid url:"),
+        "redundant prefix: {}",
+        message.text
+    );
+    assert!(
+        message.text.contains("invalid device URL"),
+        "{}",
+        message.text
+    );
+    assert!(
+        message.text.contains("invalid port number"),
+        "{}",
+        message.text
+    );
+}
+
+#[test]
+fn palette_save_surfaces_full_error_chain() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let (mut app, path) = app_with_config(temp_dir.path());
+    std::fs::write(&path, "{broken").unwrap();
+
+    app.open_command_palette();
+    for c in "save".chars() {
+        app.palette_push_char(c);
+    }
+    app.palette_submit();
+
+    let message = app.palette_message.clone().expect("message should be set");
+    assert_eq!(message.kind, PaletteMessageKind::Error);
+    assert!(
+        message.text.contains("could not save config:"),
+        "{}",
+        message.text
+    );
+    assert!(message.text.contains("line 1"), "{}", message.text);
+}
+
+#[test]
+fn format_error_chain_joins_sources_without_duplicating_transparent_wrappers() {
+    let url_error = DeviceUrl::parse("http://192.168.1.201:99999").unwrap_err();
+    let wrapped: config::ConfigError = url_error.into();
+    let formatted = format_error_chain(&wrapped);
+
+    assert!(formatted.contains("invalid device URL"), "{formatted}");
+    assert!(formatted.contains("invalid port number"), "{formatted}");
+    assert_eq!(
+        formatted.matches("invalid device URL").count(),
+        1,
+        "transparent wrapper should not duplicate message: {formatted}"
+    );
+}

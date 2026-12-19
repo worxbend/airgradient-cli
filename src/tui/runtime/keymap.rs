@@ -17,31 +17,35 @@ use super::event::{InputMode, RuntimeEvent};
 /// dashboard shortcuts (`q`, `t`, `c`, …) must not be reachable there.
 pub(super) fn key_event(key: KeyEvent, mode: InputMode) -> RuntimeEvent {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
 
     match mode {
-        // Vim's insert-mode line editing: everything printable is content,
-        // and only the control chords act.
+        // Vim's insert-mode line editing: only printable, unmodified (or
+        // shifted) characters are content, and only explicit control chords act.
+        // Rejecting control characters and Control/Alt chords keeps raw escape
+        // bytes (\x1b, \x9b, \r, \n, \x07) out of editable text buffers.
         InputMode::TextEntry => match key.code {
             KeyCode::Esc => RuntimeEvent::Escape,
             KeyCode::Enter => RuntimeEvent::Confirm,
             KeyCode::Backspace => RuntimeEvent::PaletteBackspace,
-            KeyCode::Char('w') if ctrl => RuntimeEvent::DeleteWordBefore,
-            KeyCode::Char('u') if ctrl => RuntimeEvent::ClearLine,
-            KeyCode::Char('c') if ctrl => RuntimeEvent::Escape,
-            KeyCode::Char(c) => RuntimeEvent::PaletteChar(c),
+            KeyCode::Char('w') if ctrl && !alt => RuntimeEvent::DeleteWordBefore,
+            KeyCode::Char('u') if ctrl && !alt => RuntimeEvent::ClearLine,
+            KeyCode::Char('c') if ctrl && !alt => RuntimeEvent::Escape,
+            KeyCode::Char(c) if !ctrl && !alt && !c.is_control() => RuntimeEvent::PaletteChar(c),
             _ => RuntimeEvent::Ignored,
         },
         // The which-key popup owns the next key, whatever it is.
         InputMode::Leader => match key.code {
             KeyCode::Esc => RuntimeEvent::Escape,
-            KeyCode::Char(' ') => RuntimeEvent::ToggleLeader,
-            KeyCode::Char(c) => RuntimeEvent::LeaderKey(c),
+            KeyCode::Char(' ') if !ctrl && !alt => RuntimeEvent::ToggleLeader,
+            KeyCode::Char(c) if !ctrl && !alt && !c.is_control() => RuntimeEvent::LeaderKey(c),
             _ => RuntimeEvent::Escape,
         },
         InputMode::ModalNav => match key.code {
-            KeyCode::Char('d') if ctrl => RuntimeEvent::NavHalfPage(1),
-            KeyCode::Char('u') if ctrl => RuntimeEvent::NavHalfPage(-1),
-            KeyCode::Char('c') if ctrl => RuntimeEvent::Escape,
+            KeyCode::Char('d') if ctrl && !alt => RuntimeEvent::NavHalfPage(1),
+            KeyCode::Char('u') if ctrl && !alt => RuntimeEvent::NavHalfPage(-1),
+            KeyCode::Char('c') if ctrl && !alt => RuntimeEvent::Escape,
+            _ if ctrl || alt => RuntimeEvent::Ignored,
             // `h` closes as well as `q`/`c`/Esc — it is vim's "back out"
             // direction, and it is what opened the chart in the first place.
             KeyCode::Esc | KeyCode::F(2) | KeyCode::Char('q' | 'c' | 'C' | 'h' | 'H') => {
@@ -61,7 +65,8 @@ pub(super) fn key_event(key: KeyEvent, mode: InputMode) -> RuntimeEvent {
             _ => RuntimeEvent::Ignored,
         },
         InputMode::Normal => match key.code {
-            KeyCode::Char('c') if ctrl => RuntimeEvent::Quit,
+            KeyCode::Char('c') if ctrl && !alt => RuntimeEvent::Quit,
+            _ if ctrl || alt => RuntimeEvent::Ignored,
             KeyCode::Char(' ') => RuntimeEvent::ToggleLeader,
             KeyCode::Char('q') | KeyCode::Esc => RuntimeEvent::Quit,
             KeyCode::Char('r' | 'R') => RuntimeEvent::Refresh,
@@ -93,5 +98,183 @@ pub(super) fn mouse_event(mouse: MouseEvent, mode: InputMode) -> RuntimeEvent {
             }
             _ => RuntimeEvent::Ignored,
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn press(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
+        KeyEvent::new(code, modifiers)
+    }
+
+    #[test]
+    fn text_entry_rejects_control_characters_and_escape_bytes() {
+        for forbidden in [
+            '\x1b', '\u{009b}', '\r', '\n', '\x07', '\0', '\x7f', '\u{0085}',
+        ] {
+            assert_eq!(
+                key_event(
+                    press(KeyCode::Char(forbidden), KeyModifiers::NONE),
+                    InputMode::TextEntry
+                ),
+                RuntimeEvent::Ignored,
+                "control char {forbidden:?} must not enter text buffers"
+            );
+        }
+    }
+
+    #[test]
+    fn text_entry_rejects_unbound_control_and_alt_chords_while_keeping_editing_chords() {
+        assert_eq!(
+            key_event(
+                press(KeyCode::Char('a'), KeyModifiers::CONTROL),
+                InputMode::TextEntry
+            ),
+            RuntimeEvent::Ignored
+        );
+        assert_eq!(
+            key_event(
+                press(KeyCode::Char('a'), KeyModifiers::ALT),
+                InputMode::TextEntry
+            ),
+            RuntimeEvent::Ignored
+        );
+        assert_eq!(
+            key_event(
+                press(
+                    KeyCode::Char('w'),
+                    KeyModifiers::CONTROL | KeyModifiers::ALT
+                ),
+                InputMode::TextEntry,
+            ),
+            RuntimeEvent::Ignored
+        );
+
+        assert_eq!(
+            key_event(
+                press(KeyCode::Char('w'), KeyModifiers::CONTROL),
+                InputMode::TextEntry
+            ),
+            RuntimeEvent::DeleteWordBefore
+        );
+        assert_eq!(
+            key_event(
+                press(KeyCode::Char('u'), KeyModifiers::CONTROL),
+                InputMode::TextEntry
+            ),
+            RuntimeEvent::ClearLine
+        );
+        assert_eq!(
+            key_event(
+                press(KeyCode::Char('c'), KeyModifiers::CONTROL),
+                InputMode::TextEntry
+            ),
+            RuntimeEvent::Escape
+        );
+        assert_eq!(
+            key_event(
+                press(KeyCode::Char('A'), KeyModifiers::SHIFT),
+                InputMode::TextEntry
+            ),
+            RuntimeEvent::PaletteChar('A')
+        );
+    }
+
+    #[test]
+    fn normal_and_modal_nav_ignore_control_and_alt_on_non_chord_keys() {
+        assert_eq!(
+            key_event(
+                press(KeyCode::Char('q'), KeyModifiers::CONTROL),
+                InputMode::Normal
+            ),
+            RuntimeEvent::Ignored
+        );
+        assert_eq!(
+            key_event(
+                press(KeyCode::Char('r'), KeyModifiers::ALT),
+                InputMode::Normal
+            ),
+            RuntimeEvent::Ignored
+        );
+        assert_eq!(
+            key_event(
+                press(
+                    KeyCode::Char('c'),
+                    KeyModifiers::CONTROL | KeyModifiers::ALT
+                ),
+                InputMode::Normal,
+            ),
+            RuntimeEvent::Ignored
+        );
+        assert_eq!(
+            key_event(
+                press(KeyCode::Char('c'), KeyModifiers::CONTROL),
+                InputMode::Normal
+            ),
+            RuntimeEvent::Quit
+        );
+
+        assert_eq!(
+            key_event(
+                press(KeyCode::Char('q'), KeyModifiers::CONTROL),
+                InputMode::ModalNav
+            ),
+            RuntimeEvent::Ignored
+        );
+        assert_eq!(
+            key_event(
+                press(KeyCode::Char('j'), KeyModifiers::ALT),
+                InputMode::ModalNav
+            ),
+            RuntimeEvent::Ignored
+        );
+        assert_eq!(
+            key_event(
+                press(KeyCode::Char('d'), KeyModifiers::CONTROL),
+                InputMode::ModalNav
+            ),
+            RuntimeEvent::NavHalfPage(1)
+        );
+        assert_eq!(
+            key_event(
+                press(KeyCode::Char('G'), KeyModifiers::SHIFT),
+                InputMode::ModalNav
+            ),
+            RuntimeEvent::NavLast
+        );
+    }
+
+    #[test]
+    fn leader_mode_dismisses_on_control_and_alt_keys_instead_of_emitting_leader_key() {
+        assert_eq!(
+            key_event(
+                press(KeyCode::Char('\x1b'), KeyModifiers::NONE),
+                InputMode::Leader
+            ),
+            RuntimeEvent::Escape
+        );
+        assert_eq!(
+            key_event(
+                press(KeyCode::Char('t'), KeyModifiers::CONTROL),
+                InputMode::Leader
+            ),
+            RuntimeEvent::Escape
+        );
+        assert_eq!(
+            key_event(
+                press(KeyCode::Char('t'), KeyModifiers::ALT),
+                InputMode::Leader
+            ),
+            RuntimeEvent::Escape
+        );
+        assert_eq!(
+            key_event(
+                press(KeyCode::Char('t'), KeyModifiers::NONE),
+                InputMode::Leader
+            ),
+            RuntimeEvent::LeaderKey('t')
+        );
     }
 }

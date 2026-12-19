@@ -10,7 +10,7 @@ use std::{error::Error, process::ExitCode};
 use clap::Parser;
 use tracing_subscriber::{EnvFilter, fmt};
 
-use airgradient_cli::cli;
+use airgradient_cli::{cli, terminal_text::sanitize_terminal_text};
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -28,7 +28,7 @@ async fn main() -> ExitCode {
 }
 
 fn print_error(error: &dyn Error, verbose: u8) {
-    eprintln!("error: {error}");
+    eprintln!("error: {}", sanitize_terminal_text(&error.to_string()));
 
     if verbose > 0 && error.source().is_some() {
         eprintln!();
@@ -36,7 +36,10 @@ fn print_error(error: &dyn Error, verbose: u8) {
         let mut source = error.source();
         let mut index = 1;
         while let Some(source_error) = source {
-            eprintln!("  {index}: {source_error}");
+            eprintln!(
+                "  {index}: {}",
+                sanitize_terminal_text(&source_error.to_string())
+            );
             source = source_error.source();
             index += 1;
         }
@@ -44,7 +47,7 @@ fn print_error(error: &dyn Error, verbose: u8) {
 
     if verbose > 1 {
         eprintln!();
-        eprintln!("debug: {error:?}");
+        eprintln!("debug: {}", sanitize_terminal_text(&format!("{error:?}")));
     }
 }
 

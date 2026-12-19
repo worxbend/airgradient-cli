@@ -8,7 +8,7 @@ use ratatui::{
 };
 
 use crate::tui::{
-    app::{LEADER_BINDINGS, TuiApp},
+    app::{LEADER_BINDINGS, LeaderSection, TuiApp},
     theme::Theme,
     ui::components,
 };
@@ -65,24 +65,25 @@ fn render_commands(frame: &mut Frame<'_>, area: Rect, theme: Theme) {
 
 fn command_lines(theme: Theme, sections: bool, columns: usize) -> Vec<Line<'static>> {
     if sections {
-        let mut lines = vec![components::section(theme, "MONITOR", "live readings")];
-        for (heading, detail, keys) in [
-            ("", "", "rh"),
-            ("WORKSPACE", "views & settings", "tc:"),
-            ("SESSION", "refresh cadence", "+-q"),
-        ] {
-            if !heading.is_empty() {
+        let mut lines = Vec::new();
+        for (index, section) in LeaderSection::ALL.into_iter().enumerate() {
+            if index > 0 {
                 lines.push(Line::default());
-                lines.push(components::section(theme, heading, detail));
             }
-            for key in keys.chars() {
-                if let Some(binding) = LEADER_BINDINGS.iter().find(|binding| binding.key == key) {
-                    lines.push(Line::from(components::key_hint(
-                        theme,
-                        &format!("[{key}]"),
-                        binding.label,
-                    )));
-                }
+            lines.push(components::section(
+                theme,
+                section.heading(),
+                section.detail(),
+            ));
+            for binding in LEADER_BINDINGS
+                .iter()
+                .filter(|binding| binding.section() == section)
+            {
+                lines.push(Line::from(components::key_hint(
+                    theme,
+                    &format!("[{}]", binding.key),
+                    binding.label,
+                )));
             }
         }
         lines.push(Line::default());

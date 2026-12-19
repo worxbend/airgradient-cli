@@ -2,13 +2,17 @@
 //!
 //! A child module rather than an inline block, so `mod.rs` stays within the
 //! file-size limit while the tests keep reaching the private items they
-//! exercise (`PlotBounds`, `split_into_bands`) through `use super::*`.
+//! exercise (`PlotBounds`, `split_into_bands`, `render_summary`) through
+//! `use super::*`.
+
+use ratatui::{Terminal, backend::TestBackend};
 
 use super::*;
+use crate::sensors::{Status, thresholds};
 
 #[test]
 fn bounds_pad_the_range_without_going_below_zero() {
-    let bounds = PlotBounds::of(&[(-60.0, 10.0), (-30.0, 20.0), (0.0, 15.0)])
+    let bounds = PlotBounds::of(&[(-60.0, 10.0), (-30.0, 20.0), (0.0, 15.0)], 0.0)
         .expect("points should yield bounds");
 
     assert_eq!(bounds.x_min, -60.0);
@@ -20,8 +24,31 @@ fn bounds_pad_the_range_without_going_below_zero() {
 }
 
 #[test]
+fn sub_zero_and_zero_crossing_temperature_series_keep_valid_bounds() {
+    let floor = thresholds::TEMPERATURE.min();
+
+    let all_negative = PlotBounds::of(&[(-60.0, -15.0), (-30.0, -10.0), (0.0, -5.0)], floor)
+        .expect("all-negative series should yield bounds");
+    assert!(all_negative.y_min < -15.0 && all_negative.y_min >= floor);
+    assert!(all_negative.y_max > -5.0);
+    assert!(all_negative.y_min < all_negative.y_max);
+
+    let zero_crossing = PlotBounds::of(&[(-60.0, -8.0), (-30.0, 0.0), (0.0, 6.0)], floor)
+        .expect("zero-crossing series should yield bounds");
+    assert!(zero_crossing.y_min < -8.0 && zero_crossing.y_min >= floor);
+    assert!(zero_crossing.y_max > 6.0);
+    assert!(zero_crossing.y_min < zero_crossing.y_max);
+
+    let at_floor = PlotBounds::of(&[(-60.0, floor), (0.0, floor)], floor)
+        .expect("flat floor series should yield bounds");
+    assert_eq!(at_floor.y_min, floor);
+    assert!(at_floor.y_max > at_floor.y_min);
+}
+
+#[test]
 fn a_flat_series_still_gets_a_range_to_draw_in() {
-    let bounds = PlotBounds::of(&[(-60.0, 42.0), (0.0, 42.0)]).expect("points should yield bounds");
+    let bounds =
+        PlotBounds::of(&[(-60.0, 42.0), (0.0, 42.0)], 0.0).expect("points should yield bounds");
 
     assert!(
         bounds.y_max > bounds.y_min,
@@ -32,7 +59,7 @@ fn a_flat_series_still_gets_a_range_to_draw_in() {
 
 #[test]
 fn a_single_instant_still_has_a_non_zero_width() {
-    let bounds = PlotBounds::of(&[(0.0, 5.0)]).expect("one point should yield bounds");
+    let bounds = PlotBounds::of(&[(0.0, 5.0)], 0.0).expect("one point should yield bounds");
 
     assert!(bounds.x_max > bounds.x_min);
 }
@@ -43,8 +70,7 @@ fn co2(ppm: f64) -> Metric {
         ..crate::sensors::SensorSnapshot::default()
     };
     crate::sensors::metrics(&snapshot, None)
-        .by_key("co2")
-        .expect("co2 is a metric")
+        .get(MetricId::Co2)
         .clone()
 }
 
@@ -79,7 +105,7 @@ fn no_points_means_no_bands_rather_than_an_empty_segment() {
 
 #[test]
 fn zero_readings_have_no_bounds() {
-    assert!(PlotBounds::of(&[]).is_none());
+    assert!(PlotBounds::of(&[], 0.0).is_none());
 }
 
 #[test]
@@ -90,9 +116,9 @@ fn axis_values_follow_the_metrics_own_precision() {
         unit: "ppm",
         value: Some(612.0),
         formatted_value: Some("612".to_string()),
-        status: crate::sensors::Status::Good,
+        status: Status::Good,
         trend: crate::sensors::Trend::Stable,
-        scale: crate::sensors::thresholds::CO2,
+        scale: thresholds::CO2,
         icon: crate::sensors::Icons {
             nerd: "",
             plain: "",
@@ -116,8 +142,7 @@ fn pm25_metric(value: Option<f64>) -> Metric {
         ..crate::sensors::SensorSnapshot::default()
     };
     crate::sensors::metrics(&snapshot, None)
-        .by_key("pm25")
-        .expect("pm25 is a metric")
+        .get(MetricId::Pm25)
         .clone()
 }
 
@@ -137,4 +162,54 @@ fn axis_precision_survives_a_metric_the_device_is_not_reporting() {
         "7.4",
         "precision belongs to the metric, not to whether it has a reading"
     );
+}
+
+#[test]
+fn summary_badge_uses_theme_status_color_for_every_status_and_trims_unitless_spacing() {
+    let theme = Theme::default_theme();
+    let cases = [
+        (None, Status::Unknown),
+        (Some(25.0), Status::Good),
+        (Some(75.0), Status::Moderate),
+        (Some(125.0), Status::Elevated),
+        (Some(175.0), Status::Unhealthy),
+        (Some(250.0), Status::VeryUnhealthy),
+    ];
+
+    for (aqi, expected_status) in cases {
+        let snapshot = crate::sensors::SensorSnapshot {
+            aqi,
+            ..crate::sensors::SensorSnapshot::default()
+        };
+        let metric = crate::sensors::metrics(&snapshot, None).aqi().clone();
+        assert_eq!(metric.status, expected_status);
+
+        let mut terminal = Terminal::new(TestBackend::new(60, 3)).expect("terminal");
+        terminal
+            .draw(|frame| render_summary(frame, frame.area(), theme, &metric, &[(-30.0, 42.0)]))
+            .expect("render");
+        let buffer = terminal.backend().buffer();
+        let first_row: String = (0..60).map(|x| buffer[(x, 0)].symbol()).collect();
+
+        // Unitless AQI separates reading and badge with two spaces (plus the
+        // badge's own leading space), never an empty-unit gap.
+        let expected_prefix = format!(
+            "Now  {}   {} ",
+            metric.display_value(),
+            expected_status.label()
+        );
+        assert!(
+            first_row.starts_with(&expected_prefix),
+            "unexpected summary spacing for {expected_status:?}: {first_row:?}"
+        );
+
+        let label_start = first_row
+            .find(expected_status.label())
+            .expect("status badge label must be visible");
+        assert_eq!(
+            buffer[(label_start as u16, 0)].fg,
+            theme.status_color(expected_status),
+            "badge fg drifted from Theme::status_color for {expected_status:?}"
+        );
+    }
 }

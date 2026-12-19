@@ -135,15 +135,17 @@ impl TuiApp {
     /// Drops the showing alert once its time is up, promoting the next.
     /// Returns whether anything changed, so the loop only repaints when it did.
     pub fn expire_due_alerts(&mut self, now: SystemTime) -> bool {
-        let Some(current) = self.air_alerts.front() else {
+        let Some(current) = self.air_alerts.front_mut() else {
             return false;
         };
 
-        let elapsed = now
-            .duration_since(current.raised_at)
-            // A clock that jumped backwards leaves the alert up rather than
-            // flashing it away; it will expire on the next tick regardless.
-            .unwrap_or_default();
+        let Ok(elapsed) = now.duration_since(current.raised_at) else {
+            // Re-anchor on a backward wall-clock jump (e.g. NTP step) so the
+            // alert gets one normal display window instead of stalling
+            // expiration and spinning the 10Hz animation loop indefinitely.
+            current.raised_at = now;
+            return false;
+        };
 
         if elapsed < ALERT_DURATION {
             return false;

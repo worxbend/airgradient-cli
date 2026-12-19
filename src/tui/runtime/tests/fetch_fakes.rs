@@ -32,7 +32,8 @@ pub(super) struct HarnessFetcher {
     pub(super) completions: VecDeque<Option<Result<Value, String>>>,
     pub(super) stale_completions_after_cancel: VecDeque<Result<Value, String>>,
     pub(super) calls: Vec<DeviceUrl>,
-    pub(super) active_fetch: bool,
+    pub(super) active_generation: Option<u64>,
+    pub(super) last_generation: u64,
     pub(super) canceled_fetches: usize,
     pub(super) cancel_error: Option<&'static str>,
 }
@@ -43,7 +44,8 @@ impl HarnessFetcher {
             completions: results.into_iter().map(Some).collect(),
             stale_completions_after_cancel: VecDeque::new(),
             calls: Vec::new(),
-            active_fetch: false,
+            active_generation: None,
+            last_generation: 0,
             canceled_fetches: 0,
             cancel_error: None,
         }
@@ -56,7 +58,8 @@ impl HarnessFetcher {
             completions: results.into_iter().collect(),
             stale_completions_after_cancel: VecDeque::new(),
             calls: Vec::new(),
-            active_fetch: false,
+            active_generation: None,
+            last_generation: 0,
             canceled_fetches: 0,
             cancel_error: None,
         }
@@ -77,32 +80,35 @@ impl HarnessFetcher {
 }
 
 impl MeasureFetchWorker for HarnessFetcher {
-    fn start_fetch(&mut self, base_url: DeviceUrl) {
+    fn start_fetch(&mut self, generation: u64, base_url: DeviceUrl) {
         assert!(
-            !self.active_fetch,
+            self.active_generation.is_none(),
             "scheduler started overlapping harness fetches"
         );
-        self.active_fetch = true;
+        self.active_generation = Some(generation);
+        self.last_generation = generation;
         self.calls.push(base_url);
     }
 
     async fn recv_ready_fetch(&mut self) -> Result<Option<FetchCompletion>, RuntimeError> {
-        if !self.active_fetch {
+        let Some(generation) = self.active_generation else {
             return Ok(self
                 .stale_completions_after_cancel
                 .pop_front()
                 .map(|result| FetchCompletion {
+                    generation: self.last_generation,
                     result,
                     duration: Duration::from_millis(25),
                     completed_at: SystemTime::UNIX_EPOCH + Duration::from_secs(60),
                 }));
-        }
+        };
 
         let Some(result) = self.completions.pop_front().flatten() else {
             return Ok(None);
         };
-        self.active_fetch = false;
+        self.active_generation = None;
         Ok(Some(FetchCompletion {
+            generation,
             result,
             duration: Duration::from_millis(25),
             completed_at: SystemTime::UNIX_EPOCH + Duration::from_secs(60),
@@ -110,9 +116,8 @@ impl MeasureFetchWorker for HarnessFetcher {
     }
 
     async fn cancel_fetch(&mut self) -> Result<(), RuntimeError> {
-        if self.active_fetch {
+        if self.active_generation.take().is_some() {
             self.canceled_fetches += 1;
-            self.active_fetch = false;
         }
         if let Some(message) = self.cancel_error.take() {
             return Err(RuntimeError::FetchTask(message.to_owned()));
@@ -144,7 +149,7 @@ impl YieldingFetcher {
 }
 
 impl MeasureFetchWorker for YieldingFetcher {
-    fn start_fetch(&mut self, base_url: DeviceUrl) {
+    fn start_fetch(&mut self, generation: u64, base_url: DeviceUrl) {
         assert!(
             self.active_handle.is_none(),
             "scheduler started overlapping yielding fetches"
@@ -157,6 +162,7 @@ impl MeasureFetchWorker for YieldingFetcher {
             tokio::task::yield_now().await;
             completed.store(true, Ordering::SeqCst);
             let _ = sender.send(FetchCompletion {
+                generation,
                 result: Ok(successful_payload()),
                 duration: Duration::from_millis(1),
                 completed_at: SystemTime::UNIX_EPOCH + Duration::from_secs(60),
@@ -190,7 +196,7 @@ pub(super) struct SpawnedPendingFetcher {
 }
 
 impl MeasureFetchWorker for SpawnedPendingFetcher {
-    fn start_fetch(&mut self, base_url: DeviceUrl) {
+    fn start_fetch(&mut self, _generation: u64, base_url: DeviceUrl) {
         assert!(
             self.active_handle.is_none(),
             "scheduler started overlapping pending fetches"

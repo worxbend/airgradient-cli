@@ -7,7 +7,7 @@ use comfy_table::{Table, presets::ASCII_FULL};
 use owo_colors::{OwoColorize, colors::css::Orange};
 
 use crate::output::OutputMetadata;
-use crate::sensors::{MISSING_VALUE, Metric, Metrics, SensorSnapshot, Status, metrics};
+use crate::sensors::{Metric, Metrics, SensorSnapshot, Status, metrics};
 
 pub fn render(
     snapshot: &SensorSnapshot,
@@ -50,7 +50,7 @@ fn render_header(metadata: OutputMetadata<'_>) -> String {
 }
 
 fn render_aqi_line(metric: &Metric, no_color: bool) -> String {
-    let value = metric.formatted_value.as_deref().unwrap_or(MISSING_VALUE);
+    let value = metric.display_value();
     let status = metric.status.label();
     let line = format!("AQI {value} - {status}");
     colorize_status(&line, metric.status, no_color)
@@ -65,10 +65,7 @@ fn render_metric_table(metrics: &Metrics, no_color: bool) -> String {
     for metric in metrics.iter() {
         table.add_row([
             metric.label.to_string(),
-            metric
-                .formatted_value
-                .clone()
-                .unwrap_or_else(|| MISSING_VALUE.to_string()),
+            metric.display_value().to_string(),
             metric.unit.to_string(),
             colorize_status(metric.status.label(), metric.status, no_color),
             metric.trend.display_symbol().to_string(),
@@ -156,5 +153,31 @@ mod tests {
         let output = render(&snapshot, None, OutputMetadata::default(), false);
 
         assert!(output.contains("\u{1b}["));
+    }
+
+    #[test]
+    fn renders_non_finite_values_as_dashes_never_nan_or_inf() {
+        let previous = SensorSnapshot {
+            aqi: Some(42.0),
+            co2: Some(650.0),
+            ..SensorSnapshot::default()
+        };
+
+        for non_finite in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let current = SensorSnapshot {
+                aqi: Some(non_finite),
+                co2: Some(non_finite),
+                ..SensorSnapshot::default()
+            };
+
+            let output = render(&current, Some(&previous), OutputMetadata::default(), true);
+
+            assert!(output.contains("AQI -- - Unknown"), "{output}");
+            assert!(
+                !output.contains("NaN") && !output.contains("inf"),
+                "{output}"
+            );
+            assert!(!output.contains("| down"), "{output}");
+        }
     }
 }

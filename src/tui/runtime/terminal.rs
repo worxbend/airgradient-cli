@@ -64,13 +64,10 @@ impl TerminalRuntime for CrosstermRuntime {
     }
 
     async fn read_event(&mut self, mode: InputMode) -> Result<RuntimeEvent, RuntimeError> {
-        Ok(match blocking_terminal_call(event::read).await? {
-            // Key *release* events also arrive on some terminals; acting on
-            // both would fire every shortcut twice.
-            Event::Key(key) if key.kind == KeyEventKind::Press => keymap::key_event(key, mode),
-            Event::Mouse(mouse) => keymap::mouse_event(mouse, mode),
-            _ => RuntimeEvent::Ignored,
-        })
+        Ok(map_crossterm_event(
+            blocking_terminal_call(event::read).await?,
+            mode,
+        ))
     }
 
     fn cleanup(&mut self) -> Result<(), RuntimeError> {
@@ -84,6 +81,18 @@ impl TerminalRuntime for CrosstermRuntime {
         self.session
             .as_ref()
             .and_then(|session| session.hits.hit(column, row))
+    }
+}
+
+/// Translates a crossterm event into the loop's input vocabulary.
+pub(super) fn map_crossterm_event(event: Event, mode: InputMode) -> RuntimeEvent {
+    match event {
+        // Key *release* events also arrive on some terminals; acting on
+        // both would fire every shortcut twice.
+        Event::Key(key) if key.kind == KeyEventKind::Press => keymap::key_event(key, mode),
+        Event::Mouse(mouse) => keymap::mouse_event(mouse, mode),
+        Event::Resize(_, _) => RuntimeEvent::Resize,
+        _ => RuntimeEvent::Ignored,
     }
 }
 
@@ -305,5 +314,49 @@ fn cleanup_failed_terminal_setup<W: io::Write>(writer: &mut W, state: TerminalSt
 impl Drop for TerminalSession {
     fn drop(&mut self) {
         let _ = self.restore();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crossterm::event::{KeyCode, KeyEvent, KeyEventState, KeyModifiers};
+
+    use super::*;
+
+    #[test]
+    fn map_crossterm_event_maps_resize_to_redraw_in_every_mode() {
+        for mode in [
+            InputMode::Normal,
+            InputMode::Leader,
+            InputMode::ModalNav,
+            InputMode::TextEntry,
+        ] {
+            assert_eq!(
+                map_crossterm_event(Event::Resize(120, 40), mode),
+                RuntimeEvent::Resize
+            );
+        }
+    }
+
+    #[test]
+    fn map_crossterm_event_ignores_key_release_and_focus_events() {
+        let release = KeyEvent {
+            code: KeyCode::Char('q'),
+            modifiers: KeyModifiers::NONE,
+            kind: KeyEventKind::Release,
+            state: KeyEventState::NONE,
+        };
+        assert_eq!(
+            map_crossterm_event(Event::Key(release), InputMode::Normal),
+            RuntimeEvent::Ignored
+        );
+        assert_eq!(
+            map_crossterm_event(Event::FocusGained, InputMode::Normal),
+            RuntimeEvent::Ignored
+        );
+        assert_eq!(
+            map_crossterm_event(Event::FocusLost, InputMode::Normal),
+            RuntimeEvent::Ignored
+        );
     }
 }

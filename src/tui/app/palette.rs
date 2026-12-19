@@ -14,7 +14,7 @@ use crate::{
     },
 };
 
-use super::{PaletteOutcome, TuiApp, View};
+use super::{PaletteOutcome, TuiApp, View, format_error_chain};
 
 /// Whether a palette message reports something that worked or something that
 /// did not.
@@ -89,54 +89,15 @@ impl TuiApp {
 
         match command::parse(&input) {
             Ok(PaletteCommand::SetUrl(url)) => {
-                match DeviceUrl::parse(&url) {
-                    Ok(normalized) => {
-                        self.configured_url = Some(normalized.clone());
-                        self.persist_url(normalized.as_str());
-                        self.palette_message =
-                            Some(PaletteMessage::success(format!("url set: {normalized}")));
-                    }
-                    Err(error) => {
-                        self.palette_message =
-                            Some(PaletteMessage::error(format!("invalid url: {error}")));
-                    }
-                }
+                self.palette_message = Some(self.apply_palette_url(&url));
                 PaletteOutcome::Continue
             }
             Ok(PaletteCommand::SetRefresh(seconds)) => {
-                match RefreshInterval::from_secs(seconds) {
-                    Ok(interval) => {
-                        self.refresh_interval = interval;
-                        self.persist_refresh(seconds);
-                        self.palette_message = Some(PaletteMessage::success(format!(
-                            "refresh interval set: {interval}"
-                        )));
-                    }
-                    Err(error) => {
-                        self.palette_message = Some(PaletteMessage::error(error.to_string()));
-                    }
-                }
+                self.palette_message = Some(self.apply_palette_refresh(seconds));
                 PaletteOutcome::Continue
             }
             Ok(PaletteCommand::SetTheme(id)) => {
-                // Deliberately `find` rather than `by_id`: the latter turns an
-                // unknown id into the default theme, which here would answer a
-                // typo like `:theme drakula` with a green "theme set:
-                // AirGradient" and overwrite whatever theme was stored.
-                match Theme::find(&id) {
-                    Some(resolved) => {
-                        self.theme = resolved;
-                        self.persist_theme(resolved.id);
-                        self.palette_message = Some(PaletteMessage::success(format!(
-                            "theme set: {}",
-                            resolved.label
-                        )));
-                    }
-                    None => {
-                        self.palette_message =
-                            Some(PaletteMessage::error(format!("unknown theme: {id}")));
-                    }
-                }
+                self.palette_message = Some(self.apply_palette_theme(&id));
                 PaletteOutcome::Continue
             }
             Ok(PaletteCommand::OpenConfig) => {
@@ -159,6 +120,49 @@ impl TuiApp {
         }
     }
 
+    fn apply_palette_url(&mut self, url: &str) -> PaletteMessage {
+        match DeviceUrl::parse(url) {
+            Ok(normalized) => {
+                self.configured_url = Some(normalized.clone());
+                persistence_outcome_message(
+                    format!("url set: {normalized}"),
+                    self.persist_url(normalized.as_str()),
+                )
+            }
+            Err(error) => PaletteMessage::error(format_error_chain(&error)),
+        }
+    }
+
+    fn apply_palette_refresh(&mut self, seconds: u64) -> PaletteMessage {
+        match RefreshInterval::from_secs(seconds) {
+            Ok(interval) => {
+                self.refresh_interval = interval;
+                persistence_outcome_message(
+                    format!("refresh interval set: {interval}"),
+                    self.persist_refresh(seconds),
+                )
+            }
+            Err(error) => PaletteMessage::error(format_error_chain(&error)),
+        }
+    }
+
+    fn apply_palette_theme(&mut self, id: &str) -> PaletteMessage {
+        // Deliberately `find` rather than `by_id`: the latter turns an unknown
+        // id into the default theme, which here would answer a typo like
+        // `:theme drakula` with a green "theme set: AirGradient" and overwrite
+        // whatever theme was stored.
+        match Theme::find(id) {
+            Some(resolved) => {
+                self.theme = resolved;
+                persistence_outcome_message(
+                    format!("theme set: {}", resolved.label),
+                    self.persist_theme(resolved.id),
+                )
+            }
+            None => PaletteMessage::error(format!("unknown theme: {id}")),
+        }
+    }
+
     /// Writes the session's URL, refresh interval, and theme to the config
     /// file, returning the message to show for it.
     ///
@@ -174,24 +178,42 @@ impl TuiApp {
         let url = self.configured_url.as_ref().map(DeviceUrl::as_str);
         match config::set_session(path, url, self.refresh_interval, self.theme.id) {
             Ok(_) => PaletteMessage::success(format!("config saved: {}", path.display())),
-            Err(error) => PaletteMessage::error(format!("could not save config: {error}")),
+            Err(error) => PaletteMessage::error(format!(
+                "could not save config: {}",
+                format_error_chain(&error)
+            )),
         }
     }
 
     /// Any repairs the write had to make are dropped on purpose: the TUI owns
     /// the alternate screen, so there is nowhere to print them to, and the
     /// config editor shows the repaired values anyway.
-    fn persist_url(&self, url: &str) {
-        if let Some(path) = &self.config_path {
-            let _ = config::set_url(path, url);
-        }
+    fn persist_url(&self, url: &str) -> Result<(), config::ConfigError> {
+        let Some(path) = &self.config_path else {
+            return Ok(());
+        };
+        config::set_url(path, url).map(|_| ())
     }
 
-    fn persist_refresh(&self, seconds: u64) {
-        if let Some(path) = &self.config_path {
-            // Repairs dropped on purpose -- see `persist_url`.
-            let _ = config::set_refresh_interval(path, seconds);
-        }
+    fn persist_refresh(&self, seconds: u64) -> Result<(), config::ConfigError> {
+        let Some(path) = &self.config_path else {
+            return Ok(());
+        };
+        // Repairs dropped on purpose -- see `persist_url`.
+        config::set_refresh_interval(path, seconds).map(|_| ())
+    }
+}
+
+fn persistence_outcome_message(
+    applied_summary: String,
+    persist_result: Result<(), config::ConfigError>,
+) -> PaletteMessage {
+    match persist_result {
+        Ok(()) => PaletteMessage::success(applied_summary),
+        Err(error) => PaletteMessage::error(format!(
+            "{applied_summary} (applied for this session, failed to persist: {})",
+            format_error_chain(&error)
+        )),
     }
 }
 

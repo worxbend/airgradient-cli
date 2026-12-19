@@ -24,20 +24,21 @@ pub const MAX_SECS: u64 = 3600;
 pub const DEFAULT_SECS: u64 = 30;
 
 /// How much one press of `+`/`-` moves the interval.
-const STEP: Duration = Duration::from_secs(5);
+const STEP_SECS: u64 = 5;
 
-/// A refresh interval guaranteed to be between [`MIN_SECS`] and [`MAX_SECS`].
+/// A whole-second refresh interval guaranteed to be between [`MIN_SECS`] and
+/// [`MAX_SECS`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub struct RefreshInterval(Duration);
+pub struct RefreshInterval(u64);
 
 #[derive(Debug, Error, PartialEq, Eq)]
 #[error("refresh interval must be between {MIN_SECS} and {MAX_SECS} seconds, got {0}")]
 pub struct OutOfRange(pub u64);
 
 impl RefreshInterval {
-    pub const MIN: Self = Self(Duration::from_secs(MIN_SECS));
-    pub const MAX: Self = Self(Duration::from_secs(MAX_SECS));
-    pub const DEFAULT: Self = Self(Duration::from_secs(DEFAULT_SECS));
+    pub const MIN: Self = Self(MIN_SECS);
+    pub const MAX: Self = Self(MAX_SECS);
+    pub const DEFAULT: Self = Self(DEFAULT_SECS);
 
     /// Rejects an out-of-range value. Use this wherever the number came from a
     /// person — a command argument, a config file, a typed field — so they are
@@ -45,37 +46,39 @@ impl RefreshInterval {
     /// dashboard is refreshing at some other rate.
     pub fn from_secs(seconds: u64) -> Result<Self, OutOfRange> {
         if (MIN_SECS..=MAX_SECS).contains(&seconds) {
-            Ok(Self(Duration::from_secs(seconds)))
+            Ok(Self(seconds))
         } else {
             Err(OutOfRange(seconds))
         }
     }
 
-    /// Pulls a duration into range instead of rejecting it.
+    /// Pulls a duration into range instead of rejecting it, truncating any
+    /// subsecond component so whole-second equality and JSON round-trip
+    /// invariants hold by construction.
     ///
     /// Only for values that are already the program's own — the `+`/`-` keys
     /// walking off the end of the range, or a duration reconstructed from an
     /// interval that was validated earlier. Never for user input.
     pub fn clamping(interval: Duration) -> Self {
-        Self(interval.clamp(Self::MIN.0, Self::MAX.0))
+        Self(interval.as_secs().clamp(MIN_SECS, MAX_SECS))
     }
 
     pub const fn as_duration(self) -> Duration {
-        self.0
+        Duration::from_secs(self.0)
     }
 
     pub const fn as_secs(self) -> u64 {
-        self.0.as_secs()
+        self.0
     }
 
     /// One `+` press: a step longer, stopping at [`RefreshInterval::MAX`].
     pub fn longer(self) -> Self {
-        Self::clamping(self.0.saturating_add(STEP))
+        Self(self.0.saturating_add(STEP_SECS).clamp(MIN_SECS, MAX_SECS))
     }
 
     /// One `-` press: a step shorter, stopping at [`RefreshInterval::MIN`].
     pub fn shorter(self) -> Self {
-        Self::clamping(self.0.saturating_sub(STEP))
+        Self(self.0.saturating_sub(STEP_SECS).clamp(MIN_SECS, MAX_SECS))
     }
 }
 
@@ -172,6 +175,38 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<RefreshInterval>(&json).unwrap(),
             interval
+        );
+    }
+
+    #[test]
+    fn clamping_truncates_subseconds_to_preserve_equality_and_json_round_trip() {
+        let clamped_min = RefreshInterval::clamping(Duration::from_millis(5_500));
+        assert_eq!(clamped_min, RefreshInterval::MIN);
+        assert_eq!(clamped_min.as_duration(), Duration::from_secs(MIN_SECS));
+
+        let json = serde_json::to_string(&clamped_min).unwrap();
+        assert_eq!(json, format!("{MIN_SECS}"));
+        assert_eq!(
+            serde_json::from_str::<RefreshInterval>(&json).unwrap(),
+            clamped_min
+        );
+
+        let clamped_mid = RefreshInterval::clamping(Duration::new(45, 999_999_999));
+        assert_eq!(clamped_mid, RefreshInterval::from_secs(45).unwrap());
+        assert_eq!(clamped_mid.as_duration(), Duration::from_secs(45));
+        let mid_json = serde_json::to_string(&clamped_mid).unwrap();
+        assert_eq!(
+            serde_json::from_str::<RefreshInterval>(&mid_json).unwrap(),
+            clamped_mid
+        );
+
+        assert_eq!(
+            RefreshInterval::clamping(Duration::from_millis(4_999)),
+            RefreshInterval::MIN
+        );
+        assert_eq!(
+            RefreshInterval::clamping(Duration::new(MAX_SECS, 999_999_999)),
+            RefreshInterval::MAX
         );
     }
 

@@ -331,3 +331,119 @@ fn a_save_whose_file_changed_underneath_it_reports_rather_than_clobbers() {
         "the draft the user typed should be what finally lands"
     );
 }
+
+#[test]
+fn open_config_editor_surfaces_parse_error_with_path_and_root_cause() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let (mut app, path) = app_with_config(temp_dir.path());
+    app.refresh_interval = refresh(45);
+    std::fs::write(&path, "{not valid json").unwrap();
+
+    app.open_config_editor();
+
+    assert_eq!(app.view, View::ConfigEditor);
+    assert_eq!(app.config_draft.refresh_interval, refresh(45));
+    let error = app
+        .config_editor_error
+        .as_deref()
+        .expect("corrupt JSON should surface in config_editor_error");
+    assert!(error.contains(&path.display().to_string()), "{error}");
+    assert!(error.contains("line 1"), "{error}");
+}
+
+#[test]
+fn open_config_editor_surfaces_non_object_json_error() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let (mut app, path) = app_with_config(temp_dir.path());
+    std::fs::write(&path, "[]").unwrap();
+
+    app.open_config_editor();
+
+    assert_eq!(app.view, View::ConfigEditor);
+    let error = app
+        .config_editor_error
+        .as_deref()
+        .expect("non-object config should surface in config_editor_error");
+    assert!(error.contains(&path.display().to_string()), "{error}");
+    assert!(error.contains("JSON object"), "{error}");
+}
+
+#[test]
+fn invalid_url_in_config_editor_includes_parse_cause() {
+    let mut app = app_with_refresh(refresh(30));
+    app.open_config_editor();
+    app.config_editor_confirm();
+
+    for c in "http://192.168.1.1:99999".chars() {
+        app.config_editor_push_char(c);
+    }
+    app.config_editor_confirm();
+
+    let error = app
+        .config_editor_error
+        .as_deref()
+        .expect("invalid port should be reported");
+    assert!(error.contains("invalid device URL"), "{error}");
+    assert!(error.contains("invalid port number"), "{error}");
+}
+
+#[test]
+fn esc_in_config_editor_restores_original_live_theme_after_embedded_theme_pick() {
+    let mut app = app_with_refresh(refresh(30));
+    let original = theme::ALL[0];
+    let picked = theme::ALL[2];
+    app.theme = original;
+
+    app.open_config_editor();
+    for _ in 0..ConfigField::ALL.len() {
+        if app.config_editor_field() == ConfigField::Theme {
+            break;
+        }
+        app.config_editor_nav_down();
+    }
+    assert_eq!(app.config_editor_field(), ConfigField::Theme);
+
+    app.config_editor_confirm();
+    assert_eq!(app.view, View::ThemeSettings);
+    app.select_theme_index(2);
+    app.confirm_theme_settings();
+    assert_eq!(app.view, View::ConfigEditor);
+    assert_eq!(app.theme.id, picked.id);
+    assert_eq!(app.config_draft.theme, picked.id);
+
+    // Re-opening the picker from ConfigEditor starts on the draft theme, and
+    // cancelling the picker returns to that draft theme preview.
+    app.config_editor_confirm();
+    assert_eq!(app.theme_cursor(), 2);
+    app.select_theme_index(3);
+    app.close_theme_settings();
+    assert_eq!(app.view, View::ConfigEditor);
+    assert_eq!(app.theme.id, picked.id);
+
+    // Cancelling the config editor restores the original live theme.
+    app.close_config_editor();
+    assert_eq!(app.view, View::Dashboard);
+    assert_eq!(app.theme.id, original.id);
+}
+
+#[test]
+fn opening_theme_picker_from_config_editor_starts_at_draft_theme() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let (mut app, path) = app_with_config(temp_dir.path());
+    let stored = theme::ALL[3];
+    config::set_theme(&path, stored.id).unwrap();
+    app.theme = theme::ALL[0];
+
+    app.open_config_editor();
+    while app.config_editor_field() != ConfigField::Theme {
+        app.config_editor_nav_down();
+    }
+    app.config_editor_confirm();
+
+    assert_eq!(app.view, View::ThemeSettings);
+    assert_eq!(app.theme_cursor(), stored.index());
+    assert_eq!(app.theme.id, stored.id);
+
+    app.close_theme_settings();
+    assert_eq!(app.theme.id, theme::ALL[0].id);
+}

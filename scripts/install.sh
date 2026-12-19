@@ -60,6 +60,47 @@ while [ "$#" -gt 0 ]; do
 	esac
 done
 
+validate_version() {
+	val=$1
+	cleaned=$(printf '%sx' "$val" | LC_ALL=C tr -d '\001-\037\177')
+	if [ -z "$val" ] || [ "$cleaned" != "${val}x" ]; then
+		echo "invalid version: must not be empty or contain control characters" >&2
+		exit 2
+	fi
+	case "$val" in
+	*/* | *..*)
+		echo "invalid version: $val" >&2
+		exit 2
+		;;
+	esac
+	if ! printf '%s\n' "$val" | grep -Eq '^v?[0-9]+\.[0-9]+\.[0-9]+([-.][A-Za-z0-9._-]+)?$'; then
+		echo "invalid version: $val (expected semver tag like v0.6.0 or 0.6.0)" >&2
+		exit 2
+	fi
+}
+
+validate_install_dir() {
+	dir=$1
+	if [ -z "$dir" ]; then
+		echo "invalid install directory: must not be empty" >&2
+		exit 2
+	fi
+	cleaned=$(printf '%sx' "$dir" | LC_ALL=C tr -d '\001-\037\177')
+	if [ "$cleaned" != "${dir}x" ]; then
+		echo "invalid install directory: must not contain control characters or newlines" >&2
+		exit 2
+	fi
+}
+
+shell_single_quote() {
+	printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
+}
+
+validate_install_dir "$install_dir"
+if [ "$version" != "latest" ]; then
+	validate_version "$version"
+fi
+
 os=$(uname -s)
 case "$os" in
 Linux) ;;
@@ -86,7 +127,7 @@ fetch() {
 	if command -v curl >/dev/null 2>&1; then
 		curl --proto '=https' --tlsv1.2 -fsSL "$url" -o "$out"
 	elif command -v wget >/dev/null 2>&1; then
-		wget -q "$url" -O "$out"
+		wget --https-only --secure-protocol=TLSv1_2 -q "$url" -O "$out"
 	else
 		echo "curl or wget is required to install airgradient-cli" >&2
 		exit 1
@@ -98,7 +139,7 @@ fetch_stdout() {
 	if command -v curl >/dev/null 2>&1; then
 		curl --proto '=https' --tlsv1.2 -fsSL "$url"
 	elif command -v wget >/dev/null 2>&1; then
-		wget -q "$url" -O -
+		wget --https-only --secure-protocol=TLSv1_2 -q "$url" -O -
 	else
 		echo "curl or wget is required to install airgradient-cli" >&2
 		exit 1
@@ -118,21 +159,45 @@ if [ "$version" = "latest" ]; then
 		echo "could not resolve the latest release tag from the GitHub API" >&2
 		exit 1
 	fi
+	validate_version "$version"
 fi
 
 version_number=${version#v}
-asset="${bin_name}-v${version_number}-linux-${arch_suffix}.tar.gz"
-base_url="https://github.com/${repo}/releases/download/${version}"
+tag="v${version_number}"
+asset="${bin_name}-${tag}-linux-${arch_suffix}.tar.gz"
+base_url="https://github.com/${repo}/releases/download/${tag}"
 
 verify_checksum() {
 	dir=$1
 	file=$2
 	(
 		cd "$dir"
+		cr=$(printf '\r')
+		matched_line=""
+		match_count=0
+		while IFS= read -r line || [ -n "$line" ]; do
+			line=${line%"$cr"}
+			case "$line" in
+			*"  $file" | *" *$file")
+				hash=${line%%[[:space:]]*}
+				if printf '%s\n' "$hash" | grep -Eq '^[0-9A-Fa-f]{64}$' &&
+					{ [ "$line" = "$hash  $file" ] || [ "$line" = "$hash *$file" ]; }; then
+					matched_line=$line
+					match_count=$((match_count + 1))
+				fi
+				;;
+			esac
+		done <SHA256SUMS
+
+		if [ "$match_count" -ne 1 ]; then
+			echo "expected exactly one checksum entry for $file in SHA256SUMS (found $match_count)" >&2
+			exit 1
+		fi
+
 		if command -v sha256sum >/dev/null 2>&1; then
-			grep -F "$file" SHA256SUMS | sha256sum -c -
+			printf '%s\n' "$matched_line" | sha256sum -c -
 		elif command -v shasum >/dev/null 2>&1; then
-			grep -F "$file" SHA256SUMS | shasum -a 256 -c -
+			printf '%s\n' "$matched_line" | shasum -a 256 -c -
 		else
 			echo "sha256sum or shasum is required to verify the download" >&2
 			exit 1
@@ -146,7 +211,7 @@ cleanup() {
 }
 trap cleanup EXIT HUP INT TERM
 
-echo "downloading $asset ($version)..." >&2
+echo "downloading $asset ($tag)..." >&2
 fetch "$base_url/$asset" "$tmp_dir/$asset"
 fetch "$base_url/SHA256SUMS" "$tmp_dir/SHA256SUMS"
 
@@ -154,23 +219,27 @@ echo "verifying checksum..." >&2
 verify_checksum "$tmp_dir" "$asset"
 
 echo "extracting..." >&2
-tar -C "$tmp_dir" -xzf "$tmp_dir/$asset"
+tar --no-same-owner -C "$tmp_dir" -xzf "$tmp_dir/$asset"
 
-mkdir -p "$install_dir"
-install -m 0755 "$tmp_dir/$bin_name" "$install_dir/$bin_name"
-echo "installed $bin_name to $install_dir/$bin_name" >&2
+mkdir -p -- "$install_dir"
+install -m 0755 -- "$tmp_dir/$bin_name" "$install_dir/$bin_name"
+printf 'installed %s to %s/%s\n' "$bin_name" "$install_dir" "$bin_name" >&2
+
+quoted_install_dir=$(shell_single_quote "$install_dir")
+path_export="export PATH=${quoted_install_dir}:\"\$PATH\""
 
 add_path_line() {
 	rc_file=$1
-	if grep -qF "$install_dir" "$rc_file" 2>/dev/null; then
+	if grep -qF -- "$path_export" "$rc_file" 2>/dev/null ||
+		grep -qF -- "$install_dir" "$rc_file" 2>/dev/null; then
 		return 0
 	fi
 	{
-		echo ""
-		echo "# added by airgradient-cli's install.sh"
-		echo "export PATH=\"$install_dir:\$PATH\""
+		printf '\n'
+		printf '# added by airgradient-cli'\''s install.sh\n'
+		printf '%s\n' "$path_export"
 	} >>"$rc_file"
-	echo "added $install_dir to PATH in $rc_file" >&2
+	printf 'added %s to PATH in %s\n' "$install_dir" "$rc_file" >&2
 }
 
 case ":$PATH:" in
@@ -178,7 +247,7 @@ case ":$PATH:" in
 *)
 	add_path_line "$HOME/.bashrc"
 	add_path_line "$HOME/.zshrc"
-	echo "PATH updated; restart your shell (or run: export PATH=\"$install_dir:\$PATH\") to use $bin_name" >&2
+	printf 'PATH updated; restart your shell (or run: %s) to use %s\n' "$path_export" "$bin_name" >&2
 	;;
 esac
 

@@ -1,6 +1,6 @@
 //! Render-driven scrolling and background contracts for the settings/history surfaces.
 
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use airgradient_cli::{
     history::Reading,
@@ -10,6 +10,10 @@ use airgradient_cli::{
 };
 use ratatui::{Terminal, backend::TestBackend, buffer::Buffer};
 
+fn fixed_now() -> SystemTime {
+    UNIX_EPOCH + Duration::from_secs(1_700_000_000)
+}
+
 fn app() -> TuiApp {
     TuiApp::new(None, RefreshInterval::clamping(Duration::from_secs(30)))
 }
@@ -18,7 +22,7 @@ fn render(app: &TuiApp, width: u16, height: u16) -> (Buffer, ui::HitMap) {
     let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
     let mut hits = ui::HitMap::default();
     terminal
-        .draw(|frame| ui::draw_with_hits(frame, app, &mut hits))
+        .draw(|frame| ui::draw_with_hits_at(frame, app, &mut hits, fixed_now()))
         .unwrap();
     (terminal.backend().buffer().clone(), hits)
 }
@@ -105,7 +109,7 @@ fn compact_config_keeps_values_and_scrolls_each_selected_field_into_view() {
 
 fn with_history() -> TuiApp {
     let mut app = app();
-    let now = SystemTime::now();
+    let now = fixed_now();
     app.restore_history(
         (0..20)
             .map(|index| {
@@ -222,5 +226,118 @@ fn editing_a_long_value_keeps_its_tail_cursor_label_and_click_target() {
             "{}",
             row_text(&buffer, row)
         );
+    }
+}
+
+fn trigger_alert(app: &mut TuiApp) {
+    let now = fixed_now();
+    app.finish_fetch_success(
+        SensorSnapshot {
+            co2: Some(600.0),
+            ..SensorSnapshot::default()
+        },
+        Duration::from_millis(50),
+        now - Duration::from_secs(30),
+    );
+    app.finish_fetch_success(
+        SensorSnapshot {
+            co2: Some(2200.0),
+            ..SensorSnapshot::default()
+        },
+        Duration::from_millis(50),
+        now,
+    );
+    assert!(app.current_alert().is_some(), "alert should be active");
+}
+
+#[test]
+fn active_alert_popup_occludes_underlying_rows_in_settings_and_history() {
+    struct OcclusionCase {
+        name: &'static str,
+        open_view: fn(&mut TuiApp),
+        width: u16,
+        height: u16,
+        top_target: ui::HitTarget,
+    }
+
+    let cases = [
+        OcclusionCase {
+            name: "ThemeSettings",
+            open_view: |a| a.open_theme_settings(),
+            width: 48,
+            height: 20,
+            top_target: ui::HitTarget::ThemeRow(0),
+        },
+        OcclusionCase {
+            name: "ConfigEditor",
+            open_view: |a| a.open_config_editor(),
+            width: 48,
+            height: 18,
+            top_target: ui::HitTarget::ConfigRow(0),
+        },
+        OcclusionCase {
+            name: "History",
+            open_view: |a| a.open_history(),
+            width: 60,
+            height: 20,
+            top_target: ui::HitTarget::HistoryRow(0),
+        },
+    ];
+
+    for case in cases {
+        let mut baseline = app();
+        (case.open_view)(&mut baseline);
+        let (_, baseline_hits) = render(&baseline, case.width, case.height);
+
+        let mut with_alert = app();
+        trigger_alert(&mut with_alert);
+        (case.open_view)(&mut with_alert);
+        let (alert_buffer, alert_hits) = render(&with_alert, case.width, case.height);
+
+        let popup_title_row = (0..case.height)
+            .find(|&y| row_text(&alert_buffer, y).contains("AIR QUALITY"))
+            .unwrap_or_else(|| panic!("{}: alert popup title not rendered", case.name));
+
+        // At least one previously clickable cell under the alert popup must now
+        // be occluded (hit == None).
+        let mut occluded_cells = 0usize;
+        for y in popup_title_row..case.height {
+            for x in 0..case.width {
+                if baseline_hits.hit(x, y).is_some() && alert_hits.hit(x, y).is_none() {
+                    occluded_cells += 1;
+                }
+            }
+        }
+        assert!(
+            occluded_cells > 0,
+            "{}: expected alert popup at y={popup_title_row} to occlude underlying rows",
+            case.name
+        );
+
+        // Non-occluded top row remains clickable.
+        assert!(
+            target_cell(&alert_buffer, &alert_hits, case.top_target).is_some(),
+            "{}: top row {:?} should remain clickable above the alert",
+            case.name,
+            case.top_target
+        );
+    }
+}
+
+#[test]
+fn narrow_history_layouts_register_zero_history_row_hit_targets() {
+    let app = with_history();
+
+    for (width, height) in [(36, 20), (44, 24)] {
+        let (_, hits) = render(&app, width, height);
+        for y in 0..height {
+            for x in 0..width {
+                assert!(
+                    !matches!(hits.hit(x, y), Some(ui::HitTarget::HistoryRow(_))),
+                    "narrow {width}x{height} History layout registered unexpected HistoryRow hit at ({x},{y}): {:?}",
+                    hits.hit(x, y)
+                );
+            }
+        }
     }
 }

@@ -76,6 +76,7 @@ pub struct Scale {
     /// range around a middle rather than a climb. `None` on every hazard
     /// scale, which is judged by its own `breakpoints`.
     comfort_classifier: Option<fn(Option<f64>) -> Status>,
+    min: f64,
     max: f64,
     /// The table this metric is judged by: the value each band *ends* at,
     /// ascending, paired with the status up to and including it. Empty for the
@@ -100,6 +101,7 @@ impl Scale {
     const fn banded_to(max: f64, breakpoints: &'static [(f64, Status)]) -> Self {
         Self {
             comfort_classifier: None,
+            min: 0.0,
             max,
             breakpoints,
         }
@@ -109,9 +111,10 @@ impl Scale {
     ///
     /// Pins `breakpoints` empty, so a comfort scale cannot carry a hazard
     /// table for a gauge to draw tick marks from.
-    const fn comfort(max: f64, judge: fn(Option<f64>) -> Status) -> Self {
+    const fn comfort(min: f64, max: f64, judge: fn(Option<f64>) -> Status) -> Self {
         Self {
             comfort_classifier: Some(judge),
+            min,
             max,
             breakpoints: &COMFORT_BREAKPOINTS,
         }
@@ -122,6 +125,22 @@ impl Scale {
             Some(judge) => judge(value),
             None => classify(value, self.breakpoints),
         }
+    }
+
+    /// Whether this scale measures a hazard that climbs from good to worse,
+    /// rather than a comfort range (temperature, humidity) around a middle.
+    ///
+    /// Callers deciding whether a metric should drive an overall air-quality
+    /// class ask this instead of inspecting whether `breakpoints` is empty.
+    pub const fn is_hazard(self) -> bool {
+        self.comfort_classifier.is_none()
+    }
+
+    /// The lower bound of readings this scale can represent: `-40.0` for
+    /// temperature (the sensor's floor) and `0.0` for every non-negative
+    /// measurement.
+    pub const fn min(self) -> f64 {
+        self.min
     }
 
     /// The value at which this metric's gauge reads full. For most metrics
@@ -140,13 +159,17 @@ impl Scale {
 
 impl PartialEq for Scale {
     fn eq(&self, other: &Self) -> bool {
-        self.max == other.max && self.breakpoints == other.breakpoints
+        self.min == other.min
+            && self.max == other.max
+            && self.breakpoints == other.breakpoints
+            && self.is_hazard() == other.is_hazard()
     }
 }
 
 impl fmt::Debug for Scale {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Scale")
+            .field("min", &self.min)
             .field("max", &self.max)
             .field("breakpoints", &self.breakpoints)
             .finish()
@@ -221,6 +244,10 @@ const fn worst_status_begins_at(breakpoints: &'static [(f64, Status)]) -> f64 {
 /// ones a user wants to see the remaining headroom for.
 const AQI_SCALE_MAX: f64 = 500.0;
 
+/// Lower floor of the AirGradient temperature sensor (SHT40), so charts
+/// plotting sub-zero outdoor monitors do not clip at `0.0`.
+const TEMPERATURE_SCALE_MIN: f64 = -40.0;
+
 /// Comfort range rather than a hazard scale: a room thermometer that fills at
 /// 40C is readable, one that fills at the sensor's -40..85 range is not.
 const TEMPERATURE_SCALE_MAX: f64 = 40.0;
@@ -245,8 +272,12 @@ pub const PM10: Scale = Scale::banded(&PM10_BREAKPOINTS);
 pub const PARTICLE_COUNT: Scale = Scale::banded(&PARTICLE_COUNT_BREAKPOINTS);
 pub const TVOC: Scale = Scale::banded(&TVOC_BREAKPOINTS);
 pub const NOX: Scale = Scale::banded(&NOX_BREAKPOINTS);
-pub const TEMPERATURE: Scale = Scale::comfort(TEMPERATURE_SCALE_MAX, classify_temperature);
-pub const HUMIDITY: Scale = Scale::comfort(MAX_HUMIDITY_PERCENT, classify_humidity);
+pub const TEMPERATURE: Scale = Scale::comfort(
+    TEMPERATURE_SCALE_MIN,
+    TEMPERATURE_SCALE_MAX,
+    classify_temperature,
+);
+pub const HUMIDITY: Scale = Scale::comfort(0.0, MAX_HUMIDITY_PERCENT, classify_humidity);
 
 /// Relative humidity is a percentage; its gauge is the whole of it.
 const MAX_HUMIDITY_PERCENT: f64 = 100.0;
@@ -403,5 +434,18 @@ mod tests {
         assert_eq!(TVOC.classify(Some(401.0)), Status::VeryUnhealthy);
         assert_eq!(NOX.classify(Some(21.0)), Status::Elevated);
         assert_eq!(PM1.classify(Some(55.5)), Status::Unhealthy);
+    }
+
+    #[test]
+    fn hazard_and_min_bounds_distinguish_comfort_scales_from_hazards() {
+        for scale in [AQI, CO2, PM25, PM1, PM10, PARTICLE_COUNT, TVOC, NOX] {
+            assert!(scale.is_hazard());
+            assert_eq!(scale.min(), 0.0);
+        }
+
+        assert!(!TEMPERATURE.is_hazard());
+        assert_eq!(TEMPERATURE.min(), -40.0);
+        assert!(!HUMIDITY.is_hazard());
+        assert_eq!(HUMIDITY.min(), 0.0);
     }
 }

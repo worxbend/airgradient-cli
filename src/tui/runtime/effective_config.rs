@@ -11,7 +11,8 @@ use crate::{
     config,
     device_url::DeviceUrl,
     refresh_interval::RefreshInterval,
-    tui::{runtime::RuntimeOptions, theme::Theme},
+    terminal_text::sanitize_terminal_text,
+    tui::{app::format_error_chain, runtime::RuntimeOptions, theme::Theme},
 };
 
 /// Lower bound for the test-only scheduler override. Anything faster would
@@ -47,7 +48,7 @@ impl EffectiveConfig {
                 display.config
             }
             Err(error) => {
-                problems.push(error.to_string());
+                problems.push(format_error_chain(&error));
                 config::Config::default()
             }
         };
@@ -69,7 +70,7 @@ impl EffectiveConfig {
             // reporting it here as well would say the same thing twice.
             Err(error) => {
                 if options.url_override.is_some() {
-                    problems.push(error.to_string());
+                    problems.push(format_error_chain(&error));
                 }
             }
         }
@@ -81,7 +82,7 @@ impl EffectiveConfig {
             Some(seconds) => match RefreshInterval::from_secs(seconds) {
                 Ok(interval) => interval,
                 Err(error) => {
-                    problems.push(error.to_string());
+                    problems.push(format_error_chain(&error));
                     RefreshInterval::clamping(Duration::from_secs(seconds))
                 }
             },
@@ -94,7 +95,8 @@ impl EffectiveConfig {
             configured_url,
             refresh_interval,
             theme: Theme::by_id(theme_id),
-            current_error: (!problems.is_empty()).then(|| problems.join("; ")),
+            current_error: (!problems.is_empty())
+                .then(|| sanitize_terminal_text(&problems.join("; ")).into_owned()),
         }
     }
 }
@@ -178,5 +180,132 @@ mod tests {
 
         let error = resolved.current_error.expect("the stored URL is bad");
         assert!(!error.contains("; "), "reported twice: {error}");
+    }
+
+    #[test]
+    fn stored_url_with_credentials_does_not_leak_password_into_current_error() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let path = config_file(
+            temp_dir.path(),
+            r#"{"server_url": "http://admin:hunter2@192.168.1.201"}"#,
+        );
+
+        let resolved = EffectiveConfig::resolve(&options(path, None));
+
+        assert!(resolved.configured_url.is_none());
+        let error = resolved
+            .current_error
+            .expect("credentialed stored URL should report an error");
+        assert!(!error.contains("hunter2"), "error leaked password: {error}");
+        assert!(
+            error.contains("***@192.168.1.201"),
+            "error missing redacted host: {error}"
+        );
+    }
+
+    #[test]
+    fn startup_errors_include_underlying_parse_causes() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let path = config_file(temp_dir.path(), "{not valid json");
+
+        let resolved = EffectiveConfig::resolve(&options(path, Some("http://192.168.1.201:99999")));
+
+        let error = resolved
+            .current_error
+            .expect("both corrupt config and bad override should report");
+        assert!(error.contains("line 1"), "missing JSON cause: {error}");
+        assert!(
+            error.contains("invalid port number"),
+            "missing URL parse cause: {error}"
+        );
+    }
+
+    #[test]
+    fn startup_errors_strip_terminal_escape_sequences_and_control_chars() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let path = config_file(
+            temp_dir.path(),
+            r#"{"server_url": "ftp://\u001b]52;c;SGVsbG8=\u0007\u001b[31mbad\r\nhost"}"#,
+        );
+
+        let resolved = EffectiveConfig::resolve(&options(
+            path,
+            Some("http://\x1b]52;c;SGVsbG8=\x07\x1b[31moverride"),
+        ));
+
+        let error = resolved.current_error.expect("errors should be reported");
+        assert!(
+            !error.chars().any(char::is_control),
+            "control characters survived sanitization: {error:?}"
+        );
+        assert!(
+            !error.contains("SGVsbG8="),
+            "OSC 52 payload survived sanitization: {error:?}"
+        );
+        assert!(
+            !error.contains("[31m"),
+            "CSI payload survived sanitization: {error:?}"
+        );
+    }
+
+    #[test]
+    fn refresh_override_takes_precedence_over_config_file_without_error() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let path = config_file(temp_dir.path(), r#"{"refresh_interval_secs": 5}"#);
+        let mut opts = options(path, None);
+        opts.refresh_override_secs = Some(3600);
+
+        let resolved = EffectiveConfig::resolve(&opts);
+
+        assert_eq!(resolved.refresh_interval, RefreshInterval::MAX);
+        assert!(
+            resolved.current_error.is_none(),
+            "{:?}",
+            resolved.current_error
+        );
+    }
+
+    #[test]
+    fn missing_refresh_override_falls_back_to_config_file_interval() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let path = config_file(temp_dir.path(), r#"{"refresh_interval_secs": 45}"#);
+
+        let resolved = EffectiveConfig::resolve(&options(path, None));
+
+        assert_eq!(resolved.refresh_interval.as_secs(), 45);
+        assert!(
+            resolved.current_error.is_none(),
+            "{:?}",
+            resolved.current_error
+        );
+    }
+
+    #[test]
+    fn out_of_range_refresh_override_clamps_to_bounds_and_reports_error() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let path = config_file(temp_dir.path(), r#"{"refresh_interval_secs": 60}"#);
+
+        for (override_secs, expected) in [
+            (0, RefreshInterval::MIN),
+            (1, RefreshInterval::MIN),
+            (9999, RefreshInterval::MAX),
+        ] {
+            let mut opts = options(path.clone(), None);
+            opts.refresh_override_secs = Some(override_secs);
+
+            let resolved = EffectiveConfig::resolve(&opts);
+
+            assert_eq!(
+                resolved.refresh_interval, expected,
+                "override {override_secs} should clamp to {expected:?}"
+            );
+            let error = resolved
+                .current_error
+                .expect("out-of-range refresh override should surface an error");
+            assert!(
+                error.contains(&override_secs.to_string()),
+                "error should mention {override_secs}: {error}"
+            );
+        }
     }
 }

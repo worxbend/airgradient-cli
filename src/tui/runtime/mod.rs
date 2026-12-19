@@ -7,6 +7,7 @@
 //! - [`terminal`] — the crossterm/ratatui adapter and its teardown ordering
 //! - [`event`] — what a keypress means in the currently active mode
 //! - [`fetch`] — scheduling background measurement fetches
+//! - [`history_writer`] — off-loop bounded persistence for reading history
 //! - [`schedule`] — when the next automatic refresh is due
 //! - [`event_loop`] — the draw/poll/refresh loop that drives them
 //!
@@ -18,6 +19,7 @@ mod effective_config;
 mod event;
 mod event_loop;
 mod fetch;
+mod history_writer;
 mod keymap;
 mod schedule;
 mod terminal;
@@ -38,14 +40,15 @@ use thiserror::Error;
 use crate::{
     device::{self, FetchSettings},
     device_url::DeviceUrlError,
-    history,
+    history::{self, Reading},
     tui::app::{MAX_READING_HISTORY, TuiApp},
 };
 
 use effective_config::{EffectiveConfig, runtime_refresh_schedule_interval};
 use event::RuntimeEvent;
-use event_loop::{run_loop, run_splash};
+use event_loop::{LoopConfig, run_loop, run_splash};
 use fetch::{BackgroundMeasureFetcher, MeasureFetchWorker};
+use history_writer::HistoryWriter;
 use schedule::SystemClock;
 use terminal::{CrosstermRuntime, TerminalRuntime};
 
@@ -129,7 +132,7 @@ impl RuntimeError {
 pub async fn run(options: RuntimeOptions) -> Result<(), RuntimeError> {
     ensure_interactive_terminal()?;
 
-    let effective_config = EffectiveConfig::resolve(&options);
+    let (effective_config, restored_history) = load_startup_state(&options).await?;
     let fetch_client = options.fetch_settings.client()?;
     let mut app = TuiApp::new(
         effective_config.configured_url,
@@ -137,16 +140,14 @@ pub async fn run(options: RuntimeOptions) -> Result<(), RuntimeError> {
     );
     app.theme = effective_config.theme;
     app.config_path = Some(options.config_path.clone());
-    app.history_path = options.record_path.clone();
+    // Live history persistence runs off the event-loop task through
+    // `HistoryWriter` below rather than synchronously inside `TuiApp`.
+    app.history_path = None;
 
-    // Previously recorded readings, so the chart opens with a shape rather
-    // than filling in over the next quarter of an hour. Best-effort: an
-    // unreadable history costs the graph, not the dashboard.
-    if let Some(path) = &options.history_path
-        && let Ok(readings) = history::load_recent(path, MAX_READING_HISTORY)
-    {
-        app.restore_history(readings);
+    if !restored_history.is_empty() {
+        app.restore_history(restored_history);
     }
+
     let refresh_schedule_interval = runtime_refresh_schedule_interval(
         app.refresh_interval.as_duration(),
         env::var(TUI_TEST_REFRESH_INTERVAL_MS_ENV).ok().as_deref(),
@@ -156,17 +157,47 @@ pub async fn run(options: RuntimeOptions) -> Result<(), RuntimeError> {
         app.current_error = Some(error);
     }
 
+    let history_writer = options.record_path.clone().map(HistoryWriter::spawn);
     let mut terminal = CrosstermRuntime::default();
     let mut fetcher = BackgroundMeasureFetcher::new(fetch_client);
 
-    run_with_adapters_with_refresh_interval(
+    let result = run_with_adapters_with_refresh_interval(
         &mut terminal,
         &mut app,
         &mut fetcher,
-        refresh_schedule_interval,
-        true,
+        AdapterRunOptions {
+            refresh_schedule_interval,
+            show_splash: true,
+            history_writer: history_writer.as_ref(),
+        },
     )
+    .await;
+
+    if let Some(writer) = history_writer {
+        writer.shutdown().await;
+    }
+
+    result
+}
+
+/// Runs startup disk reads (`config.json` and `history.jsonl`) off the Tokio
+/// executor thread so slow filesystems never stall async tasks.
+async fn load_startup_state(
+    options: &RuntimeOptions,
+) -> Result<(EffectiveConfig, Vec<Reading>), RuntimeError> {
+    let startup_options = options.clone();
+    tokio::task::spawn_blocking(move || {
+        let effective_config = EffectiveConfig::resolve(&startup_options);
+        // Best-effort: an unreadable history costs the chart, not the dashboard.
+        let restored_history = startup_options
+            .history_path
+            .as_deref()
+            .and_then(|path| history::load_recent(path, MAX_READING_HISTORY).ok())
+            .unwrap_or_default();
+        (effective_config, restored_history)
+    })
     .await
+    .map_err(|error| io::Error::other(format!("startup I/O task failed: {error}")).into())
 }
 
 /// Both stdout and stderr must be TTYs: the alternate screen goes to stdout,
@@ -177,6 +208,12 @@ fn ensure_interactive_terminal() -> Result<(), RuntimeError> {
     } else {
         Err(RuntimeError::NonInteractiveTerminal)
     }
+}
+
+struct AdapterRunOptions<'a> {
+    refresh_schedule_interval: Duration,
+    show_splash: bool,
+    history_writer: Option<&'a HistoryWriter>,
 }
 
 #[cfg(test)]
@@ -194,8 +231,11 @@ where
         terminal,
         app,
         fetcher,
-        refresh_schedule_interval,
-        false,
+        AdapterRunOptions {
+            refresh_schedule_interval,
+            show_splash: false,
+            history_writer: None,
+        },
     )
     .await
 }
@@ -207,8 +247,7 @@ async fn run_with_adapters_with_refresh_interval<T, F>(
     terminal: &mut T,
     app: &mut TuiApp,
     fetcher: &mut F,
-    refresh_schedule_interval: Duration,
-    show_splash: bool,
+    options: AdapterRunOptions<'_>,
 ) -> Result<(), RuntimeError>
 where
     T: TerminalRuntime,
@@ -221,7 +260,7 @@ where
     // alternate screen with mouse capture on, so any early return from here to
     // `cleanup` would hand the user back a terminal in that state.
     let mut clock = SystemClock;
-    let splash_result: Result<Option<RuntimeEvent>, RuntimeError> = if show_splash {
+    let splash_result: Result<Option<RuntimeEvent>, RuntimeError> = if options.show_splash {
         run_splash(terminal, app).await
     } else {
         Ok(None)
@@ -233,8 +272,11 @@ where
                 app,
                 fetcher,
                 &mut clock,
-                refresh_schedule_interval,
-                priming_event,
+                LoopConfig {
+                    initial_refresh_schedule_interval: options.refresh_schedule_interval,
+                    priming_event,
+                    history_writer: options.history_writer,
+                },
             )
             .await
         }

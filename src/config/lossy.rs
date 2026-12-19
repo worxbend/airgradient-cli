@@ -7,7 +7,7 @@
 
 use serde_json::{Map, Value};
 
-use crate::device_url::DeviceUrl;
+use crate::device_url::{DeviceUrl, redact_userinfo};
 
 use super::{
     Config, DEFAULT_REFRESH_INTERVAL_SECS, DisplayConfig, MAX_REFRESH_INTERVAL_SECS,
@@ -71,8 +71,12 @@ fn normalize_parsed_url(server_url: Option<String>, warnings: &mut Vec<String>) 
     match DeviceUrl::parse(&server_url) {
         Ok(normalized) => Some(normalized.as_str().to_owned()),
         Err(error) => {
+            // Redact userinfo before emitting the warning so a hand-edited
+            // credentialed URL does not leak into stderr or TUI error panels,
+            // while still preserving the stored value on `Config::server_url`.
+            let redacted = redact_userinfo(&server_url);
             warnings.push(format!(
-                "stored server_url `{server_url}` could not be normalized: {error}"
+                "stored server_url `{redacted}` could not be normalized: {error}"
             ));
             Some(server_url)
         }

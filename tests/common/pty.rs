@@ -173,6 +173,43 @@ impl PtyTui {
         self.writer.flush().expect("input should be flushed to PTY");
     }
 
+    /// Waits until `needle` appears in the captured PTY output, or returns
+    /// `false` if `timeout` elapses or the PTY reader closes first.
+    #[allow(dead_code)]
+    pub fn wait_for_output(&mut self, needle: &[u8], timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+
+        loop {
+            self.drain_output();
+            if self.output_read_error.is_some() {
+                self.panic_on_output_read_error(None);
+            }
+            if find_subslice(&self.output, needle).is_some() {
+                return true;
+            }
+
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return false;
+            };
+            match self
+                .output_rx
+                .recv_timeout(remaining.min(Duration::from_millis(25)))
+            {
+                Ok(event) => self.record_output_event(event),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    self.drain_output();
+                    return find_subslice(&self.output, needle).is_some();
+                }
+            }
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn output(&self) -> &[u8] {
+        &self.output
+    }
+
     pub fn wait_for_exit(&mut self, timeout: Duration) -> PtyRunResult {
         let started = Instant::now();
 
@@ -287,6 +324,16 @@ impl Drop for PtyTui {
 
 pub fn report_conditional_skip(prefix: &str, reason: &dyn fmt::Display, coverage: &str) {
     eprintln!("{prefix}: {reason}. {coverage}");
+}
+
+#[allow(dead_code)]
+pub fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() {
+        return Some(0);
+    }
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
 }
 
 fn compiled_binary_path() -> Result<PathBuf, PtySpawnError> {

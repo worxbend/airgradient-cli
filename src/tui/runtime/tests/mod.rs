@@ -15,6 +15,7 @@
 mod failure_paths;
 mod fetch_fakes;
 mod input_routing;
+mod lifecycle;
 mod loop_flow;
 mod schedule;
 mod terminal_fakes;
@@ -38,12 +39,16 @@ use serde_json::{Value, json};
 use crate::tui::{app::TuiApp, theme};
 
 use super::{
-    RuntimeError,
+    AdapterRunOptions, RuntimeError,
     effective_config::runtime_refresh_schedule_interval,
     event::RuntimeEvent,
-    event_loop::{FETCH_RESULT_POLL_INTERVAL, run_loop, run_splash},
-    fetch::{FetchScheduler, MeasureFetchWorker, observe_fetch_handle},
-    run_with_adapters, run_with_adapters_with_refresh_interval,
+    event_loop::{FETCH_RESULT_POLL_INTERVAL, LoopConfig, run_loop, run_splash},
+    fetch::{
+        BackgroundMeasureFetcher, FetchCompletion, FetchScheduler, MeasureFetchWorker,
+        observe_fetch_handle,
+    },
+    history_writer::HistoryWriter,
+    load_startup_state, run_with_adapters, run_with_adapters_with_refresh_interval,
     schedule::RuntimeClock,
     terminal::{TerminalCleanupStep, TerminalRuntime, TerminalState, terminal_cleanup_steps},
 };
@@ -88,8 +93,11 @@ where
         app,
         fetcher,
         &mut clock,
-        refresh_schedule_interval,
-        None,
+        LoopConfig {
+            initial_refresh_schedule_interval: refresh_schedule_interval,
+            priming_event: None,
+            history_writer: None,
+        },
     )
     .await;
     let cleanup_result = terminal.cleanup();

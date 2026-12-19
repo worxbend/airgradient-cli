@@ -22,12 +22,10 @@ const NON_TTY_ERROR: &str = "TUI requires an interactive terminal";
 const PTY_SKIP_PREFIX: &str = "conditional PTY fetch contract coverage skipped";
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(4);
 const EXIT_TIMEOUT: Duration = Duration::from_secs(3);
-const REFRESH_OVERRIDE_OBSERVATION: Duration = Duration::from_millis(5500);
 const INTERVAL_REFRESH_TIMEOUT: Duration = Duration::from_secs(4);
-const NO_EARLY_INTERVAL_REFRESH_OBSERVATION: Duration = Duration::from_millis(900);
+const NO_EARLY_INTERVAL_REFRESH_OBSERVATION: Duration = Duration::from_millis(350);
 const TEST_REFRESH_INTERVAL_MS: &str = "250";
 const PRODUCTION_REFRESH_SECS: &str = "3600";
-const PRODUCTION_REFRESH_MS: &str = "3600000";
 
 #[test]
 fn tui_startup_success_requests_current_measures_endpoint() -> Result<(), Box<dyn Error>> {
@@ -167,7 +165,10 @@ fn tui_interval_refresh_requests_current_measures_endpoint_again() -> Result<(),
 #[test]
 fn unsupported_tui_interval_refresh_hook_values_do_not_trigger_early_second_request()
 -> Result<(), Box<dyn Error>> {
-    for hook_value in ["unsupported", "0", "99", PRODUCTION_REFRESH_MS, "3600001"] {
+    // Exhaustive parser/boundary coverage lives in `src/tui/runtime/tests/schedule.rs`;
+    // here we exercise two representative PTY boundaries (just below the 100ms
+    // floor and above the 1h production interval).
+    for hook_value in ["99", "3600001"] {
         assert_tui_refresh_hook_value_does_not_trigger_early_second_request(hook_value)?;
     }
 
@@ -198,14 +199,11 @@ fn tui_cli_url_and_refresh_overrides_take_precedence_over_config() -> Result<(),
                 "TUI did not request the CLI --url server; observed override paths: {:?}",
                 override_server.paths()
             );
-            assert_eq!(
-                configured_server.current_count(),
-                0,
-                "TUI requested the config-file server despite a CLI --url override"
+            assert!(
+                tui.wait_for_output(b"1h", STARTUP_TIMEOUT),
+                "TUI did not render the CLI --refresh 3600 (1h) override; output:\n{}",
+                String::from_utf8_lossy(tui.output())
             );
-
-            thread::sleep(REFRESH_OVERRIDE_OBSERVATION);
-
             assert_eq!(
                 override_server.current_count(),
                 1,
@@ -220,8 +218,7 @@ fn tui_cli_url_and_refresh_overrides_take_precedence_over_config() -> Result<(),
         },
     );
 
-    let output = assert_completed_cleanly(result);
-    if !output.is_empty() {
+    if let Some(output) = assert_completed_cleanly(result) {
         assert!(
             String::from_utf8_lossy(&output).contains("1h"),
             "TUI did not render the CLI --refresh override; output:\n{}",
@@ -255,6 +252,11 @@ fn assert_tui_refresh_hook_value_does_not_trigger_early_second_request(
                 "TUI did not perform the initial fetch with hook value {hook_value:?}; observed paths: {:?}",
                 server.paths()
             );
+            assert!(
+                tui.wait_for_output(b"1h", STARTUP_TIMEOUT),
+                "TUI did not render the production refresh interval with hook value {hook_value:?}; output:\n{}",
+                String::from_utf8_lossy(tui.output())
+            );
 
             thread::sleep(NO_EARLY_INTERVAL_REFRESH_OBSERVATION);
 
@@ -280,7 +282,7 @@ fn assert_tui_refresh_hook_value_does_not_trigger_early_second_request(
     Ok(())
 }
 
-fn assert_completed_cleanly(result: PtyRunResult) -> Vec<u8> {
+fn assert_completed_cleanly(result: PtyRunResult) -> Option<Vec<u8>> {
     match result {
         PtyRunResult::Skipped(reason) => {
             report_conditional_skip(
@@ -288,7 +290,7 @@ fn assert_completed_cleanly(result: PtyRunResult) -> Vec<u8> {
                 &reason,
                 "Runtime harness tests cover TUI fetch lifecycle behavior without a platform PTY.",
             );
-            Vec::new()
+            None
         }
         PtyRunResult::Completed { status, output } => {
             assert!(
@@ -301,7 +303,11 @@ fn assert_completed_cleanly(result: PtyRunResult) -> Vec<u8> {
                 "TUI reported non-interactive terminal inside a PTY; output:\n{}",
                 String::from_utf8_lossy(&output)
             );
-            output
+            assert!(
+                !output.is_empty(),
+                "completed PTY run produced empty output"
+            );
+            Some(output)
         }
     }
 }

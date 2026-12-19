@@ -58,8 +58,11 @@ async fn splash_priming_event_is_honored_as_first_loop_event() {
         &mut terminal,
         &mut app,
         &mut fetcher,
-        refresh_interval,
-        true,
+        AdapterRunOptions {
+            refresh_schedule_interval: refresh_interval,
+            show_splash: true,
+            history_writer: None,
+        },
     )
     .await
     .expect("runtime should quit cleanly via the priming event");
@@ -223,8 +226,11 @@ async fn runtime_refresh_schedule_can_shorten_without_mutating_app_interval() {
         &mut app,
         &mut fetcher,
         &mut fake_clock,
-        refresh_schedule_interval,
-        None,
+        LoopConfig {
+            initial_refresh_schedule_interval: refresh_schedule_interval,
+            priming_event: None,
+            history_writer: None,
+        },
     )
     .await;
     let cleanup_result = terminal.cleanup();

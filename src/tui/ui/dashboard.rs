@@ -138,14 +138,7 @@ fn render_aqi(
                     .add_modifier(Modifier::BOLD),
             ),
             Span::raw("  "),
-            Span::styled(
-                if theme.nerd_icons {
-                    format!(" {} ", metric.status.label())
-                } else {
-                    format!("[{}]", metric.status.label())
-                },
-                theme.badge_style(theme.status_color(metric.status)),
-            ),
+            components::status_badge(theme, metric.status),
         ]),
         Line::from(Span::styled(aqi_message(app), theme.muted_style())),
         Line::from(vec![
@@ -258,14 +251,7 @@ fn render_metric_cell(frame: &mut Frame<'_>, area: Rect, theme: Theme, metric: &
             Span::raw(" "),
             Span::styled(metric.label, theme.label_style()),
             Span::raw("  "),
-            Span::styled(
-                if theme.nerd_icons {
-                    format!(" {} ", metric.status.label())
-                } else {
-                    format!("[{}]", metric.status.label())
-                },
-                theme.badge_style(theme.status_color(metric.status)),
-            ),
+            components::status_badge(theme, metric.status),
         ]),
         Line::from(vec![
             Span::styled(metric.display_value(), theme.value_style()),

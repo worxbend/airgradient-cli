@@ -10,14 +10,12 @@
 use ratatui::{
     Frame,
     layout::{Constraint, Direction, Layout, Rect},
+    symbols,
     text::{Line, Span},
     widgets::{Paragraph, Sparkline},
 };
 
-use crate::{
-    sensors::{MISSING_VALUE, Metric},
-    tui::theme::Theme,
-};
+use crate::{sensors::Metric, tui::theme::Theme};
 
 /// Rows the graph needs before it is worth drawing: one caption, and at least
 /// two for bars — a one-row sparkline can only be present or absent, which says
@@ -54,6 +52,20 @@ const FIXED_POINT: f64 = 100.0;
 
 /// Narrowest area worth drawing a sparkline into.
 const MIN_HISTORY_WIDTH: u16 = 8;
+
+/// Single-column ASCII bar progression for the TTY-safe `mono` theme so
+/// Unicode Block Elements (U+2580..=U+259F) never leak into plain terminals.
+const ASCII_BAR_SET: symbols::bar::Set<'static> = symbols::bar::Set {
+    full: "#",
+    seven_eighths: "#",
+    three_quarters: "=",
+    five_eighths: "=",
+    half: "+",
+    three_eighths: "-",
+    one_quarter: ":",
+    one_eighth: ".",
+    empty: " ",
+};
 
 /// The slice of `history` that actually fits in `area`, newest reading last.
 ///
@@ -132,15 +144,22 @@ pub(super) fn render_metric_history(
         .map(|value| value.map(|value| (value.max(0.0) * FIXED_POINT) as u64))
         .collect();
 
+    let (bar_set, absent_symbol) = if theme.nerd_icons {
+        (symbols::bar::NINE_LEVELS, "·")
+    } else {
+        (ASCII_BAR_SET, "-")
+    };
+
     frame.render_widget(
         Sparkline::default()
             .data(bars)
+            .bar_set(bar_set)
             // A flat run would otherwise be scaled against itself and drawn at
             // full height, which reads as "at maximum" rather than "steady".
             .max(((peak.max(low * 2.0)).max(1.0) * FIXED_POINT) as u64)
             .style(theme.status_style(metric.status))
             .absent_value_style(theme.muted_style())
-            .absent_value_symbol(MISSING_VALUE)
+            .absent_value_symbol(absent_symbol)
             .direction(ratatui::widgets::RenderDirection::LeftToRight),
         bars_area,
     );
@@ -251,5 +270,60 @@ mod tests {
         assert_eq!(format_bound(47.0), "47");
         assert_eq!(format_bound(47.04), "47");
         assert_eq!(format_bound(7.4), "7.4");
+    }
+
+    fn aqi_metric() -> Metric {
+        let snapshot = crate::sensors::SensorSnapshot {
+            aqi: Some(42.0),
+            ..crate::sensors::SensorSnapshot::default()
+        };
+        crate::sensors::metrics(&snapshot, None).aqi().clone()
+    }
+
+    #[test]
+    fn absent_slots_use_single_cell_symbols_and_mono_avoids_block_elements() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let metric = aqi_metric();
+        let history = [Some(12.0), None, Some(28.0), None, Some(45.0), Some(38.0)];
+
+        for (theme, expected_absent) in [(Theme::default_theme(), "·"), (Theme::by_id("mono"), "-")]
+        {
+            let mut terminal = Terminal::new(TestBackend::new(20, 4)).expect("terminal");
+            terminal
+                .draw(|frame| {
+                    render_metric_history(frame, frame.area(), theme, &metric, &history);
+                })
+                .expect("render");
+            let buffer = terminal.backend().buffer();
+
+            // Absent slots sit on the bottom sparkline row (y = 3) at columns 1 and 3.
+            for absent_col in [1u16, 3u16] {
+                let symbol = buffer[(absent_col, 3)].symbol();
+                assert_eq!(symbol, expected_absent, "theme {}", theme.id);
+                assert!(
+                    symbol.chars().count() <= 1,
+                    "absent cell symbol {symbol:?} must fit in one terminal column"
+                );
+            }
+
+            if !theme.nerd_icons {
+                for y in 1..4 {
+                    for x in 0..20 {
+                        let symbol = buffer[(x, y)].symbol();
+                        assert!(
+                            symbol
+                                .chars()
+                                .all(|ch| !('\u{2580}'..='\u{259f}').contains(&ch)),
+                            "mono sparkline leaked Unicode Block Element {symbol:?} at ({x},{y})"
+                        );
+                        assert!(
+                            symbol.is_ascii(),
+                            "mono sparkline bar cell {symbol:?} at ({x},{y}) must be ASCII"
+                        );
+                    }
+                }
+            }
+        }
     }
 }

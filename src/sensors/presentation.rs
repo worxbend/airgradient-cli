@@ -7,6 +7,9 @@
 
 use serde::{Deserialize, Serialize};
 
+#[cfg(test)]
+mod tests;
+
 use super::air_quality::SensorSnapshot;
 use super::thresholds::{self, Scale, Status};
 
@@ -124,14 +127,63 @@ impl Metric {
     }
 }
 
-/// The metric rows for one reading, with the AQI row reachable by name.
+/// Stable typed identifier for each metric row reported by [`Metrics`].
 ///
-/// Every renderer leads with AQI and so had to go looking for it, each with its
-/// own `find(|m| m.key == "aqi").expect(...)`. The expectation was sound — the
-/// list below always starts with one — but it was asserted at the call sites
-/// rather than guaranteed where the list is built. Holding the AQI row
-/// separately makes it a fact of the type: [`Metrics::aqi`] cannot fail, so
-/// there is nothing left for a caller to assert or to get wrong.
+/// Use this instead of stringly-typed keys whenever the metric is known at
+/// compile time so lookups through [`Metrics::get`] are infallible and a key
+/// rename cannot leave a stale string behind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MetricId {
+    Aqi,
+    Co2,
+    Pm25,
+    Pm1,
+    Pm10,
+    Pm03Count,
+    Tvoc,
+    Nox,
+    TemperatureC,
+    Humidity,
+}
+
+impl MetricId {
+    /// Every metric identifier in display order — AQI first.
+    pub const ALL: [Self; Metrics::LEN] = [
+        Self::Aqi,
+        Self::Co2,
+        Self::Pm25,
+        Self::Pm1,
+        Self::Pm10,
+        Self::Pm03Count,
+        Self::Tvoc,
+        Self::Nox,
+        Self::TemperatureC,
+        Self::Humidity,
+    ];
+
+    /// The wire/JSON key for this metric, matching [`Metric::key`].
+    pub const fn key(self) -> &'static str {
+        SPECS[self.index()].key
+    }
+
+    const fn index(self) -> usize {
+        match self {
+            Self::Aqi => 0,
+            Self::Co2 => 1,
+            Self::Pm25 => 2,
+            Self::Pm1 => 3,
+            Self::Pm10 => 4,
+            Self::Pm03Count => 5,
+            Self::Tvoc => 6,
+            Self::Nox => 7,
+            Self::TemperatureC => 8,
+            Self::Humidity => 9,
+        }
+    }
+}
+
+/// The metric rows for one reading, with every known metric reachable by
+/// [`MetricId`] without a fallible lookup.
 ///
 /// The roster is fixed: this is always every row in `SPECS`, in that order,
 /// whatever the device reported. A reading the device did not send is a `None`
@@ -139,8 +191,7 @@ impl Metric {
 /// metrics does not reshuffle itself when a sensor drops out.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Metrics {
-    aqi: Metric,
-    others: Vec<Metric>,
+    rows: [Metric; Metrics::LEN],
 }
 
 impl Metrics {
@@ -154,12 +205,17 @@ impl Metrics {
 
     /// The AQI row, which always exists.
     pub fn aqi(&self) -> &Metric {
-        &self.aqi
+        self.get(MetricId::Aqi)
+    }
+
+    /// Look up any known metric infallibly by its typed identifier.
+    pub fn get(&self, id: MetricId) -> &Metric {
+        &self.rows[id.index()]
     }
 
     /// Every row, in display order — AQI first.
     pub fn iter(&self) -> impl Iterator<Item = &Metric> {
-        std::iter::once(&self.aqi).chain(self.others.iter())
+        self.rows.iter()
     }
 
     pub fn by_key(&self, key: &str) -> Option<&Metric> {
@@ -167,7 +223,7 @@ impl Metrics {
     }
 
     pub fn len(&self) -> usize {
-        self.others.len() + 1
+        self.rows.len()
     }
 
     /// Always false -- see the type's own doc. Present because clippy warns on
@@ -210,8 +266,10 @@ struct MetricSpec {
 
 /// Every metric this tool reports, in the order every renderer shows them.
 ///
-/// AQI is first, which [`Metrics`] relies on.
-const SPECS: &[MetricSpec] = &[
+/// Row positions match [`MetricId::index`] (AQI first). Plain stand-in glyphs
+/// are single-width, non-emoji East-Asian-Neutral BMP symbols so columns never
+/// shift in `mono` mode or on narrow terminals.
+const SPECS: [MetricSpec; 10] = [
     MetricSpec {
         key: "aqi",
         icons: Icons {
@@ -228,7 +286,7 @@ const SPECS: &[MetricSpec] = &[
         key: "co2",
         icons: Icons {
             nerd: "\u{f07e4}",
-            plain: "•••",
+            plain: "◌",
         },
         label: "CO2",
         unit: "ppm",
@@ -288,7 +346,7 @@ const SPECS: &[MetricSpec] = &[
         key: "tvoc",
         icons: Icons {
             nerd: "\u{f0093}",
-            plain: "⚗",
+            plain: "❖",
         },
         label: "TVOC",
         unit: "index",
@@ -312,7 +370,7 @@ const SPECS: &[MetricSpec] = &[
         key: "temperature_c",
         icons: Icons {
             nerd: "\u{f050f}",
-            plain: "♨",
+            plain: "▵",
         },
         label: "Temperature",
         unit: "C",
@@ -335,23 +393,15 @@ const SPECS: &[MetricSpec] = &[
 ];
 
 pub fn metrics(snapshot: &SensorSnapshot, previous: Option<&SensorSnapshot>) -> Metrics {
-    let mut rows = SPECS
-        .iter()
-        .map(|spec| metric(spec, snapshot, previous))
-        .collect::<Vec<_>>();
-    // `SPECS` starts with AQI, so this cannot fail; draining from the front
-    // rather than indexing keeps that the table's business and not this
-    // function's.
-    let aqi = rows.remove(0);
-
-    Metrics { aqi, others: rows }
+    let rows = std::array::from_fn(|index| metric(&SPECS[index], snapshot, previous));
+    Metrics { rows }
 }
 
 /// One metric's value across a run of readings, oldest first.
 ///
-/// A reading the device did not report stays `None` rather than becoming a
-/// zero, so a graph can leave a gap where a sensor dropped out instead of
-/// drawing a plunge to the floor that never happened.
+/// A reading the device did not report (or a non-finite float) stays `None`
+/// rather than becoming a zero, so a graph can leave a gap where a sensor
+/// dropped out instead of drawing a plunge to the floor that never happened.
 ///
 /// An unknown key yields an empty series rather than panicking: callers pass
 /// keys from the same table, so this is unreachable, and a missing graph is a
@@ -366,7 +416,7 @@ pub fn series<'a>(
 
     snapshots
         .into_iter()
-        .map(|snapshot| (spec.read)(snapshot))
+        .map(|snapshot| (spec.read)(snapshot).filter(|value| value.is_finite()))
         .collect()
 }
 
@@ -375,8 +425,10 @@ fn metric(
     snapshot: &SensorSnapshot,
     previous: Option<&SensorSnapshot>,
 ) -> Metric {
-    let value = (spec.read)(snapshot);
-    let previous = previous.and_then(spec.read);
+    let value = (spec.read)(snapshot).filter(|value| value.is_finite());
+    let previous = previous
+        .and_then(spec.read)
+        .filter(|value| value.is_finite());
 
     Metric {
         key: spec.key,
@@ -402,91 +454,14 @@ fn trend(value: Option<f64>, previous: Option<f64>) -> Trend {
     };
 
     let delta = value - previous;
+    if !delta.is_finite() {
+        return Trend::Unknown;
+    }
     if delta.abs() < 0.05 {
         Trend::Stable
     } else if delta > 0.0 {
         Trend::Up
     } else {
         Trend::Down
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn unknown_trend_displays_as_the_missing_value_placeholder() {
-        // The text, JSON, and TUI renderers all go through this, so a drift
-        // here would show three different placeholders for the same state.
-        assert_eq!(Trend::Unknown.symbol(), "");
-        assert_eq!(Trend::Unknown.display_symbol(), MISSING_VALUE);
-    }
-
-    #[test]
-    fn known_trends_display_as_their_own_symbol() {
-        for trend in [Trend::Stable, Trend::Up, Trend::Down] {
-            assert_eq!(trend.display_symbol(), trend.symbol());
-            assert_ne!(trend.display_symbol(), MISSING_VALUE);
-        }
-    }
-
-    #[test]
-    fn builds_expected_metric_definitions() {
-        let snapshot = SensorSnapshot {
-            aqi: Some(42.0),
-            co2: Some(612.0),
-            pm25: Some(4.2),
-            ..SensorSnapshot::default()
-        };
-
-        let metrics = metrics(&snapshot, None);
-
-        // Ties the compile-time length to the list actually built. Without
-        // this the two could drift apart silently: a cursor bounded by a
-        // stale `LEN` would simply stop reaching the last rows.
-        assert_eq!(metrics.len(), Metrics::LEN);
-        assert_eq!(Metrics::LEN, 10);
-        assert_eq!(metrics.aqi().label, "AQI");
-        assert_eq!(metrics.aqi().formatted_value.as_deref(), Some("42"));
-
-        let pm25 = metrics.by_key("pm25").expect("pm25 is one of the rows");
-        assert_eq!(pm25.label, "PM2.5");
-        assert_eq!(pm25.unit, "ug/m3");
-        assert_eq!(
-            metrics
-                .by_key("pm1")
-                .and_then(|m| m.formatted_value.clone()),
-            None
-        );
-
-        // AQI leads the list, which is what `aqi()` promises callers.
-        assert_eq!(metrics.iter().next().map(|m| m.key), Some("aqi"));
-    }
-
-    #[test]
-    fn calculates_trends_against_previous_snapshot() {
-        let current = SensorSnapshot {
-            aqi: Some(50.0),
-            co2: Some(750.0),
-            pm25: Some(10.0),
-            humidity: None,
-            ..SensorSnapshot::default()
-        };
-        let previous = SensorSnapshot {
-            aqi: Some(50.0),
-            co2: Some(800.0),
-            pm25: Some(9.0),
-            humidity: Some(45.0),
-            ..SensorSnapshot::default()
-        };
-
-        let metrics = metrics(&current, Some(&previous));
-
-        let trend_of = |key: &str| metrics.by_key(key).map(|metric| metric.trend);
-        assert_eq!(metrics.aqi().trend, Trend::Stable);
-        assert_eq!(trend_of("co2"), Some(Trend::Down));
-        assert_eq!(trend_of("pm25"), Some(Trend::Up));
-        assert_eq!(trend_of("humidity"), Some(Trend::Unknown));
     }
 }

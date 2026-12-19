@@ -50,7 +50,6 @@ skip-tree = [
     # import libraries; this is a Linux-only release, so none of them are built
     # or shipped.
     { crate = "windows-targets@0.52.6", reason = "Pulled in via windows-sys 0.52 from ring and rustix 0.38." },
-    { crate = "windows-targets@0.53.5", reason = "Pulled in via windows-sys 0.61 until the Windows support crates converge." },
 ]
 
 [sources]

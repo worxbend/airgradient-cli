@@ -12,7 +12,7 @@ use crate::{
     tui::theme,
 };
 
-use super::{ConfigField, TuiApp, View, palette::delete_word_before};
+use super::{ConfigField, TuiApp, View, format_error_chain, palette::delete_word_before};
 
 impl TuiApp {
     /// Loads the draft from disk and opens the editor.
@@ -25,28 +25,26 @@ impl TuiApp {
     /// real values on Save & Close. Falling back per field instead means one
     /// bad value costs that one value, and says so in the error line.
     pub fn open_config_editor(&mut self) {
+        self.config_editor_theme_origin = Some(self.theme);
         // Fingerprint before reading, so the window a save checks covers the
         // read as well as however long the user spends editing.
         self.config_draft_version = self.config_path.as_deref().map(config::config_version);
 
-        let (draft, warnings) = self
-            .config_path
-            .as_deref()
-            .map(config::read_display_config)
-            .transpose()
-            .ok()
-            .flatten()
-            .map(|display| (display.config, display.warnings))
-            .unwrap_or_else(|| (self.config_from_session(), Vec::new()));
+        let (draft, error) = match self.config_path.as_deref() {
+            Some(path) => match config::read_display_config(path) {
+                Ok(display) => (
+                    display.config,
+                    (!display.warnings.is_empty()).then(|| display.warnings.join("; ")),
+                ),
+                Err(error) => (self.config_from_session(), Some(format_error_chain(&error))),
+            },
+            None => (self.config_from_session(), None),
+        };
 
         self.config_draft = draft;
         self.config_editor_cursor.set(0, ConfigField::ALL.len());
         self.config_editor_editing = None;
-        self.config_editor_error = if warnings.is_empty() {
-            None
-        } else {
-            Some(warnings.join("; "))
-        };
+        self.config_editor_error = error;
         self.view = View::ConfigEditor;
     }
 
@@ -63,6 +61,9 @@ impl TuiApp {
     }
 
     pub fn close_config_editor(&mut self) {
+        if let Some(original) = self.config_editor_theme_origin.take() {
+            self.theme = original;
+        }
         self.config_editor_editing = None;
         self.config_editor_error = None;
         self.view = View::Dashboard;
@@ -215,7 +216,7 @@ impl TuiApp {
                         true
                     }
                     Err(error) => {
-                        self.config_editor_error = Some(error.to_string());
+                        self.config_editor_error = Some(format_error_chain(&error));
                         false
                     }
                 }
@@ -228,7 +229,7 @@ impl TuiApp {
                         true
                     }
                     Err(error) => {
-                        self.config_editor_error = Some(error.to_string());
+                        self.config_editor_error = Some(format_error_chain(&error));
                         false
                     }
                 },
@@ -275,7 +276,7 @@ impl TuiApp {
                     );
                 }
                 Err(error) => {
-                    self.config_editor_error = Some(error.to_string());
+                    self.config_editor_error = Some(format_error_chain(&error));
                 }
             }
         } else {
@@ -285,6 +286,7 @@ impl TuiApp {
     }
 
     fn apply_draft_to_live_state(&mut self) {
+        self.config_editor_theme_origin = None;
         // A draft address that does not parse leaves the live one alone. This
         // is not the typo case — `config_editor_commit_edit` rejects a bad URL
         // as it is typed, so it never reaches the draft. It is the case where

@@ -6,7 +6,12 @@
 //! them. The file is replaced atomically ([`write_atomically`]) so an
 //! interrupted write cannot leave the shared file truncated.
 
-use std::{fs, path::Path};
+use std::{
+    fs,
+    io::{self, Read},
+    path::Path,
+    time::SystemTime,
+};
 
 use serde_json::{Map, Value};
 
@@ -22,28 +27,21 @@ use super::{
 /// Use [`read_display_config`] instead when the caller should show a broken
 /// config rather than refuse to run.
 pub fn read_config(path: &Path) -> Result<Config, ConfigError> {
-    if !path.exists() {
+    let Some(mut file) = open_config_file(path)? else {
         return Ok(Config::default());
-    }
+    };
 
-    let contents = fs::read_to_string(path).map_err(|source| ConfigError::Read {
+    let contents = read_open_file_to_string(&mut file, path)?;
+    serde_json::from_str::<Config>(&contents).map_err(|source| ConfigError::Parse {
         path: path.to_path_buf(),
         source,
-    })?;
-
-    let config =
-        serde_json::from_str::<Config>(&contents).map_err(|source| ConfigError::Parse {
-            path: path.to_path_buf(),
-            source,
-        })?;
-
-    Ok(config)
+    })
 }
 
 /// Reads the config tolerantly: unparseable fields fall back to defaults and
 /// are reported as warnings rather than failing the read.
 pub fn read_display_config(path: &Path) -> Result<DisplayConfig, ConfigError> {
-    let object = read_config_object(path)?;
+    let (_, object) = read_config_object_with_version(path)?;
     Ok(display_config_from_object(&object))
 }
 
@@ -55,14 +53,83 @@ pub fn read_display_config(path: &Path) -> Result<DisplayConfig, ConfigError> {
 /// through [`update_config`] instead, which checks that nothing else moved in
 /// between.
 pub fn write_config(path: &Path, config: &Config) -> Result<(), ConfigError> {
-    if let Some(parent) = path.parent() {
+    let (_, object) = read_config_object_with_version(path)?;
+    merge_and_write_config(path, object, config)
+}
+
+/// Opens the config file directly so a missing file maps to `Ok(None)` while
+/// permission or directory errors surface as [`ConfigError::Read`] instead of
+/// being hidden behind a `Path::exists` check.
+fn open_config_file(path: &Path) -> Result<Option<fs::File>, ConfigError> {
+    match fs::File::open(path) {
+        Ok(file) => Ok(Some(file)),
+        Err(source) if source.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(source) => Err(ConfigError::Read {
+            path: path.to_path_buf(),
+            source,
+        }),
+    }
+}
+
+fn read_open_file_to_string(file: &mut fs::File, path: &Path) -> Result<String, ConfigError> {
+    let mut contents = String::new();
+    file.read_to_string(&mut contents)
+        .map_err(|source| ConfigError::Read {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    Ok(contents)
+}
+
+fn parse_config_object(contents: &str, path: &Path) -> Result<Map<String, Value>, ConfigError> {
+    let value = serde_json::from_str::<Value>(contents).map_err(|source| ConfigError::Parse {
+        path: path.to_path_buf(),
+        source,
+    })?;
+
+    match value {
+        Value::Object(object) => Ok(object),
+        _ => Err(ConfigError::TopLevelNotObject {
+            path: path.to_path_buf(),
+        }),
+    }
+}
+
+/// Reads the file's version fingerprint and top-level JSON object from a
+/// single open file descriptor, or returns `(ConfigVersion(None), empty)` when
+/// the file does not exist yet.
+fn read_config_object_with_version(
+    path: &Path,
+) -> Result<(ConfigVersion, Map<String, Value>), ConfigError> {
+    let Some(mut file) = open_config_file(path)? else {
+        return Ok((ConfigVersion(None), Map::new()));
+    };
+
+    let metadata = file.metadata().map_err(|source| ConfigError::Read {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let version = ConfigVersion(Some(FileFingerprint::from_metadata(&metadata)));
+    let contents = read_open_file_to_string(&mut file, path)?;
+    let object = parse_config_object(&contents, path)?;
+
+    Ok((version, object))
+}
+
+fn merge_and_write_config(
+    path: &Path,
+    mut object: Map<String, Value>,
+    config: &Config,
+) -> Result<(), ConfigError> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
         fs::create_dir_all(parent).map_err(|source| ConfigError::CreateDir {
             path: parent.to_path_buf(),
             source,
         })?;
     }
 
-    let mut object = read_config_object(path)?;
     let known_values = serde_json::to_value(config).map_err(ConfigError::Serialize)?;
     let known_object = known_values
         .as_object()
@@ -82,32 +149,6 @@ pub fn write_config(path: &Path, config: &Config) -> Result<(), ConfigError> {
         path: path.to_path_buf(),
         source,
     })
-}
-
-/// The config file as a raw JSON object, or an empty one if it does not exist
-/// yet. A non-object top level is rejected outright: merging a write into it
-/// is not defined.
-fn read_config_object(path: &Path) -> Result<Map<String, Value>, ConfigError> {
-    if !path.exists() {
-        return Ok(Map::new());
-    }
-
-    let contents = fs::read_to_string(path).map_err(|source| ConfigError::Read {
-        path: path.to_path_buf(),
-        source,
-    })?;
-
-    let value = serde_json::from_str::<Value>(&contents).map_err(|source| ConfigError::Parse {
-        path: path.to_path_buf(),
-        source,
-    })?;
-
-    match value {
-        Value::Object(object) => Ok(object),
-        _ => Err(ConfigError::TopLevelNotObject {
-            path: path.to_path_buf(),
-        }),
-    }
 }
 
 /// Normalizes `url` through the device boundary before storing it, so the
@@ -184,13 +225,17 @@ pub(super) fn update_config(
     path: &Path,
     apply: impl FnOnce(&mut Config),
 ) -> Result<ConfigUpdate, ConfigError> {
-    let before = config_version(path);
-
-    let object = read_config_object(path)?;
+    let (before, object) = read_config_object_with_version(path)?;
     let (mut config, warnings) = config_from_object_lossy(&object);
     apply(&mut config);
 
-    write_config_if_unchanged(path, &config, &before)?;
+    if config_version(path) != before {
+        return Err(ConfigError::ConcurrentModification {
+            path: path.to_path_buf(),
+        });
+    }
+
+    merge_and_write_config(path, object, &config)?;
     Ok(ConfigUpdate { config, warnings })
 }
 
@@ -209,6 +254,42 @@ pub struct ConfigUpdate {
     pub warnings: Vec<String>,
 }
 
+/// Metadata identity for detecting concurrent edits, including same-length
+/// atomic renames within coarse filesystem `mtime` ticks on Unix.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FileFingerprint {
+    len: u64,
+    modified: Option<SystemTime>,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    ctime: i64,
+    #[cfg(unix)]
+    ctime_nsec: i64,
+}
+
+impl FileFingerprint {
+    fn from_metadata(metadata: &fs::Metadata) -> Self {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+
+        Self {
+            len: metadata.len(),
+            modified: metadata.modified().ok(),
+            #[cfg(unix)]
+            dev: metadata.dev(),
+            #[cfg(unix)]
+            ino: metadata.ino(),
+            #[cfg(unix)]
+            ctime: metadata.ctime(),
+            #[cfg(unix)]
+            ctime_nsec: metadata.ctime_nsec(),
+        }
+    }
+}
+
 /// What the file looked like when it was read, for detecting that somebody
 /// else has written it since.
 ///
@@ -216,7 +297,7 @@ pub struct ConfigUpdate {
 /// compare it only by handing it back, so there is nothing to interpret and
 /// no way to construct a version that did not come from a real observation.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ConfigVersion(Option<(u64, Option<std::time::SystemTime>)>);
+pub struct ConfigVersion(Option<FileFingerprint>);
 
 /// Fingerprints the file as it is now. Take this *before* reading, so the
 /// window being guarded includes the read itself.
@@ -237,25 +318,39 @@ pub fn write_config_if_unchanged(
     config: &Config,
     expected: &ConfigVersion,
 ) -> Result<(), ConfigError> {
-    if config_version(path) != *expected {
+    let Some(mut file) = open_config_file(path)? else {
+        if *expected != ConfigVersion(None) {
+            return Err(ConfigError::ConcurrentModification {
+                path: path.to_path_buf(),
+            });
+        }
+        return merge_and_write_config(path, Map::new(), config);
+    };
+
+    let metadata = file.metadata().map_err(|source| ConfigError::Read {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let current = ConfigVersion(Some(FileFingerprint::from_metadata(&metadata)));
+    if current != *expected {
         return Err(ConfigError::ConcurrentModification {
             path: path.to_path_buf(),
         });
     }
 
-    write_config(path, config)
+    let contents = read_open_file_to_string(&mut file, path)?;
+    let object = parse_config_object(&contents, path)?;
+    merge_and_write_config(path, object, config)
 }
 
 /// What the file looked like, for detecting that somebody else wrote it.
 ///
-/// Size and modification time, which is what is cheaply available on every
-/// platform this ships to. A concurrent write that leaves both unchanged —
-/// same byte count, within the filesystem's timestamp granularity — is not
-/// detected; a real edit by the desktop app changes at least one. A missing or
-/// unreadable file fingerprints as `None`, so a file appearing between the two
-/// calls is caught too.
-fn fingerprint(path: &Path) -> Option<(u64, Option<std::time::SystemTime>)> {
+/// On Unix this pairs size and `mtime` with `(dev, ino, ctime, ctime_nsec)` so
+/// an atomic replacement with identical length inside the same `mtime` tick is
+/// still detected. A missing or unreadable file fingerprints as `None`, so a
+/// file appearing between the two calls is caught too.
+fn fingerprint(path: &Path) -> Option<FileFingerprint> {
     let metadata = fs::metadata(path).ok()?;
 
-    Some((metadata.len(), metadata.modified().ok()))
+    Some(FileFingerprint::from_metadata(&metadata))
 }

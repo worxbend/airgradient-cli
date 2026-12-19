@@ -4,19 +4,24 @@
 //! terminal with a short timeout, applies any finished fetch, and redraws
 //! only when something actually changed.
 
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
-use crate::tui::{
-    app::{LeaderAction, TuiApp},
-    runtime::{
-        RuntimeError,
-        event::{InputMode, RuntimeEvent, apply_hit, input_mode},
-        fetch::{FetchScheduler, MeasureFetchWorker},
-        schedule::{RefreshSchedule, RuntimeClock},
-        terminal::TerminalRuntime,
-        view_events::{EventOutcome, apply_view_event},
+use crate::{
+    device_url::DeviceUrl,
+    refresh_interval::RefreshInterval,
+    tui::{
+        app::{LeaderAction, TuiApp},
+        runtime::{
+            RuntimeError,
+            event::{InputMode, RuntimeEvent, apply_hit, input_mode},
+            fetch::{FetchScheduler, MeasureFetchWorker},
+            history_writer::HistoryWriter,
+            schedule::{RefreshSchedule, RuntimeClock},
+            terminal::TerminalRuntime,
+            view_events::{EventOutcome, apply_view_event},
+        },
+        theme,
     },
-    theme,
 };
 
 /// Upper bound on how long the loop waits for input before checking whether a
@@ -26,12 +31,22 @@ pub(super) const FETCH_RESULT_POLL_INTERVAL: Duration = Duration::from_millis(10
 
 const SPLASH_FRAME_INTERVAL: Duration = Duration::from_millis(50);
 
+/// Startup options threaded into [`run_loop`].
+pub(super) struct LoopConfig<'a> {
+    pub(super) initial_refresh_schedule_interval: Duration,
+    pub(super) priming_event: Option<RuntimeEvent>,
+    pub(super) history_writer: Option<&'a HistoryWriter>,
+}
+
 /// Shows the startup splash for a fixed number of frames using the app's
-/// already-resolved theme. Any keypress skips it immediately; that key is
-/// returned rather than discarded so the caller can feed it into the main
-/// loop as a priming event — pressing `q`/`Esc` during the splash both
+/// already-resolved theme. Any real user keypress skips it immediately; that
+/// key is returned rather than discarded so the caller can feed it into the
+/// main loop as a priming event — pressing `q`/`Esc` during the splash both
 /// dismisses it and quits in the same keystroke, which is what keeps the
 /// single-keypress PTY shutdown tests passing unmodified.
+///
+/// Non-input events (`Ignored` such as focus/key-release/mouse-move, and
+/// `Resize`) do not abort the splash; resizes trigger an immediate redraw.
 pub(super) async fn run_splash<T>(
     terminal: &mut T,
     app: &mut TuiApp,
@@ -45,14 +60,41 @@ where
         app.splash_frame = Some(frame);
         terminal.draw(app)?;
 
-        if terminal.poll_event(SPLASH_FRAME_INTERVAL).await? {
-            priming_event = Some(terminal.read_event(InputMode::Normal).await?);
+        if let Some(event) = poll_splash_frame(terminal, app).await? {
+            priming_event = Some(event);
             break;
         }
     }
 
     app.splash_frame = None;
     Ok(priming_event)
+}
+
+async fn poll_splash_frame<T>(
+    terminal: &mut T,
+    app: &TuiApp,
+) -> Result<Option<RuntimeEvent>, RuntimeError>
+where
+    T: TerminalRuntime,
+{
+    let frame_deadline = Instant::now() + SPLASH_FRAME_INTERVAL;
+
+    loop {
+        let remaining = frame_deadline.saturating_duration_since(Instant::now());
+        if !terminal.poll_event(remaining).await? {
+            return Ok(None);
+        }
+
+        match terminal.read_event(InputMode::Normal).await? {
+            RuntimeEvent::Ignored => {}
+            RuntimeEvent::Resize => terminal.draw(app)?,
+            event => return Ok(Some(event)),
+        }
+
+        if Instant::now() >= frame_deadline {
+            return Ok(None);
+        }
+    }
 }
 
 /// Drives the TUI until the user quits or a terminal/fetch call fails.
@@ -65,8 +107,7 @@ pub(super) async fn run_loop<T, F, C>(
     app: &mut TuiApp,
     fetcher: &mut F,
     clock: &mut C,
-    initial_refresh_schedule_interval: Duration,
-    priming_event: Option<RuntimeEvent>,
+    config: LoopConfig<'_>,
 ) -> Result<(), RuntimeError>
 where
     T: TerminalRuntime,
@@ -78,9 +119,10 @@ where
         app,
         fetcher,
         clock,
-        initial_refresh_schedule_interval,
+        config.initial_refresh_schedule_interval,
+        config.history_writer,
     );
-    let result = loop_context.drive(priming_event).await;
+    let result = loop_context.drive(config.priming_event).await;
     let cancel_result = loop_context.cancel_pending_fetch().await;
 
     match (result, cancel_result) {
@@ -95,10 +137,10 @@ where
 
 /// Everything one run of the loop needs to do its job.
 ///
-/// These six travel together through every step, so they are one thing rather
-/// than six arguments repeated on every signature. Bundling them is also what
+/// These travel together through every step, so they are one thing rather
+/// than repeated arguments on every signature. Bundling them is also what
 /// lets the loop's steps be methods, which is why none of them needs
-/// `#[allow(clippy::too_many_arguments)]` any more.
+/// `#[allow(clippy::too_many_arguments)]`.
 struct LoopContext<'a, T, F, C> {
     terminal: &'a mut T,
     app: &'a mut TuiApp,
@@ -106,6 +148,7 @@ struct LoopContext<'a, T, F, C> {
     clock: &'a mut C,
     fetch_scheduler: FetchScheduler,
     schedule: RefreshSchedule,
+    history_writer: Option<&'a HistoryWriter>,
 }
 
 impl<'a, T, F, C> LoopContext<'a, T, F, C>
@@ -120,6 +163,7 @@ where
         fetcher: &'a mut F,
         clock: &'a mut C,
         initial_refresh_schedule_interval: Duration,
+        history_writer: Option<&'a HistoryWriter>,
     ) -> Self {
         let next_at = clock.now() + initial_refresh_schedule_interval;
 
@@ -133,6 +177,7 @@ where
                 interval: initial_refresh_schedule_interval,
                 next_at,
             },
+            history_writer,
         }
     }
 
@@ -142,17 +187,18 @@ where
         self.start_refresh_if_configured().await?;
         self.draw()?;
 
-        // The interval the schedule was last told about. Compared against,
-        // rather than assigned from, `app.refresh_interval` every iteration,
-        // because the two are allowed to differ at startup: tests hand the loop
-        // a short schedule interval while the app still displays the configured
-        // one.
+        // The interval and URL the scheduler was last told about. Compared
+        // against, rather than assigned from, `app` every iteration, because
+        // the schedule interval is allowed to differ at startup (tests hand
+        // the loop a short schedule interval while the app displays the
+        // configured one).
         let mut scheduled_app_interval = self.app.refresh_interval;
+        let mut scheduled_url = self.app.configured_url.clone();
 
         loop {
             if self
                 .fetch_scheduler
-                .apply_ready_results(self.app, self.fetcher)
+                .apply_ready_results(self.app, self.fetcher, self.history_writer)
                 .await?
             {
                 self.draw()?;
@@ -195,20 +241,42 @@ where
                     break;
                 }
 
-                // Any event may have changed the app's interval — the `+`/`-`
-                // keys, `:refresh N` in the command palette, or Save & Close in
-                // the config editor. Each of those used to only update what the
-                // status line displays, leaving the loop polling on the old
-                // cadence, so the interval is adopted here once for all of them.
-                if self.app.refresh_interval != scheduled_app_interval {
-                    scheduled_app_interval = self.app.refresh_interval;
-                    self.schedule.interval = scheduled_app_interval.as_duration();
-                    let now = self.clock.now();
-                    self.schedule.restart_from(now);
-                }
+                self.reconcile_config_changes(&mut scheduled_app_interval, &mut scheduled_url)
+                    .await?;
             }
 
             self.refresh_if_due().await?;
+        }
+
+        Ok(())
+    }
+
+    /// Adopts refresh-interval and configured-URL mutations made by any event
+    /// (`+`/`-`, command palette `:refresh`/`:url`, or Config Editor Save &
+    /// Close). Changing or clearing the URL cancels any in-flight request for
+    /// the old device immediately, resets the schedule, and starts a fresh
+    /// fetch right away when a new URL is present.
+    async fn reconcile_config_changes(
+        &mut self,
+        scheduled_app_interval: &mut RefreshInterval,
+        scheduled_url: &mut Option<DeviceUrl>,
+    ) -> Result<(), RuntimeError> {
+        if self.app.refresh_interval != *scheduled_app_interval {
+            *scheduled_app_interval = self.app.refresh_interval;
+            self.schedule.interval = scheduled_app_interval.as_duration();
+            let now = self.clock.now();
+            self.schedule.restart_from(now);
+        }
+
+        if self.app.configured_url != *scheduled_url {
+            self.cancel_pending_fetch().await?;
+            *scheduled_url = self.app.configured_url.clone();
+            let now = self.clock.now();
+            self.schedule.restart_from(now);
+            if scheduled_url.is_some() {
+                self.start_refresh_if_configured().await?;
+            }
+            self.draw()?;
         }
 
         Ok(())
@@ -304,7 +372,7 @@ where
 
         self.fetch_scheduler.request_refresh(self.app, self.fetcher);
         self.fetch_scheduler
-            .apply_ready_results(self.app, self.fetcher)
+            .apply_ready_results(self.app, self.fetcher, self.history_writer)
             .await?;
         Ok(())
     }

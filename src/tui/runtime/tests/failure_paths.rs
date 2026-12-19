@@ -188,7 +188,7 @@ async fn stale_completion_after_cancellation_does_not_mutate_app() {
 
     assert!(
         !scheduler
-            .apply_ready_results(&mut app, &mut fetcher)
+            .apply_ready_results(&mut app, &mut fetcher, None)
             .await
             .expect("stale completion drain should not fail")
     );
@@ -430,8 +430,11 @@ async fn splash_failure_still_restores_the_terminal() {
         &mut terminal,
         &mut app,
         &mut fetcher,
-        Duration::from_secs(30),
-        true,
+        AdapterRunOptions {
+            refresh_schedule_interval: Duration::from_secs(30),
+            show_splash: true,
+            history_writer: None,
+        },
     )
     .await
     .expect_err("splash draw failure should be returned");

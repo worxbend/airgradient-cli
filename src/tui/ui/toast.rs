@@ -12,18 +12,38 @@ use ratatui::{
     widgets::{Clear, Padding, Paragraph, Wrap},
 };
 
-use crate::tui::{
-    app::{AirAlert, AlertKind, TuiApp},
-    theme::{Theme, VisualState},
-    ui::components,
+use crate::{
+    terminal_text::sanitize_terminal_text,
+    tui::{
+        app::{AirAlert, AlertKind, TuiApp},
+        theme::{Theme, VisualState},
+        ui::{components, hit::HitMap},
+    },
 };
 
-pub(super) fn render_alert(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
+struct Notification<'a> {
+    theme: Theme,
+    label: &'a str,
+    message: &'a str,
+    state: VisualState,
+}
+
+pub(super) fn render_alert(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, hits: &mut HitMap) {
     let Some(alert) = app.current_alert() else {
         return;
     };
     let (state, label) = alert_presentation(alert);
-    render_notification(frame, area, app.theme, label, &alert.message, state);
+    render_notification(
+        frame,
+        area,
+        Notification {
+            theme: app.theme,
+            label,
+            message: &alert.message,
+            state,
+        },
+        hits,
+    );
 }
 
 /// A reusable, stateless notification surface; severity is textual as well as
@@ -31,16 +51,24 @@ pub(super) fn render_alert(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
 fn render_notification(
     frame: &mut Frame<'_>,
     area: Rect,
-    theme: Theme,
-    label: &str,
-    message: &str,
-    state: VisualState,
+    notification: Notification<'_>,
+    hits: &mut HitMap,
 ) {
     if area.is_empty() {
         return;
     }
+    let Notification {
+        theme,
+        label,
+        message,
+        state,
+    } = notification;
+    let message = sanitize_terminal_text(message);
     let margin = u16::from(area.width >= 36 && area.height >= 10);
-    let width = (Line::raw(message).width().saturating_add(4).clamp(30, 58) as u16)
+    let width = (Line::raw(message.as_ref())
+        .width()
+        .saturating_add(4)
+        .clamp(30, 58) as u16)
         .min(area.width.saturating_sub(margin * 2));
     let height = 7.min(area.height.saturating_sub(margin * 2));
     let popup = Rect::new(
@@ -51,9 +79,10 @@ fn render_notification(
     );
 
     frame.render_widget(Clear, popup);
+    hits.block(popup);
     if width < 8 || height < 4 {
         frame.render_widget(
-            Paragraph::new(message)
+            Paragraph::new(message.as_ref())
                 .style(theme.raised_style().patch(theme.state_style(state)))
                 .wrap(Wrap { trim: true }),
             popup,
@@ -85,7 +114,7 @@ fn render_notification(
         inner.height.saturating_sub(1 + gap),
     );
     frame.render_widget(
-        Paragraph::new(message)
+        Paragraph::new(message.as_ref())
             .style(theme.raised_style())
             .wrap(Wrap { trim: true }),
         message_area,
@@ -155,13 +184,17 @@ mod tests {
                                 .style(theme.page_style()),
                             frame.area(),
                         );
+                        let mut hits = HitMap::default();
                         render_notification(
                             frame,
                             frame.area(),
-                            *theme,
-                            "NOTICE",
-                            "PM2.5 is Unhealthy - 58.2 ug/m3",
-                            state,
+                            Notification {
+                                theme: *theme,
+                                label: "NOTICE",
+                                message: "PM2.5 is Unhealthy - 58.2 ug/m3",
+                                state,
+                            },
+                            &mut hits,
                         );
                     })
                     .unwrap();
@@ -189,15 +222,19 @@ mod tests {
     fn messages_wrap_and_tiny_notifications_do_not_panic() {
         for (width, height) in [(1, 1), (7, 3), (18, 5), (36, 20)] {
             let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            let mut hits = HitMap::default();
             terminal
                 .draw(|frame| {
                     render_notification(
                         frame,
                         frame.area(),
-                        Theme::default_theme(),
-                        "RECOVERED",
-                        "CO2 back to Good - 420 ppm",
-                        VisualState::Success,
+                        Notification {
+                            theme: Theme::default_theme(),
+                            label: "RECOVERED",
+                            message: "CO2 back to Good - 420 ppm",
+                            state: VisualState::Success,
+                        },
+                        &mut hits,
                     )
                 })
                 .unwrap();

@@ -131,4 +131,30 @@ mod tests {
         );
         assert_eq!(output["metrics"][1]["trend"], "stable");
     }
+
+    #[test]
+    fn renders_non_finite_values_as_null_with_unknown_status_and_trend() {
+        let previous = SensorSnapshot {
+            aqi: Some(42.0),
+            co2: Some(650.0),
+            ..SensorSnapshot::default()
+        };
+
+        for non_finite in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let current = SensorSnapshot {
+                aqi: Some(non_finite),
+                co2: Some(non_finite),
+                ..SensorSnapshot::default()
+            };
+
+            let output = render_value(&current, Some(&previous), OutputMetadata::default());
+
+            for index in [0, 1] {
+                assert_eq!(output["metrics"][index]["value"], Value::Null);
+                assert_eq!(output["metrics"][index]["formatted_value"], Value::Null);
+                assert_eq!(output["metrics"][index]["status"], "unknown");
+                assert_eq!(output["metrics"][index]["trend"], "unknown");
+            }
+        }
+    }
 }

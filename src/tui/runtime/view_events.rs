@@ -31,8 +31,13 @@ pub(super) enum EventOutcome {
 /// `app.view` inside eleven of its arms, so adding a view meant finding and
 /// editing all eleven.
 pub(super) fn apply_view_event(event: RuntimeEvent, app: &mut TuiApp) -> EventOutcome {
-    // Any other key breaks a half-typed `g` prefix, exactly as in vim.
-    let had_pending_g = std::mem::take(&mut app.pending_g);
+    // Non-input events (resizes, key releases, focus changes) must not cancel a
+    // half-typed `g` prefix.
+    let had_pending_g = if matches!(event, RuntimeEvent::Resize | RuntimeEvent::Ignored) {
+        app.pending_g
+    } else {
+        std::mem::take(&mut app.pending_g)
+    };
 
     if let Some(outcome) = apply_global_event(event, app, had_pending_g) {
         return outcome;
@@ -111,6 +116,7 @@ fn apply_global_event(
             app.pending_g = true;
             Some(EventOutcome::Unchanged)
         }
+        RuntimeEvent::Resize => Some(EventOutcome::Redraw),
         RuntimeEvent::Ignored => Some(EventOutcome::Unchanged),
         // Handled by `LoopContext::handle_event`, which needs the clock, the
         // scheduler, and the terminal's hit map.

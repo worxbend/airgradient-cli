@@ -29,7 +29,7 @@ use std::{
 };
 
 pub use alerts::{AirAlert, AlertKind};
-pub use leader::{LEADER_BINDINGS, LeaderAction, LeaderBinding};
+pub use leader::{LEADER_BINDINGS, LeaderAction, LeaderBinding, LeaderSection};
 pub use palette::{PaletteMessage, PaletteMessageKind};
 
 use crate::{
@@ -135,6 +135,9 @@ pub struct TuiApp {
     /// Last palette result (message, is_error), shown until the next submit.
     pub palette_message: Option<PaletteMessage>,
 
+    /// Theme active before the config editor opened, restored if the editor is
+    /// cancelled with Esc after picking a theme for the draft.
+    config_editor_theme_origin: Option<Theme>,
     /// Working copy of `Config` edited by the config editor, persisted only
     /// on "Save & Close" — everything else in this view previews live but
     /// discards on Esc.
@@ -206,6 +209,7 @@ impl TuiApp {
             palette_input: String::new(),
             palette_message: None,
 
+            config_editor_theme_origin: None,
             config_draft: Config::default(),
             config_draft_version: None,
             config_editor_cursor: ListCursor::default(),
@@ -342,4 +346,18 @@ impl TuiApp {
             None => metrics(&SensorSnapshot::default(), None),
         }
     }
+}
+
+/// Formats an error together with its full `source()` chain for TUI surfaces,
+/// which do not have a CLI `-v` flag to reveal underlying causes.
+pub(crate) fn format_error_chain(error: &dyn std::error::Error) -> String {
+    use std::fmt::Write;
+
+    let mut message = error.to_string();
+    let mut current = error.source();
+    while let Some(source) = current {
+        let _ = write!(message, ": {source}");
+        current = source.source();
+    }
+    message
 }

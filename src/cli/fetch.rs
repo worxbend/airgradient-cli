@@ -1,55 +1,106 @@
-//! One fetch, then one of the one-shot renderers.
+//! One-shot fetch execution, history recording, and Waybar fallback rendering.
 //!
-//! Waybar is the odd exit: a failed fetch still prints JSON and returns `Ok`,
-//! because Waybar clears the module when the process exits non-zero. The cause
-//! goes to stderr. Text and JSON keep the error as `Err` so the process exits 1.
+//! Waybar is the odd exit: a failed fetch still prints one compact JSON object
+//! and returns `Ok(())`, because Waybar clears the module when the process
+//! exits non-zero. The cause goes to stderr. Only genuine device-poll failures
+//! fall back to a stale cached reading; local configuration or flag errors
+//! always render `offline`. Text and JSON keep errors as `Err` so the process
+//! exits 1.
 
-use std::io::{self, IsTerminal};
-use std::time::{Instant, SystemTime};
+use std::{
+    io::{self, IsTerminal},
+    path::Path,
+    time::{Duration, Instant, SystemTime},
+};
 
-use crate::device_url::DeviceUrl;
-use crate::output::OutputMetadata;
-use crate::sensors;
+use crate::{
+    config,
+    device::{self, DeviceError},
+    device_url::DeviceUrl,
+    history,
+    output::{
+        OutputMetadata,
+        waybar::{self, StaleContext, WaybarTemplate},
+    },
+    sensors,
+    terminal_text::sanitize_terminal_text,
+};
 
 use super::{
-    Cli, CliError, OneShotFormat, config_path, effective_config, history_path, record_reading,
-    required_server_url,
+    CliError, env,
+    resolve::{FetchAction, OneShotFormat},
 };
 
 struct FetchedReading {
     snapshot: sensors::SensorSnapshot,
     previous: Option<sensors::SensorSnapshot>,
     device_url: DeviceUrl,
-    fetch_duration: std::time::Duration,
+    fetch_duration: Duration,
 }
 
-pub(super) async fn run_fetch(
-    cli: &Cli,
-    format: OneShotFormat,
-    fetch_settings: crate::device::FetchSettings,
-) -> Result<(), CliError> {
-    let waybar_format = super::waybar_format_template(cli)?;
-    match fetch_reading(cli, fetch_settings).await {
-        Ok(fetched) => render_fetched(cli, format, &fetched, waybar_format),
-        Err(error) if format == OneShotFormat::Waybar => waybar_failure(&error, waybar_format),
-        Err(error) => Err(error),
+struct FetchFailure {
+    error: CliError,
+    device_url: Option<DeviceUrl>,
+}
+
+impl FetchFailure {
+    fn without_url(error: CliError) -> Self {
+        Self {
+            error,
+            device_url: None,
+        }
+    }
+
+    fn with_url(error: CliError, device_url: DeviceUrl) -> Self {
+        Self {
+            error,
+            device_url: Some(device_url),
+        }
     }
 }
 
-async fn fetch_reading(
-    cli: &Cli,
-    fetch_settings: crate::device::FetchSettings,
-) -> Result<FetchedReading, CliError> {
-    let path = config_path(cli)?;
-    let config = effective_config(&path, cli)?;
-    let device_url = required_server_url(&config)?;
-    let client = fetch_settings.client()?;
+pub(super) struct CachedReading<'a> {
+    pub reading: &'a history::Reading,
+    pub now: SystemTime,
+}
+
+pub(super) async fn run_fetch(action: FetchAction) -> Result<(), CliError> {
+    match fetch_reading(&action).await {
+        Ok(fetched) => render_fetched(&action.format, &fetched),
+        Err(failure) => match &action.format {
+            OneShotFormat::Waybar { template } => {
+                waybar_failure(
+                    &failure.error,
+                    failure.device_url.as_ref(),
+                    template.as_ref(),
+                );
+                Ok(())
+            }
+            OneShotFormat::Text { .. } | OneShotFormat::Json => Err(failure.error),
+        },
+    }
+}
+
+async fn fetch_reading(action: &FetchAction) -> Result<FetchedReading, FetchFailure> {
+    let fetch_settings = env::fetch_settings().map_err(FetchFailure::without_url)?;
+    let device_url = resolve_device_url(
+        action.url_override.as_deref(),
+        action.config_path.as_deref(),
+    )
+    .map_err(FetchFailure::without_url)?;
+    let client = match fetch_settings.client() {
+        Ok(client) => client,
+        Err(error) => return Err(FetchFailure::with_url(error.into(), device_url)),
+    };
 
     let started = Instant::now();
-    let payload = crate::device::fetch_current_measures_with_client(&client, &device_url).await?;
+    let payload = match device::fetch_current_measures_with_client(&client, &device_url).await {
+        Ok(payload) => payload,
+        Err(error) => return Err(FetchFailure::with_url(error.into(), device_url)),
+    };
     let fetch_duration = started.elapsed();
     let snapshot = sensors::parse_snapshot(&payload);
-    let previous = record_reading(&snapshot).map(|reading| reading.snapshot);
+    let previous = record_for_format(&snapshot, &action.format);
 
     Ok(FetchedReading {
         snapshot,
@@ -59,12 +110,22 @@ async fn fetch_reading(
     })
 }
 
-fn render_fetched(
-    cli: &Cli,
-    format: OneShotFormat,
-    fetched: &FetchedReading,
-    waybar_format: Option<&str>,
-) -> Result<(), CliError> {
+/// Resolves the device address to poll, short-circuiting `--url` without
+/// touching `config.json` or parsing the URL twice.
+pub(super) fn resolve_device_url(
+    url_override: Option<&str>,
+    config_override: Option<&Path>,
+) -> Result<DeviceUrl, CliError> {
+    if let Some(url) = url_override {
+        return Ok(DeviceUrl::parse(url)?);
+    }
+
+    let path = config::resolve_config_path(config_override)?;
+    let config = config::read_config(&path)?;
+    config.device_url()?.ok_or(CliError::MissingServerUrl)
+}
+
+fn render_fetched(format: &OneShotFormat, fetched: &FetchedReading) -> Result<(), CliError> {
     let metadata = OutputMetadata {
         device_url: Some(fetched.device_url.as_str()),
         last_update: None,
@@ -79,21 +140,17 @@ fn render_fetched(
                 crate::output::json::render_pretty(&fetched.snapshot, previous, metadata)?
             );
         }
-        OneShotFormat::Text => {
-            let no_color = cli.no_color || !io::stdout().is_terminal();
+        OneShotFormat::Text { no_color } => {
+            let no_color = *no_color || !io::stdout().is_terminal();
             print!(
                 "{}",
                 crate::output::text::render(&fetched.snapshot, previous, metadata, no_color)
             );
         }
-        OneShotFormat::Waybar => {
+        OneShotFormat::Waybar { template } => {
             println!(
                 "{}",
-                crate::output::waybar::render_live_formatted(
-                    &fetched.snapshot,
-                    metadata,
-                    waybar_format,
-                )?
+                waybar::render_live_with_template(&fetched.snapshot, metadata, template.as_ref())
             );
         }
     }
@@ -101,40 +158,115 @@ fn render_fetched(
     Ok(())
 }
 
-pub(super) fn waybar_failure(
+fn waybar_failure(
     error: &CliError,
-    waybar_format: Option<&str>,
-) -> Result<(), CliError> {
-    eprintln!("error: {error}");
-    let json = if shows_cached_reading(error) {
-        match latest_reading() {
-            Some(reading) => {
-                let age =
-                    crate::output::waybar::format_reading_age(reading.at(), SystemTime::now());
-                crate::output::waybar::render_stale_formatted(
-                    &reading.snapshot,
-                    OutputMetadata::default(),
-                    &error.to_string(),
-                    &age,
-                    waybar_format,
-                )?
-            }
-            None => crate::output::waybar::render_offline(&error.to_string()),
-        }
-    } else {
-        crate::output::waybar::render_offline(&error.to_string())
-    };
+    device_url: Option<&DeviceUrl>,
+    template: Option<&WaybarTemplate>,
+) {
+    eprintln!("error: {}", sanitize_terminal_text(&error.to_string()));
+    let cached = shows_cached_reading(error).then(latest_reading).flatten();
+    let json = render_waybar_failure(
+        error,
+        device_url,
+        template,
+        cached.as_ref().map(|reading| CachedReading {
+            reading,
+            now: SystemTime::now(),
+        }),
+    );
     println!("{json}");
-    Ok(())
 }
 
-/// A missing URL is "not configured", not "the device missed a poll".
-/// An old reading must not keep looking like the bar's current device.
-fn shows_cached_reading(error: &CliError) -> bool {
-    !matches!(error, CliError::MissingServerUrl)
+pub(super) fn render_waybar_failure(
+    error: &CliError,
+    device_url: Option<&DeviceUrl>,
+    template: Option<&WaybarTemplate>,
+    cached: Option<CachedReading<'_>>,
+) -> String {
+    let error_text = error.to_string();
+    let Some(cached) = cached.filter(|_| shows_cached_reading(error)) else {
+        return waybar::render_offline(&error_text);
+    };
+
+    let age = waybar::format_reading_age(cached.reading.at(), cached.now);
+    let metadata = OutputMetadata {
+        device_url: device_url.map(DeviceUrl::as_str),
+        last_update: None,
+        fetch_duration: None,
+    };
+    waybar::render_stale_with_template(
+        &cached.reading.snapshot,
+        metadata,
+        StaleContext {
+            error: &error_text,
+            age: &age,
+        },
+        template,
+    )
 }
 
-fn latest_reading() -> Option<crate::history::Reading> {
-    let path = history_path()?;
-    crate::history::load_recent(&path, 1).ok()?.pop()
+/// Only device-poll failures fall back to the last recorded reading.
+///
+/// Local setup or configuration errors (missing URL, invalid `--url`, corrupt
+/// config, invalid timeout override, HTTP client build failure) must render
+/// `offline` rather than disguising a misconfiguration behind stale history.
+pub(super) fn shows_cached_reading(error: &CliError) -> bool {
+    matches!(
+        error,
+        CliError::Device(
+            DeviceError::Request { .. }
+                | DeviceError::NonSuccessStatus { .. }
+                | DeviceError::ResponseTooLarge { .. }
+                | DeviceError::JsonParse { .. }
+        )
+    )
+}
+
+/// Records a one-shot reading alongside the dashboard's history so polled runs
+/// feed the chart too, returning the prior reading only for formats that render
+/// trends (`Text` and `Json`).
+///
+/// Waybar never renders trends, so it appends directly without parsing
+/// `history.jsonl` on every poll. Best-effort and silent throughout: an
+/// unwritable history must never fail a successful reading.
+fn record_for_format(
+    snapshot: &sensors::SensorSnapshot,
+    format: &OneShotFormat,
+) -> Option<sensors::SensorSnapshot> {
+    let path = env::recording_path()?;
+    record_at(&path, snapshot, format)
+}
+
+pub(super) fn record_at(
+    path: &Path,
+    snapshot: &sensors::SensorSnapshot,
+    format: &OneShotFormat,
+) -> Option<sensors::SensorSnapshot> {
+    match format {
+        OneShotFormat::Text { .. } | OneShotFormat::Json => {
+            // Read before appending, or the "previous" reading would be this one.
+            let previous = history::load_recent(path, 1)
+                .ok()
+                .and_then(|mut readings| readings.pop())
+                .map(|reading| reading.snapshot);
+            append_reading(path, snapshot);
+            previous
+        }
+        OneShotFormat::Waybar { .. } => {
+            append_reading(path, snapshot);
+            None
+        }
+    }
+}
+
+fn append_reading(path: &Path, snapshot: &sensors::SensorSnapshot) {
+    let _ = history::append(
+        path,
+        &history::Reading::new(SystemTime::now(), snapshot.clone()),
+    );
+}
+
+fn latest_reading() -> Option<history::Reading> {
+    let path = env::history_path()?;
+    history::load_recent(&path, 1).ok()?.pop()
 }

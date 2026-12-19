@@ -194,17 +194,17 @@ pub fn draw_with_hits_at(frame: &mut Frame<'_>, app: &TuiApp, hits: &mut HitMap,
     match app.view {
         View::ThemeSettings => {
             settings::render_theme_settings(frame, area, app, hits);
-            toast::render_alert(frame, area, app);
+            toast::render_alert(frame, area, app, hits);
             return;
         }
         View::ConfigEditor => {
             settings::render_config_editor(frame, area, app, hits);
-            toast::render_alert(frame, area, app);
+            toast::render_alert(frame, area, app, hits);
             return;
         }
         View::History => {
             chart::render_history(frame, area, app, hits, now);
-            toast::render_alert(frame, area, app);
+            toast::render_alert(frame, area, app, hits);
             return;
         }
         View::CommandPalette | View::Dashboard => {}
@@ -222,7 +222,7 @@ pub fn draw_with_hits_at(frame: &mut Frame<'_>, app: &TuiApp, hits: &mut HitMap,
         leader::render_leader_popup(frame, area, app);
     }
 
-    toast::render_alert(frame, area, app);
+    toast::render_alert(frame, area, app, hits);
 }
 
 /// Dashboard bands keep their geometry while dialogs float above the readings.

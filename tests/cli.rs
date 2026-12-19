@@ -1209,6 +1209,11 @@ fn waybar_failed_fetch_shows_the_previous_reading_without_recording_the_failure(
     let text = json["text"].as_str().expect("text");
     assert!(text.contains("CO2 612 ppm"), "{text}");
     assert!(text.contains("stale"), "{text}");
+    let tooltip = json["tooltip"].as_str().expect("tooltip");
+    assert!(
+        tooltip.contains(&format!("{}/", server.uri())),
+        "stale tooltip should include the resolved device URL, got: {tooltip}"
+    );
     let class = json["class"].as_array().expect("stale class is an array");
     assert!(
         class.iter().any(|item| item == "stale"),
@@ -1387,6 +1392,468 @@ fn opting_out_of_history_leaves_the_trend_empty() {
         assert_eq!(
             co2["trend"], "unknown",
             "with nothing recorded there is nothing to compare against"
+        );
+    }
+}
+
+#[test]
+fn config_show_sanitizes_escape_sequences_on_stderr_without_changing_json_stdout() {
+    let dir = tempdir().expect("tempdir should be created");
+    let config_path = dir.path().join("config.json");
+    let raw_url = "ftp://\x1b]52;c;SGVsbG8=\x07\x1b[31mbad-host";
+    fs::write(
+        &config_path,
+        serde_json::json!({ "server_url": raw_url }).to_string(),
+    )
+    .expect("config should write");
+
+    let output = cli()
+        .args(["--config", path_str(&config_path), "config", "show"])
+        .assert()
+        .success();
+
+    let stderr = String::from_utf8(output.get_output().stderr.clone()).expect("stderr utf8");
+    let stdout = String::from_utf8(output.get_output().stdout.clone()).expect("stdout utf8");
+
+    assert!(stderr.contains("warning:"), "{stderr}");
+    assert!(
+        !stderr.contains('\x1b') && !stderr.contains('\x07') && !stderr.contains("SGVsbG8="),
+        "stderr leaked escape sequence: {stderr:?}"
+    );
+    let parsed: Value = serde_json::from_str(&stdout).expect("stdout must remain valid JSON");
+    assert_eq!(parsed["server_url"], raw_url);
+}
+
+#[test]
+fn cli_error_stderr_sanitizes_escape_sequences() {
+    let output = cli()
+        .args([
+            "--url",
+            "http://\x1b]52;c;SGVsbG8=\x07\x1b[31mbad-host",
+            "fetch",
+        ])
+        .assert()
+        .failure();
+
+    let stderr = String::from_utf8(output.get_output().stderr.clone()).expect("stderr utf8");
+    assert!(stderr.starts_with("error:"), "{stderr}");
+    assert!(
+        !stderr.contains('\x1b') && !stderr.contains('\x07') && !stderr.contains("SGVsbG8="),
+        "stderr leaked escape sequence: {stderr:?}"
+    );
+}
+
+#[test]
+fn explicit_url_fetch_succeeds_without_home_or_xdg_config_home_and_with_malformed_config() {
+    let runtime = tokio::runtime::Runtime::new().expect("runtime should start");
+    let server = mock_device(&runtime);
+
+    // No HOME and no XDG_CONFIG_HOME: explicit `--url` must not try to resolve
+    // a default config directory.
+    cli()
+        .env_remove("HOME")
+        .env_remove("XDG_CONFIG_HOME")
+        .args(["--url", &server.uri(), "--json"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("\"co2\": 612.0"));
+
+    // Corrupt `config.json` at `--config`: explicit `--url` must not read it.
+    let dir = tempdir().expect("tempdir should be created");
+    let corrupt_config = dir.path().join("config.json");
+    fs::write(&corrupt_config, "{ not valid json").expect("corrupt config should write");
+
+    cli()
+        .args([
+            "--config",
+            path_str(&corrupt_config),
+            "--url",
+            &server.uri(),
+            "--waybar",
+        ])
+        .assert()
+        .success()
+        .stderr("")
+        .stdout(predicate::str::contains("CO2 612 ppm"));
+}
+
+#[test]
+fn non_network_commands_ignore_invalid_fetch_timeout_env() {
+    let dir = tempdir().expect("tempdir should be created");
+    let config_path = dir.path().join("config.json");
+
+    cli()
+        .env("AIRGRADIENT_CLI_FETCH_TIMEOUT_MS", "not-a-number")
+        .args(["themes"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("default"));
+
+    cli()
+        .env("AIRGRADIENT_CLI_FETCH_TIMEOUT_MS", "not-a-number")
+        .args(["--config", path_str(&config_path), "config", "path"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(path_str(&config_path)));
+
+    cli()
+        .env("AIRGRADIENT_CLI_FETCH_TIMEOUT_MS", "not-a-number")
+        .args(["--config", path_str(&config_path), "config", "show"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("\"theme\": \"default\""));
+}
+
+#[test]
+fn waybar_non_poll_errors_stay_offline_even_when_history_exists() {
+    let runtime = tokio::runtime::Runtime::new().expect("runtime should start");
+    let data_home = tempdir().expect("temp dir");
+    let server = mock_device(&runtime);
+
+    // Seed history with a successful reading first.
+    cli_recording_history(data_home.path())
+        .args(["--url", &server.uri(), "--waybar"])
+        .assert()
+        .success();
+
+    // Invalid `--url` must render `offline`, not stale cached data.
+    let mut bad_url = cli_recording_history(data_home.path());
+    bad_url.args(["--url", "http://[::1", "--waybar"]);
+    assert_waybar_offline(bad_url, "invalid device URL");
+
+    // Corrupt `--config` must render `offline`, not stale cached data.
+    let dir = tempdir().expect("tempdir should be created");
+    let corrupt_config = dir.path().join("config.json");
+    fs::write(&corrupt_config, "{ not valid json").expect("corrupt config should write");
+    let mut bad_config = cli_recording_history(data_home.path());
+    bad_config.args(["--config", path_str(&corrupt_config), "--waybar"]);
+    assert_waybar_offline(bad_config, "failed to parse config");
+
+    // Invalid timeout env override must render `offline`, not stale cached data.
+    let mut bad_timeout = cli_recording_history(data_home.path());
+    bad_timeout
+        .env("AIRGRADIENT_CLI_FETCH_TIMEOUT_MS", "bogus")
+        .args(["--url", &server.uri(), "--waybar"]);
+    assert_waybar_offline(bad_timeout, "invalid fetch timeout override");
+}
+
+#[test]
+fn waybar_mode_conflict_is_reported_before_invalid_waybar_format() {
+    let dir = tempdir().expect("tempdir should be created");
+    let config_path = dir.path().join("config.json");
+
+    cli()
+        .args([
+            "--config",
+            path_str(&config_path),
+            "--waybar",
+            "--waybar-format",
+            "{nope}",
+            "config",
+            "show",
+        ])
+        .assert()
+        .failure()
+        .stdout("")
+        .stderr(predicate::str::contains(
+            "`--waybar` only applies to one-shot fetch output",
+        ));
+
+    cli()
+        .args(["--tui", "--waybar", "--waybar-format", "{nope}"])
+        .assert()
+        .failure()
+        .stdout("")
+        .stderr(predicate::str::contains("`--tui` does not support it"));
+}
+
+#[test]
+fn unwritable_xdg_data_home_keeps_one_shot_fetches_succeeding() {
+    let runtime = tokio::runtime::Runtime::new().expect("runtime should start");
+    let server = mock_device(&runtime);
+    let dir = tempdir().expect("tempdir should be created");
+    // A regular file where `XDG_DATA_HOME` expects a directory guarantees
+    // history directory creation / append fails on every Unix/Windows setup
+    // without relying on root-insensitive chmod bits.
+    let blocker = dir.path().join("not-a-directory");
+    fs::write(&blocker, "blocker").expect("blocker file should write");
+
+    cli_recording_history(&blocker)
+        .args(["--url", &server.uri(), "--no-color"])
+        .assert()
+        .success()
+        .stderr("")
+        .stdout(predicate::str::contains("AQI"));
+
+    let json_run = cli_recording_history(&blocker)
+        .args(["--url", &server.uri(), "--json"])
+        .assert()
+        .success()
+        .stderr("");
+    let json: Value =
+        serde_json::from_slice(&json_run.get_output().stdout).expect("stdout should be JSON");
+    assert_eq!(json["snapshot"]["co2"], 612.0);
+
+    let waybar_run = cli_recording_history(&blocker)
+        .args(["--url", &server.uri(), "--waybar"])
+        .assert()
+        .success()
+        .stderr("");
+    let waybar: Value =
+        serde_json::from_slice(&waybar_run.get_output().stdout).expect("stdout should be JSON");
+    assert!(
+        waybar["text"]
+            .as_str()
+            .expect("text")
+            .contains("CO2 612 ppm"),
+        "{waybar}"
+    );
+}
+
+#[test]
+fn waybar_503_recovers_from_truncated_history_and_goes_offline_on_all_corrupt_history() {
+    let runtime = tokio::runtime::Runtime::new().expect("runtime should start");
+    let ok_server = mock_device(&runtime);
+    let failing_server = runtime.block_on(async {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/measures/current"))
+            .respond_with(ResponseTemplate::new(503))
+            .mount(&server)
+            .await;
+        server
+    });
+
+    // Partially corrupt: one valid recorded line followed by a crash-truncated line.
+    let partial_data_home = tempdir().expect("temp dir");
+    cli_recording_history(partial_data_home.path())
+        .args(["--url", &ok_server.uri(), "--waybar"])
+        .assert()
+        .success();
+    let history_path = partial_data_home
+        .path()
+        .join("airgradient-cli")
+        .join("history.jsonl");
+    let mut contents = fs::read_to_string(&history_path).expect("history should exist");
+    contents.push_str(r#"{"at_unix_secs":1700000030,"snapshot":{"co2":"#);
+    fs::write(&history_path, contents).expect("truncated line should write");
+
+    let recovered = cli_recording_history(partial_data_home.path())
+        .args(["--url", &failing_server.uri(), "--waybar"])
+        .assert()
+        .success();
+    let stdout = String::from_utf8(recovered.get_output().stdout.clone()).expect("stdout utf8");
+    let stderr = String::from_utf8(recovered.get_output().stderr.clone()).expect("stderr utf8");
+    assert!(stderr.contains("non-success status 503"), "{stderr}");
+    let json: Value = serde_json::from_str(stdout.trim()).expect("stdout should be JSON");
+    let text = json["text"].as_str().expect("text");
+    assert!(text.contains("CO2 612 ppm"), "{text}");
+    assert!(text.contains("stale"), "{text}");
+    let class = json["class"].as_array().expect("stale class array");
+    assert!(class.iter().any(|item| item == "stale"), "{class:?}");
+
+    // All corrupt: no parseable line remains, so Waybar falls back to offline.
+    let corrupt_data_home = tempdir().expect("temp dir");
+    let corrupt_dir = corrupt_data_home.path().join("airgradient-cli");
+    fs::create_dir_all(&corrupt_dir).expect("history dir should be created");
+    fs::write(
+        corrupt_dir.join("history.jsonl"),
+        "not json at all\n{\"at_unix_secs\":\n",
+    )
+    .expect("corrupt history should write");
+
+    let mut all_corrupt = cli_recording_history(corrupt_data_home.path());
+    all_corrupt.args(["--url", &failing_server.uri(), "--waybar"]);
+    assert_waybar_offline(all_corrupt, "non-success status 503");
+}
+
+#[test]
+fn waybar_stale_format_applies_template_and_keeps_device_url_in_tooltip() {
+    let runtime = tokio::runtime::Runtime::new().expect("runtime should start");
+    let data_home = tempdir().expect("temp dir");
+    let server = runtime.block_on(async {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/measures/current"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "rco2": 612,
+                "pm02": 7.4
+            })))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/measures/current"))
+            .respond_with(ResponseTemplate::new(503))
+            .mount(&server)
+            .await;
+        server
+    });
+
+    cli_recording_history(data_home.path())
+        .args(["--url", &server.uri(), "--waybar"])
+        .assert()
+        .success();
+
+    let stale = cli_recording_history(data_home.path())
+        .args([
+            "--url",
+            &server.uri(),
+            "--waybar",
+            "--waybar-format",
+            "CO2:{co2}",
+        ])
+        .assert()
+        .success();
+    let stdout = String::from_utf8(stale.get_output().stdout.clone()).expect("stdout utf8");
+    let stderr = String::from_utf8(stale.get_output().stderr.clone()).expect("stderr utf8");
+    assert!(stderr.contains("non-success status 503"), "{stderr}");
+
+    let json: Value = serde_json::from_str(stdout.trim()).expect("stdout should be JSON");
+    assert_eq!(json["text"], "CO2:612 ppm · stale");
+    assert_eq!(json["class"], serde_json::json!(["good", "stale"]));
+    assert!(json.get("percentage").is_none(), "{json}");
+    let tooltip = json["tooltip"].as_str().expect("tooltip");
+    assert!(
+        tooltip.contains(&format!("{}/", server.uri())),
+        "stale formatted tooltip should include device_url, got: {tooltip}"
+    );
+    assert!(tooltip.contains("503"), "{tooltip}");
+}
+
+#[test]
+fn waybar_format_handles_conflict_unclosed_braces_and_escaped_braces() {
+    let dir = tempdir().expect("tempdir should be created");
+    let missing_config = dir.path().join("missing.json");
+
+    cli()
+        .args([
+            "--config",
+            path_str(&missing_config),
+            "--waybar",
+            "--waybar-format",
+            "{aqi}",
+            "fetch",
+            "--waybar-format",
+            "{co2}",
+        ])
+        .assert()
+        .failure()
+        .stdout("")
+        .stderr(predicate::str::contains(
+            "`--waybar-format` was given twice with different templates.",
+        ));
+
+    for bad_template in ["{aqi", "aqi}", "{a{qi}", "{{{aqi"] {
+        cli()
+            .args([
+                "--config",
+                path_str(&missing_config),
+                "--waybar",
+                "--waybar-format",
+                bad_template,
+            ])
+            .assert()
+            .failure()
+            .stdout("")
+            .stderr(predicate::str::contains(
+                "waybar format has an unmatched `{` or `}`",
+            ));
+    }
+
+    let runtime = tokio::runtime::Runtime::new().expect("runtime should start");
+    let server = mock_device(&runtime);
+    let escaped = cli()
+        .args([
+            "--url",
+            &server.uri(),
+            "--waybar",
+            "--waybar-format",
+            "{{co2}}={co2}",
+        ])
+        .assert()
+        .success()
+        .stderr("");
+    let json: Value =
+        serde_json::from_slice(&escaped.get_output().stdout).expect("stdout should be JSON");
+    assert_eq!(json["text"], "{co2}=612 ppm");
+}
+
+#[test]
+fn http_redirect_and_oversized_response_fail_text_json_and_stay_zero_for_waybar() {
+    let runtime = tokio::runtime::Runtime::new().expect("runtime should start");
+    let ok_server = mock_device(&runtime);
+
+    let cases = [
+        (
+            "HTTP 302 redirect",
+            ResponseTemplate::new(302).insert_header("location", "http://127.0.0.1:9/redirected"),
+            "non-success status 302",
+        ),
+        (
+            "oversized >1 MiB body",
+            ResponseTemplate::new(200).set_body_bytes(vec![b'x'; 1024 * 1024 + 1]),
+            "sent more than",
+        ),
+    ];
+
+    for (label, response, expected_err) in cases {
+        let bad_server = runtime.block_on(async {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/measures/current"))
+                .respond_with(response)
+                .mount(&server)
+                .await;
+            server
+        });
+
+        // Text and JSON exit non-zero with nothing on stdout.
+        for extra in [vec!["fetch"], vec!["fetch", "--json"]] {
+            let mut args = vec!["--url".to_owned(), bad_server.uri()];
+            args.extend(extra.into_iter().map(str::to_owned));
+            cli()
+                .args(&args)
+                .assert()
+                .failure()
+                .stdout("")
+                .stderr(predicate::str::contains(expected_err));
+        }
+
+        // Waybar with no history exits 0 with offline JSON.
+        let empty_data = tempdir().expect("temp dir");
+        let mut waybar_offline = cli_recording_history(empty_data.path());
+        waybar_offline.args(["--url", &bad_server.uri(), "--waybar"]);
+        assert_waybar_offline(waybar_offline, expected_err);
+
+        // Waybar with prior history exits 0 with stale JSON.
+        let seeded_data = tempdir().expect("temp dir");
+        cli_recording_history(seeded_data.path())
+            .args(["--url", &ok_server.uri(), "--waybar"])
+            .assert()
+            .success();
+        let stale = cli_recording_history(seeded_data.path())
+            .args(["--url", &bad_server.uri(), "--waybar"])
+            .assert()
+            .success();
+        let stdout = String::from_utf8(stale.get_output().stdout.clone()).expect("stdout utf8");
+        let stderr = String::from_utf8(stale.get_output().stderr.clone()).expect("stderr utf8");
+        assert!(
+            stderr.contains(expected_err),
+            "{label}: expected stderr to contain {expected_err:?}, got {stderr}"
+        );
+        let json: Value = serde_json::from_str(stdout.trim()).expect("stdout should be JSON");
+        assert!(
+            json["text"].as_str().expect("text").contains("stale"),
+            "{label}: expected stale text, got {json}"
+        );
+        assert!(
+            json["class"]
+                .as_array()
+                .expect("stale class array")
+                .iter()
+                .any(|item| item == "stale"),
+            "{label}: expected stale class, got {json}"
         );
     }
 }

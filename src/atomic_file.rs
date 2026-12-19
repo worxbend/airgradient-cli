@@ -5,7 +5,25 @@
 //! chart. Both are read by something else — the desktop app, or the next run of
 //! this one — so neither can afford to be caught half-written.
 
-use std::{fs, io, path::Path, process};
+use std::{
+    fs,
+    io::{self, Write},
+    path::{Path, PathBuf},
+    process,
+    sync::atomic::{AtomicU64, Ordering},
+};
+
+/// Monotonic sequence combined with the process id so concurrent threads in
+/// the same process never collide on a sibling temporary path.
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Bounded retry cap when candidate temporary paths already exist.
+const MAX_CREATE_ATTEMPTS: usize = 64;
+
+/// Default mode for newly created files on Unix so config/history files are
+/// never transiently world-readable before or after rename.
+#[cfg(unix)]
+const NEW_FILE_MODE: u32 = 0o600;
 
 /// Replaces `path` with `contents` in a single step.
 ///
@@ -15,42 +33,149 @@ use std::{fs, io, path::Path, process};
 /// this CLI and the desktop app that shares it; for the history it costs every
 /// reading ever recorded.
 ///
-/// Instead the new content goes to a sibling temporary file, is flushed to disk
-/// with `sync_all`, and is then moved into place with `rename`, which is atomic
-/// on the same filesystem: a reader sees either the old file or the new one,
-/// never a partial one. The temporary file is removed if any step fails.
+/// Instead the new content goes to an exclusively created (`O_EXCL`) sibling
+/// temporary file, preserves the existing regular file's Unix permissions (or
+/// defaults to `0o600` for new files), is flushed with `sync_all`, is closed,
+/// and is then moved into place with `rename`, which is atomic on the same
+/// filesystem: a reader sees either the old file or the new one, never a
+/// partial one. Any temporary file created by this call is removed if a later
+/// step fails.
 ///
 /// Note this makes each write atomic; it does not serialize two processes
 /// writing at once. Guarding a read-modify-write against a concurrent writer is
 /// a separate problem — see `config::store::update_config`.
 pub(crate) fn write_atomically(path: &Path, contents: &[u8]) -> io::Result<()> {
-    let temp_path = temp_path_for(path);
+    write_atomically_with_counter(path, contents, &TEMP_COUNTER)
+}
 
-    let write_result = (|| {
-        let mut file = fs::File::create(&temp_path)?;
-        io::Write::write_all(&mut file, contents)?;
-        file.sync_all()?;
-        fs::rename(&temp_path, path)
-    })();
+fn write_atomically_with_counter(
+    path: &Path,
+    contents: &[u8],
+    counter: &AtomicU64,
+) -> io::Result<()> {
+    let (guard, file) = create_temp_file(path, counter)?;
 
-    if write_result.is_err() {
-        let _ = fs::remove_file(&temp_path);
+    write_and_sync(path, file, contents)?;
+
+    fs::rename(guard.path(), path)?;
+    guard.disarm();
+    Ok(())
+}
+
+/// Writes `contents`, applies target permissions, and flushes to disk before
+/// dropping `file` so the handle is closed prior to `rename` or error cleanup.
+fn write_and_sync(target: &Path, mut file: fs::File, contents: &[u8]) -> io::Result<()> {
+    apply_target_permissions(target, &file)?;
+    file.write_all(contents)?;
+    file.sync_all()
+}
+
+fn create_temp_file(path: &Path, counter: &AtomicU64) -> io::Result<(TempFileGuard, fs::File)> {
+    for _ in 0..MAX_CREATE_ATTEMPTS {
+        let seq = counter.fetch_add(1, Ordering::Relaxed);
+        let temp_path = temp_path_for(path, seq);
+
+        match open_exclusive_temp_file(&temp_path) {
+            Ok(file) => return Ok((TempFileGuard::new(temp_path), file)),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
     }
 
-    write_result
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        format!(
+            "could not create a unique temporary file for {} after {MAX_CREATE_ATTEMPTS} attempts",
+            path.display()
+        ),
+    ))
+}
+
+fn open_exclusive_temp_file(path: &Path) -> io::Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(NEW_FILE_MODE);
+    }
+    options.open(path)
+}
+
+#[cfg(unix)]
+fn apply_target_permissions(target: &Path, file: &fs::File) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let metadata = match fs::symlink_metadata(target) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+
+    // Only preserve permissions from an existing regular file; a symlink's
+    // target must not dictate the replacement file's mode.
+    if !metadata.file_type().is_file() {
+        return Ok(());
+    }
+
+    let mode = metadata.permissions().mode() & 0o777;
+    if mode != NEW_FILE_MODE {
+        file.set_permissions(fs::Permissions::from_mode(mode))?;
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn apply_target_permissions(_target: &Path, _file: &fs::File) -> io::Result<()> {
+    Ok(())
+}
+
+/// Removes an exclusively created temporary file unless disarmed after rename.
+///
+/// Only constructed once `create_new(true)` succeeds, so an error during open
+/// (such as a pre-existing file or symlink at a candidate path) can never
+/// unlink a path this call did not create.
+struct TempFileGuard {
+    path: Option<PathBuf>,
+}
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn path(&self) -> &Path {
+        self.path
+            .as_deref()
+            .expect("guard path is present until disarmed")
+    }
+
+    fn disarm(mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = fs::remove_file(path);
+        }
+    }
 }
 
 /// A sibling path for the temporary file, in the same directory so the later
-/// `rename` stays on one filesystem. The process id keeps two CLI processes
-/// writing at the same time from clobbering each other's temporary file.
-fn temp_path_for(path: &Path) -> std::path::PathBuf {
+/// `rename` stays on one filesystem. Both the process id and sequence number
+/// are included so neither sibling processes nor threads collide.
+fn temp_path_for(path: &Path, seq: u64) -> PathBuf {
     let mut name = path.file_name().unwrap_or_default().to_os_string();
-    name.push(format!(".{}.tmp", process::id()));
+    name.push(format!(".{}.{seq}.tmp", process::id()));
     path.with_file_name(name)
 }
 
 #[cfg(test)]
 mod tests {
+    use std::thread;
+
     use super::*;
 
     #[test]
@@ -71,14 +196,125 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_write_leaves_the_original_alone() {
+    fn a_failed_write_leaves_the_original_alone_and_cleans_up_temp_file() {
         let dir = tempfile::tempdir().unwrap();
-        // A directory where the file should be: `File::create` fails, and the
-        // rename never happens.
+        // A directory where the file should be: `rename` fails, leaving the
+        // directory intact and cleaning up the temporary file via `Drop`.
         let path = dir.path().join("occupied");
         fs::create_dir(&path).unwrap();
 
         assert!(write_atomically(&path, b"new").is_err());
         assert!(path.is_dir());
+        let leftovers: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .filter(|name| name != "occupied")
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+    }
+
+    #[test]
+    fn concurrent_same_process_writes_do_not_collide_or_leave_temp_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("shared.json");
+        let payloads: Vec<String> = (0..8)
+            .map(|worker| format!(r#"{{"worker":{worker},"pad":"{}"}}"#, "x".repeat(256)))
+            .collect();
+
+        thread::scope(|scope| {
+            for payload in &payloads {
+                let target = path.clone();
+                scope.spawn(move || {
+                    for _ in 0..20 {
+                        write_atomically(&target, payload.as_bytes()).unwrap();
+                    }
+                });
+            }
+        });
+
+        let final_contents = fs::read_to_string(&path).unwrap();
+        assert!(
+            payloads.contains(&final_contents),
+            "unexpected content: {final_contents}"
+        );
+        let leftovers: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .filter(|name| name != "shared.json")
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn skips_preexisting_symlinks_without_following_or_unlinking_them() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let sentinel = dir.path().join("sentinel.txt");
+        fs::write(&sentinel, b"untouched").unwrap();
+
+        // Occupy slots 0 (live symlink) and 1 (dangling symlink) to prove
+        // `O_EXCL` refuses both and never unlinks paths it did not create.
+        let live_link = temp_path_for(&path, 0);
+        let dangling_link = temp_path_for(&path, 1);
+        symlink(&sentinel, &live_link).unwrap();
+        symlink(dir.path().join("missing-target"), &dangling_link).unwrap();
+
+        let counter = AtomicU64::new(0);
+        write_atomically_with_counter(&path, b"fresh-config", &counter).unwrap();
+
+        assert_eq!(fs::read_to_string(&path).unwrap(), "fresh-config");
+        assert_eq!(fs::read_to_string(&sentinel).unwrap(), "untouched");
+        assert!(
+            fs::symlink_metadata(&live_link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(
+            fs::symlink_metadata(&dangling_link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(!temp_path_for(&path, 2).exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn defaults_new_files_to_0600_and_preserves_existing_regular_file_mode() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+
+        // New file defaults to 0o600.
+        let new_file = dir.path().join("new.json");
+        write_atomically(&new_file, b"secret").unwrap();
+        assert_eq!(
+            fs::metadata(&new_file).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        // Existing 0o600 file stays 0o600 rather than widening to umask default.
+        let restricted = dir.path().join("restricted.json");
+        fs::write(&restricted, b"old").unwrap();
+        fs::set_permissions(&restricted, fs::Permissions::from_mode(0o600)).unwrap();
+        write_atomically(&restricted, b"new").unwrap();
+        assert_eq!(
+            fs::metadata(&restricted).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        // Existing non-default mode (0o640) is preserved across atomic replacement.
+        let group_readable = dir.path().join("group.json");
+        fs::write(&group_readable, b"old").unwrap();
+        fs::set_permissions(&group_readable, fs::Permissions::from_mode(0o640)).unwrap();
+        write_atomically(&group_readable, b"new").unwrap();
+        assert_eq!(
+            fs::metadata(&group_readable).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
     }
 }

@@ -15,6 +15,67 @@ pub enum PaletteCommand {
     Quit,
 }
 
+/// Authoritative metadata for one command palette entry, shared between the
+/// parser's verb set and the command reference table in the UI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CommandSpec {
+    pub usage: &'static str,
+    pub verbs: &'static [&'static str],
+    pub description: &'static str,
+}
+
+impl CommandSpec {
+    /// Whether this command matches a case-insensitive prefix query against
+    /// any accepted verb alias or its usage syntax.
+    pub fn matches_prefix(&self, query: &str) -> bool {
+        let query = query.trim();
+        if query.is_empty() {
+            return true;
+        }
+        let lower = query.to_ascii_lowercase();
+        self.verbs.iter().any(|verb| verb.starts_with(&lower))
+            || self.usage.to_ascii_lowercase().starts_with(&lower)
+    }
+}
+
+pub const COMMAND_SPECS: &[CommandSpec] = &[
+    CommandSpec {
+        usage: "url <URL>",
+        verbs: &["url", "seturl"],
+        description: "Connect to your local monitor",
+    },
+    CommandSpec {
+        usage: "refresh <SECONDS>",
+        verbs: &["refresh", "interval"],
+        description: "Set the refresh interval (5–3600)",
+    },
+    CommandSpec {
+        usage: "theme <ID>",
+        verbs: &["theme"],
+        description: "Apply a palette by its id",
+    },
+    CommandSpec {
+        usage: "themes",
+        verbs: &["themes"],
+        description: "Browse and preview all themes",
+    },
+    CommandSpec {
+        usage: "config",
+        verbs: &["config", "settings"],
+        description: "Edit device and preferences",
+    },
+    CommandSpec {
+        usage: "save",
+        verbs: &["save"],
+        description: "Save current session settings",
+    },
+    CommandSpec {
+        usage: "quit",
+        verbs: &["quit", "q"],
+        description: "Return to your terminal",
+    },
+];
+
 /// Parse one submitted palette line. Returns a human-readable error (shown
 /// to the user via `palette_message`) rather than failing silently.
 pub fn parse(input: &str) -> Result<PaletteCommand, String> {
@@ -27,8 +88,9 @@ pub fn parse(input: &str) -> Result<PaletteCommand, String> {
         Some((verb, rest)) => (verb, rest.trim()),
         None => (trimmed, ""),
     };
+    let lower_verb = verb.to_ascii_lowercase();
 
-    match verb.to_ascii_lowercase().as_str() {
+    match lower_verb.as_str() {
         "url" | "seturl" => {
             if rest.is_empty() {
                 Err("usage: url <URL>".to_string())
@@ -53,11 +115,23 @@ pub fn parse(input: &str) -> Result<PaletteCommand, String> {
                 Ok(PaletteCommand::SetTheme(rest.to_string()))
             }
         }
-        "config" | "settings" => Ok(PaletteCommand::OpenConfig),
-        "themes" => Ok(PaletteCommand::OpenThemes),
-        "save" => Ok(PaletteCommand::Save),
-        "quit" | "q" => Ok(PaletteCommand::Quit),
+        "config" | "settings" => expect_no_args(&lower_verb, rest, PaletteCommand::OpenConfig),
+        "themes" => expect_no_args(&lower_verb, rest, PaletteCommand::OpenThemes),
+        "save" => expect_no_args(&lower_verb, rest, PaletteCommand::Save),
+        "quit" | "q" => expect_no_args(&lower_verb, rest, PaletteCommand::Quit),
         other => Err(format!("unknown command: {other}")),
+    }
+}
+
+fn expect_no_args(
+    verb: &str,
+    rest: &str,
+    command: PaletteCommand,
+) -> Result<PaletteCommand, String> {
+    if rest.is_empty() {
+        Ok(command)
+    } else {
+        Err(format!("{verb} takes no arguments (got {rest:?})"))
     }
 }
 
@@ -131,5 +205,82 @@ mod tests {
             parse("THEME dracula"),
             Ok(PaletteCommand::SetTheme("dracula".to_string()))
         );
+    }
+
+    #[test]
+    fn zero_arg_verbs_reject_trailing_arguments() {
+        for (input, verb, arg) in [
+            ("config foo", "config", "foo"),
+            ("settings bar", "settings", "bar"),
+            ("themes nord", "themes", "nord"),
+            ("save /tmp/other.json", "save", "/tmp/other.json"),
+            ("quit foo", "quit", "foo"),
+            ("q extra", "q", "extra"),
+            ("QUIT now", "quit", "now"),
+        ] {
+            let error = parse(input).expect_err(&format!("{input:?} must be rejected"));
+            assert!(error.contains(verb), "{input:?}: {error}");
+            assert!(error.contains(arg), "{input:?}: {error}");
+        }
+    }
+
+    #[test]
+    fn command_specs_match_parser_and_refresh_bounds() {
+        use crate::refresh_interval::{MAX_SECS, MIN_SECS};
+
+        for spec in COMMAND_SPECS {
+            assert!(!spec.verbs.is_empty(), "spec {:?} has no verbs", spec.usage);
+            let sample_arg = match spec.verbs[0] {
+                "url" => Some("192.168.1.201"),
+                "refresh" => Some("30"),
+                "theme" => Some("nord"),
+                _ => None,
+            };
+
+            let build_input = |verb: &str| match sample_arg {
+                Some(arg) => format!("{verb} {arg}"),
+                None => verb.to_owned(),
+            };
+
+            let canonical = parse(&build_input(spec.verbs[0]))
+                .unwrap_or_else(|err| panic!("canonical {:?} failed: {err}", spec.verbs[0]));
+            for &alias in &spec.verbs[1..] {
+                let parsed = parse(&build_input(alias))
+                    .unwrap_or_else(|err| panic!("alias {alias:?} failed: {err}"));
+                assert_eq!(parsed, canonical, "alias {alias:?} diverged from canonical");
+            }
+        }
+
+        let refresh_spec = COMMAND_SPECS
+            .iter()
+            .find(|spec| spec.verbs.contains(&"refresh"))
+            .expect("refresh spec must exist");
+        let expected_bounds = format!("{MIN_SECS}–{MAX_SECS}");
+        assert!(
+            refresh_spec.description.contains(&expected_bounds),
+            "refresh description {:?} out of sync with {expected_bounds}",
+            refresh_spec.description
+        );
+    }
+
+    #[test]
+    fn command_spec_matches_prefix_handles_canonical_aliases_and_case() {
+        let matching_usages = |query: &str| -> Vec<&'static str> {
+            COMMAND_SPECS
+                .iter()
+                .filter(|spec| spec.matches_prefix(query))
+                .map(|spec| spec.usage)
+                .collect()
+        };
+
+        assert_eq!(matching_usages("").len(), COMMAND_SPECS.len());
+        assert_eq!(matching_usages("   ").len(), COMMAND_SPECS.len());
+        assert_eq!(matching_usages("setu"), vec!["url <URL>"]);
+        assert_eq!(matching_usages("SETURL"), vec!["url <URL>"]);
+        assert_eq!(matching_usages("int"), vec!["refresh <SECONDS>"]);
+        assert_eq!(matching_usages("set"), vec!["url <URL>", "config"]);
+        assert_eq!(matching_usages("themes"), vec!["themes"]);
+        assert_eq!(matching_usages("q"), vec!["quit"]);
+        assert!(matching_usages("unknown").is_empty());
     }
 }

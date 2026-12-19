@@ -50,3 +50,35 @@ fn every_advertised_leader_binding_resolves_to_an_action() {
         );
     }
 }
+
+#[test]
+fn leader_sections_partition_every_binding_with_headings_and_details() {
+    assert_eq!(
+        LeaderSection::ALL,
+        [
+            LeaderSection::Monitor,
+            LeaderSection::Workspace,
+            LeaderSection::Session,
+        ]
+    );
+
+    let keys_for = |section: LeaderSection| -> Vec<char> {
+        LEADER_BINDINGS
+            .iter()
+            .filter(|binding| binding.section() == section)
+            .map(|binding| binding.key)
+            .collect()
+    };
+
+    assert_eq!(LeaderSection::Monitor.heading(), "MONITOR");
+    assert_eq!(LeaderSection::Monitor.detail(), "live readings");
+    assert_eq!(keys_for(LeaderSection::Monitor), vec!['r', 'h']);
+
+    assert_eq!(LeaderSection::Workspace.heading(), "WORKSPACE");
+    assert_eq!(LeaderSection::Workspace.detail(), "views & settings");
+    assert_eq!(keys_for(LeaderSection::Workspace), vec!['t', 'c', ':']);
+
+    assert_eq!(LeaderSection::Session.heading(), "SESSION");
+    assert_eq!(LeaderSection::Session.detail(), "refresh cadence");
+    assert_eq!(keys_for(LeaderSection::Session), vec!['+', '-', 'q']);
+}

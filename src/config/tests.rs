@@ -284,3 +284,106 @@ fn saving_a_session_with_a_url_stores_it() {
         Some("http://192.168.1.55/")
     );
 }
+
+#[test]
+fn stored_url_with_credentials_is_redacted_in_display_warnings() {
+    let temp_dir = tempfile::tempdir().unwrap();
+
+    for (raw_url, secret, expected_masked) in [
+        (
+            "http://admin:hunter2@192.168.1.201",
+            "hunter2",
+            "***@192.168.1.201",
+        ),
+        ("http://admin:p/ass@:::", "p/ass", "***@:::"),
+    ] {
+        let path = temp_dir.path().join("config.json");
+        fs::write(&path, format!(r#"{{"server_url": "{raw_url}"}}"#)).unwrap();
+
+        let display = read_display_config(&path).unwrap();
+
+        assert_eq!(display.config.server_url.as_deref(), Some(raw_url));
+        assert_eq!(display.warnings.len(), 1, "{:?}", display.warnings);
+        assert!(
+            !display.warnings[0].contains(secret),
+            "warning leaked credential: {}",
+            display.warnings[0]
+        );
+        assert!(
+            display.warnings[0].contains(expected_masked),
+            "warning missing masked host: {}",
+            display.warnings[0]
+        );
+    }
+}
+
+#[test]
+fn same_length_atomic_overwrite_triggers_concurrent_modification() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let path = temp_dir.path().join("config.json");
+    set_theme(&path, "nord").unwrap();
+
+    // Atomic replacement with an identical byte count (`"nord"` -> `"mono"`)
+    // often completes within the same filesystem mtime tick; Unix `(dev, ino)`
+    // in `ConfigVersion` still catches the new inode.
+    let result = update_config(&path, |config| {
+        config.refresh_interval = RefreshInterval::from_secs(60).unwrap();
+        set_theme(&path, "mono").unwrap();
+    });
+
+    assert!(
+        matches!(result, Err(ConfigError::ConcurrentModification { .. })),
+        "{result:?}"
+    );
+    assert_eq!(read_config(&path).unwrap().theme, "mono");
+
+    let expected = config_version(&path);
+    set_theme(&path, "nord").unwrap();
+    let unchanged_result = write_config_if_unchanged(&path, &Config::default(), &expected);
+    assert!(
+        matches!(
+            unchanged_result,
+            Err(ConfigError::ConcurrentModification { .. })
+        ),
+        "{unchanged_result:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn read_config_propagates_permission_denied_instead_of_defaults() {
+    use std::os::unix::fs::PermissionsExt;
+
+    // Root bypasses DAC permission checks on Unix, so skip when run as root.
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+
+    let temp_dir = tempfile::tempdir().unwrap();
+    let locked_dir = temp_dir.path().join("locked");
+    fs::create_dir(&locked_dir).unwrap();
+    let path = locked_dir.join("config.json");
+    fs::write(&path, r#"{"theme": "nord"}"#).unwrap();
+
+    fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o000)).unwrap();
+    let strict_result = read_config(&path);
+    let display_result = read_display_config(&path);
+    fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+    assert!(
+        matches!(
+            strict_result,
+            Err(ConfigError::Read { ref source, .. })
+                if source.kind() == std::io::ErrorKind::PermissionDenied
+        ),
+        "{strict_result:?}"
+    );
+    assert!(
+        matches!(
+            display_result,
+            Err(ConfigError::Read { ref source, .. })
+                if source.kind() == std::io::ErrorKind::PermissionDenied
+        ),
+        "{display_result:?}"
+    );
+}

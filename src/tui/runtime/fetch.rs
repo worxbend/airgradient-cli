@@ -1,8 +1,9 @@
 //! Background measurement fetching and the policy that schedules it.
 //!
 //! [`FetchScheduler`] holds the policy (at most one request in flight, with a
-//! single coalesced follow-up) and [`MeasureFetchWorker`] is the transport
-//! seam the event loop is tested against.
+//! single coalesced follow-up and generation correlation so stale completions
+//! are discarded) and [`MeasureFetchWorker`] is the transport seam the event
+//! loop is tested against.
 
 use std::time::{Duration, Instant, SystemTime};
 
@@ -10,19 +11,35 @@ use reqwest::Client;
 use serde_json::Value;
 use tokio::task::JoinHandle;
 
-use crate::{device, device_url::DeviceUrl, sensors, tui::app::TuiApp};
+use crate::{
+    device,
+    device_url::DeviceUrl,
+    history::Reading,
+    sensors,
+    terminal_text::sanitize_terminal_text,
+    tui::app::{TuiApp, format_error_chain},
+};
 
-use super::RuntimeError;
+use super::{RuntimeError, history_writer::HistoryWriter};
+
+#[derive(Debug, Clone)]
+struct InFlightFetch {
+    generation: u64,
+    base_url: DeviceUrl,
+}
 
 /// Tracks the one in-flight fetch and whether another was asked for while it
 /// was running.
 ///
 /// Only one request is ever in flight: a device on a slow LAN can take longer
 /// to answer than the refresh interval, and overlapping requests would let an
-/// older response land after a newer one and show a stale reading.
+/// older response land after a newer one and show a stale reading. Each started
+/// fetch is stamped with a monotonic generation and target URL so a completion
+/// from a cancelled or superseded device can never land under a newer target.
 #[derive(Debug, Default)]
 pub(super) struct FetchScheduler {
-    in_flight: bool,
+    in_flight: Option<InFlightFetch>,
+    next_generation: u64,
     follow_up_requested: bool,
 }
 
@@ -38,31 +55,38 @@ impl FetchScheduler {
             return;
         };
 
-        if self.in_flight {
+        if self.in_flight.is_some() {
             self.follow_up_requested = true;
             return;
         }
 
-        fetcher.start_fetch(base_url);
-        self.in_flight = true;
+        self.next_generation = self.next_generation.wrapping_add(1);
+        let generation = self.next_generation;
+        fetcher.start_fetch(generation, base_url.clone());
+        self.in_flight = Some(InFlightFetch {
+            generation,
+            base_url,
+        });
         app.begin_fetch();
     }
 
     /// Drains any finished fetch into the app model, returning whether
     /// anything was applied (i.e. whether the caller needs to redraw).
     ///
-    /// With nothing in flight, completions are drained and discarded: they can
-    /// only be results of a cancelled fetch, and applying them would resurrect
-    /// state the user already dismissed.
+    /// Completions with no matching in-flight generation — or whose target URL
+    /// no longer matches `app.configured_url` — are discarded so a slow answer
+    /// from a cancelled or previous device cannot resurrect dismissed state or
+    /// pollute the reading history.
     pub(super) async fn apply_ready_results<F>(
         &mut self,
         app: &mut TuiApp,
         fetcher: &mut F,
+        history_writer: Option<&HistoryWriter>,
     ) -> Result<bool, RuntimeError>
     where
         F: MeasureFetchWorker,
     {
-        if !self.in_flight {
+        if self.in_flight.is_none() {
             while fetcher.recv_ready_fetch().await?.is_some() {}
             return Ok(false);
         }
@@ -70,22 +94,23 @@ impl FetchScheduler {
         let mut applied_result = false;
 
         while let Some(completion) = fetcher.recv_ready_fetch().await? {
-            self.in_flight = false;
-            applied_result = true;
-
-            match completion.result {
-                Ok(payload) => {
-                    let snapshot = sensors::parse_snapshot(&payload);
-                    app.finish_fetch_success(
-                        snapshot,
-                        completion.duration,
-                        completion.completed_at,
-                    );
-                }
-                Err(error) => {
-                    app.finish_fetch_failure(error, completion.duration);
-                }
+            let Some(active) = self.in_flight.as_ref() else {
+                continue;
+            };
+            if completion.generation != active.generation {
+                continue;
             }
+
+            let expected_url = active.base_url.clone();
+            self.in_flight = None;
+
+            if app.configured_url.as_ref() != Some(&expected_url) {
+                app.is_fetching = false;
+                continue;
+            }
+
+            applied_result = true;
+            apply_completion(app, completion, history_writer);
 
             if self.follow_up_requested {
                 self.follow_up_requested = false;
@@ -96,9 +121,10 @@ impl FetchScheduler {
         Ok(applied_result)
     }
 
-    /// Aborts any in-flight fetch on shutdown. The scheduler and the app's
-    /// fetching flag are cleared even when the abort itself fails, so a failed
-    /// cancellation cannot leave the UI reporting a fetch that will never land.
+    /// Aborts any in-flight fetch on shutdown or URL change. The scheduler and
+    /// the app's fetching flag are cleared even when the abort itself fails, so
+    /// a failed cancellation cannot leave the UI reporting a fetch that will
+    /// never land.
     pub(super) async fn cancel_pending_fetch<F>(
         &mut self,
         app: &mut TuiApp,
@@ -107,21 +133,41 @@ impl FetchScheduler {
     where
         F: MeasureFetchWorker,
     {
-        let cancel_result = if self.in_flight {
+        let cancel_result = if self.in_flight.is_some() {
             fetcher.cancel_fetch().await
         } else {
             Ok(())
         };
 
-        self.in_flight = false;
+        self.in_flight = None;
         self.follow_up_requested = false;
         app.is_fetching = false;
         cancel_result
     }
 }
 
+fn apply_completion(
+    app: &mut TuiApp,
+    completion: FetchCompletion,
+    history_writer: Option<&HistoryWriter>,
+) {
+    match completion.result {
+        Ok(payload) => {
+            let snapshot = sensors::parse_snapshot(&payload);
+            if let Some(writer) = history_writer {
+                writer.record(Reading::new(completion.completed_at, snapshot.clone()));
+            }
+            app.finish_fetch_success(snapshot, completion.duration, completion.completed_at);
+        }
+        Err(error) => {
+            app.finish_fetch_failure(sanitize_terminal_text(&error), completion.duration);
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct FetchCompletion {
+    pub(super) generation: u64,
     pub(super) result: Result<Value, String>,
     pub(super) duration: Duration,
     pub(super) completed_at: SystemTime,
@@ -133,7 +179,7 @@ pub(super) struct FetchCompletion {
 /// than awaiting a result, because the loop also has to keep polling the
 /// terminal for input while a fetch is outstanding.
 pub(super) trait MeasureFetchWorker {
-    fn start_fetch(&mut self, base_url: DeviceUrl);
+    fn start_fetch(&mut self, generation: u64, base_url: DeviceUrl);
     async fn recv_ready_fetch(&mut self) -> Result<Option<FetchCompletion>, RuntimeError>;
     async fn cancel_fetch(&mut self) -> Result<(), RuntimeError>;
 }
@@ -150,10 +196,29 @@ impl BackgroundMeasureFetcher {
             active_handle: None,
         }
     }
+
+    #[cfg(test)]
+    pub(super) fn with_active_handle_for_test(
+        client: Client,
+        handle: JoinHandle<FetchCompletion>,
+    ) -> Self {
+        Self {
+            client,
+            active_handle: Some(handle),
+        }
+    }
+}
+
+impl Drop for BackgroundMeasureFetcher {
+    fn drop(&mut self) {
+        if let Some(handle) = self.active_handle.take() {
+            handle.abort();
+        }
+    }
 }
 
 impl MeasureFetchWorker for BackgroundMeasureFetcher {
-    fn start_fetch(&mut self, base_url: DeviceUrl) {
+    fn start_fetch(&mut self, generation: u64, base_url: DeviceUrl) {
         if let Some(handle) = self.active_handle.take() {
             handle.abort();
         }
@@ -164,8 +229,9 @@ impl MeasureFetchWorker for BackgroundMeasureFetcher {
             let started = Instant::now();
             let result = device::fetch_current_measures_with_client(&client, &base_url)
                 .await
-                .map_err(|error| error.to_string());
+                .map_err(|error| sanitize_terminal_text(&format_error_chain(&error)).into_owned());
             FetchCompletion {
+                generation,
                 result,
                 duration: started.elapsed(),
                 completed_at: SystemTime::now(),

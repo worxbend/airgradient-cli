@@ -3,13 +3,17 @@
 use ratatui::{
     Frame,
     layout::Rect,
-    style::Style,
+    style::{Color, Style},
     symbols,
     text::{Line, Span},
     widgets::{Block, Borders, Clear, Padding, Paragraph},
 };
 
-use crate::tui::theme::{Theme, VisualState};
+use crate::{
+    sensors::Status,
+    terminal_text::sanitize_terminal_text,
+    tui::theme::{Theme, VisualState},
+};
 
 pub(super) fn panel(theme: Theme, title: &str, state: VisualState) -> Block<'static> {
     Block::default()
@@ -25,13 +29,23 @@ pub(super) fn panel(theme: Theme, title: &str, state: VisualState) -> Block<'sta
 }
 
 pub(super) fn badge(theme: Theme, label: impl Into<String>, state: VisualState) -> Span<'static> {
+    badge_with_color(theme, label, theme.state_color(state))
+}
+
+/// Severity badge backed by `Theme::status_color` so every dashboard card and
+/// chart summary uses the same six-band sensor colour scale.
+pub(super) fn status_badge(theme: Theme, status: Status) -> Span<'static> {
+    badge_with_color(theme, status.label(), theme.status_color(status))
+}
+
+fn badge_with_color(theme: Theme, label: impl Into<String>, color: Color) -> Span<'static> {
     let label = label.into();
     let text = if theme.nerd_icons {
         format!(" {label} ")
     } else {
         format!("[{label}]")
     };
-    Span::styled(text, theme.badge_style(theme.state_color(state)))
+    Span::styled(text, theme.badge_style(color))
 }
 
 /// Keep key and description adjacent in text dumps as well as styled terminals.
@@ -134,9 +148,10 @@ pub(super) fn log_line(
     message: &str,
     state: VisualState,
 ) -> Line<'static> {
+    let safe_message = sanitize_terminal_text(message);
     Line::from(vec![
         badge(theme, label, state),
-        Span::styled(format!(" {message}"), theme.state_style(state)),
+        Span::styled(format!(" {safe_message}"), theme.state_style(state)),
     ])
 }
 
@@ -155,5 +170,40 @@ mod tests {
             meter(Theme::default_theme(), 0.5, 0, VisualState::Active).width(),
             0
         );
+    }
+
+    #[test]
+    fn status_badge_uses_theme_status_color_and_mono_brackets() {
+        for status in [
+            Status::Unknown,
+            Status::Good,
+            Status::Moderate,
+            Status::Elevated,
+            Status::Unhealthy,
+            Status::VeryUnhealthy,
+        ] {
+            let default = Theme::default_theme();
+            let span = status_badge(default, status);
+            assert_eq!(span.content, format!(" {} ", status.label()));
+            assert_eq!(span.style.fg, Some(default.status_color(status)));
+
+            let mono = Theme::by_id("mono");
+            let mono_span = status_badge(mono, status);
+            assert_eq!(mono_span.content, format!("[{}]", status.label()));
+            assert_eq!(mono_span.style.fg, Some(mono.status_color(status)));
+        }
+    }
+
+    #[test]
+    fn log_line_sanitizes_control_and_escape_sequences() {
+        let line = log_line(
+            Theme::default_theme(),
+            "ERROR",
+            "bad \x1b]52;c;ZGF0YQ==\x07url\r\nnext",
+            VisualState::Error,
+        );
+        let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+        assert!(text.contains("bad url next"), "{text:?}");
+        assert!(!text.chars().any(char::is_control), "{text:?}");
     }
 }

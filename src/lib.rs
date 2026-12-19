@@ -19,4 +19,5 @@ pub mod history;
 pub mod output;
 pub mod refresh_interval;
 pub mod sensors;
+pub mod terminal_text;
 pub mod tui;

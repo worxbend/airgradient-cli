@@ -45,10 +45,16 @@ impl FetchSettings {
     /// let that device point the CLI at any other host on the user's network,
     /// which turns this into a request-forgery tool. A redirect now surfaces as
     /// [`DeviceError::NonSuccessStatus`] instead.
+    ///
+    /// Proxies are also disabled (`.no_proxy()`): AirGradient monitors are
+    /// queried directly on the local LAN, so ambient `HTTP_PROXY`/`HTTPS_PROXY`
+    /// or `ALL_PROXY` environment variables must neither intercept requests nor
+    /// leak private LAN addresses to an external proxy.
     pub fn client(self) -> Result<Client, DeviceError> {
         Client::builder()
             .timeout(self.timeout)
             .redirect(redirect::Policy::none())
+            .no_proxy()
             .build()
             .map_err(DeviceError::ClientBuild)
     }
@@ -113,10 +119,15 @@ pub async fn fetch_current_measures_with_client(
 
     let body = read_body_capped(response, &endpoint).await?;
 
-    serde_json::from_slice(&body).map_err(|source| DeviceError::JsonParse {
-        url: endpoint,
-        source,
-    })
+    // Require a top-level JSON object so scalar/array 200 OK responses (like
+    // `null`, `true`, `42`, `"ok"`, `[]`) fail here instead of parsing as an
+    // all-empty `SensorSnapshot` that poisons history and stale fallbacks.
+    serde_json::from_slice::<serde_json::Map<String, Value>>(&body)
+        .map(Value::Object)
+        .map_err(|source| DeviceError::JsonParse {
+            url: endpoint,
+            source,
+        })
 }
 
 /// Reads a response body into memory, refusing to grow past [`MAX_RESPONSE_BYTES`].
@@ -150,7 +161,7 @@ async fn read_body_capped(
             source,
         })?
     {
-        if body.len() + chunk.len() > MAX_RESPONSE_BYTES {
+        if body.len().saturating_add(chunk.len()) > MAX_RESPONSE_BYTES {
             return Err(too_large());
         }
 
@@ -285,13 +296,126 @@ mod tests {
             .await;
         let base = DeviceUrl::parse(&format!("{}/ignored?debug=true#now", server.uri()))
             .expect("URL should normalize");
-        let client = Client::new();
+        let client = FetchSettings::default()
+            .client()
+            .expect("client should build");
 
         let payload = fetch_current_measures_with_client(&client, &base)
             .await
             .expect("request should succeed");
 
         assert_eq!(payload["pm02"], 7.4);
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn rejects_non_object_json_payloads() {
+        let client = FetchSettings::default()
+            .client()
+            .expect("client should build");
+
+        for body in ["null", "true", "42", "\"ok\"", "[]"] {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/measures/current"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .insert_header("content-type", "application/json")
+                        .set_body_string(body),
+                )
+                .mount(&server)
+                .await;
+            let base = DeviceUrl::parse(&server.uri()).expect("URL should normalize");
+
+            let err = fetch_current_measures_with_client(&client, &base)
+                .await
+                .expect_err("non-object JSON payload must be rejected");
+
+            assert!(
+                matches!(err, DeviceError::JsonParse { .. }),
+                "body={body}: got {err:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn rejects_streaming_chunked_bodies_without_content_length_exceeding_cap() {
+        use std::{
+            io::{Read, Write},
+            net::TcpListener,
+            thread,
+        };
+
+        // Raw HTTP/1.1 chunked responder with no `Content-Length` header so
+        // `read_body_capped` must enforce the cap in its streaming chunk loop.
+        let listener = TcpListener::bind("127.0.0.1:0").expect("ephemeral port should bind");
+        let addr = listener.local_addr().expect("listener should have address");
+        let server_thread = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("client should connect");
+            let mut request_buf = [0u8; 1024];
+            let _ = stream.read(&mut request_buf);
+
+            let headers = concat!(
+                "HTTP/1.1 200 OK\r\n",
+                "Content-Type: application/json\r\n",
+                "Transfer-Encoding: chunked\r\n",
+                "Connection: close\r\n",
+                "\r\n",
+            );
+            if stream.write_all(headers.as_bytes()).is_err() {
+                return;
+            }
+
+            let chunk = vec![b'x'; 256 * 1024];
+            let chunk_header = format!("{:x}\r\n", chunk.len());
+            for _ in 0..5 {
+                if stream.write_all(chunk_header.as_bytes()).is_err()
+                    || stream.write_all(&chunk).is_err()
+                    || stream.write_all(b"\r\n").is_err()
+                {
+                    return;
+                }
+            }
+            let _ = stream.write_all(b"0\r\n\r\n");
+        });
+
+        let base = DeviceUrl::parse(&format!("http://{addr}")).expect("URL should normalize");
+        let client = FetchSettings::default()
+            .client()
+            .expect("client should build");
+
+        let err = fetch_current_measures_with_client(&client, &base)
+            .await
+            .expect_err("oversized chunked body should be rejected");
+
+        server_thread.join().expect("server thread should finish");
+        assert!(
+            matches!(err, DeviceError::ResponseTooLarge { .. }),
+            "{err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn fetch_settings_client_reaches_local_mock_directly() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/measures/current"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "rco2": 512
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let base = DeviceUrl::parse(&server.uri()).expect("URL should normalize");
+        let client = FetchSettings::default()
+            .client()
+            .expect("client should build");
+
+        let payload = fetch_current_measures_with_client(&client, &base)
+            .await
+            .expect("direct local fetch should succeed");
+
+        assert_eq!(payload["rco2"], 512);
         server.verify().await;
     }
 }

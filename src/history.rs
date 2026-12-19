@@ -27,11 +27,15 @@
 //! [JSON Lines]: https://jsonlines.org/
 
 use std::{
+    collections::VecDeque,
     env, fs,
-    io::{BufRead, BufReader, Write},
+    io::{self, BufRead, BufReader, Write},
     path::{Path, PathBuf},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
+
+#[cfg(test)]
+mod tests;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -52,6 +56,12 @@ pub const MAX_STORED_READINGS: usize = 2000;
 /// [`MAX_STORED_READINGS`] lines, so trimming is occasional rather than
 /// something every append pays for.
 const TRIM_THRESHOLD_BYTES: u64 = 1024 * 1024;
+
+/// Upper bound on a single JSONL line buffered during load.
+///
+/// A serialized [`Reading`] is a few hundred bytes; capping line reads keeps a
+/// corrupted file with missing newlines from allocating unbounded memory.
+const MAX_HISTORY_LINE_BYTES: usize = 64 * 1024;
 
 const HISTORY_DIR_NAME: &str = "airgradient-cli";
 const HISTORY_FILE_NAME: &str = "history.jsonl";
@@ -181,42 +191,128 @@ pub fn append(path: &Path, reading: &Reading) -> Result<(), HistoryError> {
 
 /// Every recorded reading, oldest first.
 ///
-/// Lines that do not parse are skipped rather than failing the load: the last
-/// line of an append-only file is the one a crash truncates, and losing the
-/// chart because of it would be a poor trade. A missing file is an empty
-/// history, not an error — that is simply the first run.
+/// Lines that do not parse — including lines with invalid UTF-8 from a
+/// crash-truncated write — are skipped rather than failing the load: losing
+/// the chart or blocking [`trim`] over one corrupt line would be a poor trade.
+/// A missing file is an empty history, not an error — that is simply the first
+/// run. Genuine I/O errors (such as `PermissionDenied` or reading a directory)
+/// are propagated.
 pub fn load(path: &Path) -> Result<Vec<Reading>, HistoryError> {
-    if !path.exists() {
-        return Ok(Vec::new());
-    }
-
-    let file = fs::File::open(path).map_err(|source| HistoryError::Read {
-        path: path.to_path_buf(),
-        source,
-    })?;
-
     let mut readings = Vec::new();
-    for line in BufReader::new(file).lines() {
-        let line = line.map_err(|source| HistoryError::Read {
-            path: path.to_path_buf(),
-            source,
-        })?;
-
-        if let Ok(reading) = serde_json::from_str::<Reading>(&line) {
-            readings.push(reading);
-        }
-    }
-
+    visit_readings(path, |reading| readings.push(reading))?;
     Ok(readings)
 }
 
 /// The most recent `limit` readings, oldest first.
+///
+/// Streams the file while keeping at most `limit` readings in memory.
 pub fn load_recent(path: &Path, limit: usize) -> Result<Vec<Reading>, HistoryError> {
-    let mut readings = load(path)?;
-    let excess = readings.len().saturating_sub(limit);
-    readings.drain(..excess);
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
 
-    Ok(readings)
+    let mut recent = VecDeque::with_capacity(limit.min(MAX_STORED_READINGS));
+    visit_readings(path, |reading| {
+        if recent.len() == limit {
+            recent.pop_front();
+        }
+        recent.push_back(reading);
+    })?;
+
+    Ok(recent.into_iter().collect())
+}
+
+fn open_history_file(path: &Path) -> Result<Option<fs::File>, HistoryError> {
+    match fs::File::open(path) {
+        Ok(file) => Ok(Some(file)),
+        Err(source) if source.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(source) => Err(HistoryError::Read {
+            path: path.to_path_buf(),
+            source,
+        }),
+    }
+}
+
+fn visit_readings(path: &Path, mut on_reading: impl FnMut(Reading)) -> Result<(), HistoryError> {
+    let Some(file) = open_history_file(path)? else {
+        return Ok(());
+    };
+
+    let mut reader = BufReader::new(file);
+    let mut line = Vec::new();
+    loop {
+        match read_bounded_line(&mut reader, &mut line).map_err(|source| HistoryError::Read {
+            path: path.to_path_buf(),
+            source,
+        })? {
+            LineRead::Eof => break,
+            LineRead::TooLong => continue,
+            LineRead::Line => {
+                if let Ok(reading) = serde_json::from_slice::<Reading>(&line) {
+                    on_reading(reading);
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+enum LineRead {
+    Eof,
+    Line,
+    TooLong,
+}
+
+/// Reads raw bytes up to the next `\n` (or EOF) without requiring UTF-8,
+/// discarding any line that exceeds [`MAX_HISTORY_LINE_BYTES`].
+fn read_bounded_line<R: BufRead>(reader: &mut R, buf: &mut Vec<u8>) -> io::Result<LineRead> {
+    buf.clear();
+    let mut oversized = false;
+
+    loop {
+        let available = match reader.fill_buf() {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        if available.is_empty() {
+            return Ok(finish_line(buf, oversized));
+        }
+
+        let newline_pos = available.iter().position(|&byte| byte == b'\n');
+        let chunk = match newline_pos {
+            Some(pos) => &available[..=pos],
+            None => available,
+        };
+        let consume_len = chunk.len();
+
+        if !oversized && buf.len().saturating_add(consume_len) > MAX_HISTORY_LINE_BYTES {
+            oversized = true;
+            buf.clear();
+        } else if !oversized {
+            buf.extend_from_slice(chunk);
+        }
+
+        reader.consume(consume_len);
+        if newline_pos.is_some() {
+            return Ok(if oversized {
+                LineRead::TooLong
+            } else {
+                LineRead::Line
+            });
+        }
+    }
+}
+
+fn finish_line(buf: &[u8], oversized: bool) -> LineRead {
+    if oversized {
+        LineRead::TooLong
+    } else if buf.is_empty() {
+        LineRead::Eof
+    } else {
+        LineRead::Line
+    }
 }
 
 /// Rewrites the file with only the most recent [`MAX_STORED_READINGS`].
@@ -233,141 +329,4 @@ fn trim(path: &Path) -> Result<(), HistoryError> {
         path: path.to_path_buf(),
         source,
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn snapshot(aqi: f64) -> SensorSnapshot {
-        SensorSnapshot {
-            aqi: Some(aqi),
-            ..SensorSnapshot::default()
-        }
-    }
-
-    fn reading(at_secs: u64, aqi: f64) -> Reading {
-        Reading::new(UNIX_EPOCH + Duration::from_secs(at_secs), snapshot(aqi))
-    }
-
-    #[test]
-    fn appends_are_read_back_oldest_first() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("history.jsonl");
-
-        append(&path, &reading(10, 40.0)).unwrap();
-        append(&path, &reading(20, 45.0)).unwrap();
-
-        let readings = load(&path).unwrap();
-        assert_eq!(readings.len(), 2);
-        assert_eq!(readings[0].at_unix_secs, 10);
-        assert_eq!(readings[1].snapshot.aqi, Some(45.0));
-        assert_eq!(readings[0].at(), UNIX_EPOCH + Duration::from_secs(10));
-    }
-
-    #[test]
-    fn a_missing_file_is_an_empty_history_rather_than_an_error() {
-        let dir = tempfile::tempdir().unwrap();
-
-        assert_eq!(load(&dir.path().join("nothing.jsonl")).unwrap(), Vec::new());
-    }
-
-    #[test]
-    fn a_truncated_last_line_costs_only_that_reading() {
-        // What a kill mid-append leaves behind.
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("history.jsonl");
-        append(&path, &reading(10, 40.0)).unwrap();
-        let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
-        file.write_all(br#"{"at_unix_secs":20,"snap"#).unwrap();
-
-        let readings = load(&path).unwrap();
-
-        assert_eq!(readings.len(), 1);
-        assert_eq!(readings[0].at_unix_secs, 10);
-    }
-
-    #[test]
-    fn appending_creates_the_directory() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir
-            .path()
-            .join("nested")
-            .join("deeper")
-            .join("history.jsonl");
-
-        append(&path, &reading(10, 40.0)).unwrap();
-
-        assert_eq!(load(&path).unwrap().len(), 1);
-    }
-
-    #[test]
-    fn load_recent_keeps_the_newest_and_drops_the_rest() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("history.jsonl");
-        for index in 0..10 {
-            append(&path, &reading(index, f64::from(index as u32))).unwrap();
-        }
-
-        let recent = load_recent(&path, 3).unwrap();
-
-        assert_eq!(recent.len(), 3);
-        assert_eq!(recent[0].at_unix_secs, 7);
-        assert_eq!(recent[2].at_unix_secs, 9);
-
-        // Asking for more than there is yields everything.
-        assert_eq!(load_recent(&path, 100).unwrap().len(), 10);
-    }
-
-    #[test]
-    fn trimming_keeps_the_most_recent_readings() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("history.jsonl");
-        for index in 0..(MAX_STORED_READINGS as u64 + 50) {
-            append(&path, &reading(index, 42.0)).unwrap();
-        }
-
-        trim(&path).unwrap();
-        let readings = load(&path).unwrap();
-
-        assert_eq!(readings.len(), MAX_STORED_READINGS);
-        // The oldest 50 went, not the newest.
-        assert_eq!(readings[0].at_unix_secs, 50);
-        assert_eq!(
-            readings[readings.len() - 1].at_unix_secs,
-            MAX_STORED_READINGS as u64 + 49
-        );
-    }
-
-    #[test]
-    fn history_path_prefers_xdg_data_home_then_home() {
-        let explicit = PathBuf::from("/tmp/explicit.jsonl");
-        assert_eq!(
-            resolve_history_path(Some(&explicit)).unwrap(),
-            explicit,
-            "an explicit path wins outright"
-        );
-    }
-
-    #[test]
-    fn an_out_of_range_timestamp_loads_instead_of_panicking() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("history.jsonl");
-        // A line that parses as JSON but whose stamp overflows `SystemTime`.
-        // Reading it must not take down the process that is drawing a chart.
-        std::fs::write(
-            &path,
-            format!("{{\"at_unix_secs\":{},\"snapshot\":{{}}}}\n", u64::MAX),
-        )
-        .unwrap();
-
-        let readings = load(&path).unwrap();
-
-        assert_eq!(readings.len(), 1);
-        assert_eq!(
-            readings[0].at(),
-            UNIX_EPOCH,
-            "clamped to the oldest instant"
-        );
-    }
 }

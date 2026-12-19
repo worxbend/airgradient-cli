@@ -61,11 +61,11 @@ impl DeviceUrl {
     /// scrollback and pasted bug reports.
     pub fn parse(input: &str) -> Result<Self, DeviceUrlError> {
         let trimmed = input.trim();
-        let parse_input = if has_explicit_scheme(trimmed) {
-            trimmed.to_owned()
-        } else {
-            format!("http://{trimmed}")
-        };
+        let parse_input =
+            prepare_parse_input(trimmed).map_err(|source| DeviceUrlError::Invalid {
+                input: redact_userinfo(input),
+                source,
+            })?;
 
         let mut url = Url::parse(&parse_input).map_err(|source| DeviceUrlError::Invalid {
             input: redact_userinfo(input),
@@ -137,29 +137,72 @@ impl fmt::Display for DeviceUrl {
 
 /// Masks a `user:password@` prefix so a rejected URL can be echoed back safely.
 ///
-/// `Url::parse` failed for this string, so we cannot use the parser to find the
-/// userinfo. Everything between the scheme separator and the last `@` of the
-/// authority is replaced with `***`; strings without an `@` are returned as-is.
-fn redact_userinfo(input: &str) -> String {
-    let (prefix, authority_and_rest) = match input.find("//") {
-        Some(index) => input.split_at(index + 2),
-        None => ("", input),
-    };
-    let authority_end = authority_and_rest
-        .find('/')
-        .unwrap_or(authority_and_rest.len());
-    let (authority, rest) = authority_and_rest.split_at(authority_end);
+/// `Url::parse` failed for this string (or rejected it before parsing), so we
+/// cannot rely on the parser to locate userinfo. Recognizes `scheme://`,
+/// `scheme:/`, and schemeless prefixes, stops at `?`/`#` query and fragment
+/// boundaries, and masks everything up to the last `@` before that boundary so
+/// malformed passwords containing `/` cannot leak.
+pub(crate) fn redact_userinfo(input: &str) -> String {
+    let (prefix, rest) = input.split_at(scheme_prefix_len(input));
+    let query_or_fragment = rest.find(['?', '#']).unwrap_or(rest.len());
+    let (authority_and_path, suffix) = rest.split_at(query_or_fragment);
 
-    match authority.rfind('@') {
-        Some(index) => format!("{prefix}***@{}{rest}", &authority[index + 1..]),
+    match authority_and_path.rfind('@') {
+        Some(index) => format!("{prefix}***@{}{suffix}", &authority_and_path[index + 1..]),
         None => input.to_owned(),
     }
 }
 
-fn has_explicit_scheme(input: &str) -> bool {
-    input
-        .split_once(':')
-        .is_some_and(|(scheme, rest)| !scheme.is_empty() && rest.starts_with("//"))
+/// Normalizes raw input into a candidate string for `Url::parse`, rejecting
+/// leading slashes/backslashes and single-slash scheme typos that WHATWG
+/// `Url::parse` would otherwise coerce into a hostname.
+fn prepare_parse_input(trimmed: &str) -> Result<String, url::ParseError> {
+    if let Some((scheme, rest)) = trimmed.split_once(':')
+        && is_valid_scheme(scheme)
+    {
+        if let Some(after_slashes) = rest.strip_prefix("//") {
+            if after_slashes.starts_with(['/', '\\']) {
+                return Err(url::ParseError::EmptyHost);
+            }
+            return Ok(trimmed.to_owned());
+        }
+        if rest.starts_with(['/', '\\']) {
+            return Err(url::ParseError::EmptyHost);
+        }
+    }
+
+    if trimmed.starts_with(['/', '\\']) {
+        return Err(url::ParseError::EmptyHost);
+    }
+
+    Ok(format!("http://{trimmed}"))
+}
+
+fn scheme_prefix_len(input: &str) -> usize {
+    let trimmed_start = input.trim_start();
+    let ws_len = input.len() - trimmed_start.len();
+    let Some((scheme, rest)) = trimmed_start.split_once(':') else {
+        return ws_len;
+    };
+    if !is_valid_scheme(scheme) {
+        return ws_len;
+    }
+
+    if rest.starts_with("//") {
+        ws_len + scheme.len() + 3
+    } else if rest.starts_with('/') {
+        ws_len + scheme.len() + 2
+    } else {
+        ws_len
+    }
+}
+
+fn is_valid_scheme(scheme: &str) -> bool {
+    let mut bytes = scheme.bytes();
+    bytes
+        .next()
+        .is_some_and(|first| first.is_ascii_alphabetic())
+        && bytes.all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.'))
 }
 
 #[cfg(test)]
@@ -236,6 +279,66 @@ mod tests {
         let message = err.to_string();
         assert!(!message.contains("hunter2"), "{message}");
         assert!(message.contains("***@"), "{message}");
+    }
+
+    #[test]
+    fn redact_userinfo_masks_single_slash_typos_and_slashes_in_passwords() {
+        assert_eq!(
+            redact_userinfo("http:/admin:hunter2@192.168.1.201"),
+            "http:/***@192.168.1.201"
+        );
+        assert_eq!(redact_userinfo("http://admin:p/ass@:::"), "http://***@:::");
+        assert_eq!(redact_userinfo("admin:hunter2@:::"), "***@:::");
+
+        for input in [
+            "http:/admin:hunter2@192.168.1.201",
+            "http://admin:p/ass@:::",
+        ] {
+            let err = DeviceUrl::parse(input).expect_err("malformed URL should be rejected");
+            let message = err.to_string();
+            assert!(!message.contains("hunter2"), "{message}");
+            assert!(!message.contains("p/ass"), "{message}");
+            assert!(message.contains("***@"), "{message}");
+        }
+    }
+
+    #[test]
+    fn redact_userinfo_stops_at_query_and_fragment_boundaries() {
+        assert_eq!(
+            redact_userinfo("http://:::/measures?email=user@example.com"),
+            "http://:::/measures?email=user@example.com"
+        );
+        assert_eq!(
+            redact_userinfo("http://:::/measures#section@1"),
+            "http://:::/measures#section@1"
+        );
+        assert_eq!(
+            redact_userinfo("http://admin:p/ass@:::/measures?email=user@example.com#section@1"),
+            "http://***@:::/measures?email=user@example.com#section@1"
+        );
+    }
+
+    #[test]
+    fn rejects_leading_slash_and_empty_authority_inputs() {
+        for input in [
+            "/measures/current",
+            "/etc/passwd",
+            "//192.168.1.201",
+            "\\host",
+            "\\\\host",
+            "http:///192.168.1.201",
+            "https:///192.168.1.201",
+            "http://\\192.168.1.201",
+            "http:/192.168.1.201",
+            "http:/admin:hunter2@192.168.1.201",
+        ] {
+            let err = DeviceUrl::parse(input).expect_err("empty-authority input must be rejected");
+            assert!(
+                matches!(err, DeviceUrlError::Invalid { .. }),
+                "{input}: got {err:?}"
+            );
+            assert!(!err.to_string().contains("hunter2"), "{input}: {err}");
+        }
     }
 
     #[test]

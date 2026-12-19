@@ -2,12 +2,17 @@ mod common;
 
 use std::{path::Path, time::Duration};
 
-use common::pty::{PtyRunResult, PtyTui, report_conditional_skip};
+use common::pty::{PtyRunResult, PtyTui, find_subslice, report_conditional_skip};
 use tempfile::tempdir;
 
 const NON_TTY_ERROR: &str = "TUI requires an interactive terminal";
 const PTY_SKIP_PREFIX: &str = "conditional PTY smoke coverage skipped";
+const READY_TIMEOUT: Duration = Duration::from_secs(2);
 const EXIT_TIMEOUT: Duration = Duration::from_secs(2);
+const ENTER_ALT_SCREEN: &[u8] = b"\x1b[?1049h";
+const LEAVE_ALT_SCREEN: &[u8] = b"\x1b[?1049l";
+const SHOW_CURSOR: &[u8] = b"\x1b[?25h";
+const DISABLE_MOUSE_CAPTURE: &[u8] = b"\x1b[?1000l";
 
 #[test]
 fn tui_exits_when_q_is_pressed_in_pty() {
@@ -65,8 +70,39 @@ fn assert_pty_run_exited_cleanly(result: PtyRunResult) {
                 "TUI reported non-interactive terminal inside a PTY; output:\n{}",
                 String::from_utf8_lossy(&output)
             );
+            assert_terminal_lifecycle_sequences(&output);
         }
     }
+}
+
+fn assert_terminal_lifecycle_sequences(output: &[u8]) {
+    let enter_pos = find_subslice(output, ENTER_ALT_SCREEN).unwrap_or_else(|| {
+        panic!(
+            "TUI output missing EnterAlternateScreen sequence; output:\n{}",
+            String::from_utf8_lossy(output)
+        )
+    });
+    let disable_mouse_pos = find_subslice(output, DISABLE_MOUSE_CAPTURE).unwrap_or_else(|| {
+        panic!(
+            "TUI output missing DisableMouseCapture sequence; output:\n{}",
+            String::from_utf8_lossy(output)
+        )
+    });
+    let leave_pos = find_subslice(output, LEAVE_ALT_SCREEN).unwrap_or_else(|| {
+        panic!(
+            "TUI output missing LeaveAlternateScreen sequence; output:\n{}",
+            String::from_utf8_lossy(output)
+        )
+    });
+    assert!(
+        enter_pos < disable_mouse_pos && disable_mouse_pos < leave_pos,
+        "expected EnterAlternateScreen ({enter_pos}) < DisableMouseCapture ({disable_mouse_pos}) < LeaveAlternateScreen ({leave_pos})"
+    );
+    assert!(
+        find_subslice(&output[leave_pos..], SHOW_CURSOR).is_some(),
+        "TUI output missing ShowCursor sequence after LeaveAlternateScreen; output:\n{}",
+        String::from_utf8_lossy(output)
+    );
 }
 
 fn run_tui_in_pty(input: &[u8]) -> PtyRunResult {
@@ -78,7 +114,12 @@ fn run_tui_in_pty(input: &[u8]) -> PtyRunResult {
         Err(reason) => return PtyRunResult::Skipped(reason),
     };
 
-    std::thread::sleep(Duration::from_millis(100));
+    assert!(
+        tui.wait_for_output(ENTER_ALT_SCREEN, READY_TIMEOUT),
+        "TUI did not enter alternate screen within {:?}; output:\n{}",
+        READY_TIMEOUT,
+        String::from_utf8_lossy(tui.output())
+    );
     match input {
         b"q" => tui.press_q(),
         b"\x1b" => tui.press_escape(),

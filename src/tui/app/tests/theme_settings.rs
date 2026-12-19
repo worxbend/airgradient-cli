@@ -90,3 +90,40 @@ fn selecting_out_of_range_clamps_instead_of_panicking() {
 
     assert_eq!(app.theme_cursor(), theme::ALL.len() - 1);
 }
+
+#[test]
+fn theme_settings_confirm_reports_persistence_error_while_keeping_session_theme() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let corrupt_path = temp_dir.path().join("corrupt.json");
+    std::fs::write(&corrupt_path, "{broken").unwrap();
+    let unwritable_path = temp_dir.path().join("dir-not-file");
+    std::fs::create_dir(&unwritable_path).unwrap();
+
+    for (path, expected_cause) in [
+        (&corrupt_path, "line 1"),
+        (&unwritable_path, "dir-not-file"),
+    ] {
+        let mut app = app_with_refresh(refresh(30));
+        app.config_path = Some(path.clone());
+
+        app.open_theme_settings();
+        app.theme_cursor_down();
+        let chosen = app.theme;
+        app.confirm_theme_settings();
+
+        assert_eq!(app.view, View::Dashboard);
+        assert_eq!(app.theme.id, chosen.id);
+        let message = app
+            .palette_message
+            .as_ref()
+            .expect("persistence error must be reported");
+        assert_eq!(message.kind, PaletteMessageKind::Error);
+        assert!(message.text.contains(chosen.label), "{}", message.text);
+        assert!(
+            message.text.contains("for this session"),
+            "{}",
+            message.text
+        );
+        assert!(message.text.contains(expected_cause), "{}", message.text);
+    }
+}
